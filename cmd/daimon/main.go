@@ -54,7 +54,7 @@ func main() {
 		},
 	}
 
-	root.AddCommand(startCmd, versionCmd, newTUICmd(), newSkillCmd(), newMemoryCmd(), newMCPCmd(), newReplayCmd(), newProposalsCmd(), newCostsCmd(), newCorrectCmd(), newUndoCmd(), newHoldsCmd(), newWorldCmd(), newAttentionCmd(), newTrustCmd(), newCanaryCmd(), newSoulCmd())
+	root.AddCommand(startCmd, versionCmd, newTUICmd(), newSkillCmd(), newMemoryCmd(), newMCPCmd(), newReplayCmd(), newProposalsCmd(), newCostsCmd(), newCorrectCmd(), newUndoCmd(), newHoldsCmd(), newWorldCmd(), newAttentionCmd(), newTrustCmd(), newCanaryCmd(), newSoulCmd(), newDPOCmd())
 
 	if err := root.Execute(); err != nil {
 		os.Exit(1)
