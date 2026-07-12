@@ -1,0 +1,7 @@
+.venv/
+out/
+__pycache__/
+*.pyc
+.cache/
+huggingface/
+models/

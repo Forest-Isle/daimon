@@ -1,0 +1,7 @@
+# For GPU training, install the CUDA-matched PyTorch wheel instead.
+trl==1.0.0
+peft==0.17.1
+transformers==4.56.2
+datasets>=4.7.0
+accelerate==1.10.1
+torch==2.8.0
