@@ -11,15 +11,16 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// newDPOCmd builds the `daimon dpo` command group: it turns recorded replay
-// trajectories into preference data for offline DPO alignment. It reads the same
-// replay journals as `daimon replay` and never contacts a provider.
+// newDPOCmd builds the `daimon dpo` command group: it turns agent trajectories
+// into preference data for offline DPO alignment. The `export` subcommand reads
+// recorded replay journals offline; the `gen` subcommand samples fresh
+// trajectories by running canary tasks against a provider (it costs tokens).
 func newDPOCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "dpo",
 		Short: "Export agent trajectories as DPO preference data",
 	}
-	cmd.AddCommand(newDPOExportCmd())
+	cmd.AddCommand(newDPOExportCmd(), newDPOGenCmd())
 	return cmd
 }
 

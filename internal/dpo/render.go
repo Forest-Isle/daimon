@@ -10,9 +10,11 @@ package dpo
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash"
 	"strings"
 
 	"github.com/Forest-Isle/daimon/internal/agent"
@@ -114,15 +116,28 @@ func renderToolCalls(raw json.RawMessage) string {
 	return strings.Join(lines, "\n")
 }
 
-// PromptKey returns the SHA-256 hex of an exchange's raw recorded input
-// (system prompt + messages bytes). Hashing the recorded bytes — not the
-// human-rendered prompt — keeps grouping faithful to the true input identity:
-// exchanges group together only when their recorded context is byte-identical,
-// so distinct tool contexts never collide.
+// PromptKey returns the SHA-256 hex of an exchange's complete recorded model
+// input: the system prompt, messages, tool affordances, and decoding contract
+// (tool choice and thinking budget). Hashing the recorded bytes — not the
+// human-rendered prompt — keeps grouping faithful to the true input identity, so
+// two exchanges group together only when the model saw the same context under
+// the same contract. Each field is length-prefixed so no concatenation of one
+// field's tail with the next field can forge a colliding key.
 func PromptKey(ex agent.ProviderExchange) string {
 	h := sha256.New()
-	h.Write([]byte(ex.SystemPrompt))
-	h.Write([]byte{0})
-	h.Write(ex.MessagesJSON)
+	hashField(h, []byte(ex.SystemPrompt))
+	hashField(h, ex.MessagesJSON)
+	hashField(h, ex.ToolsJSON)
+	hashField(h, []byte(ex.ToolChoice))
+	hashField(h, []byte(fmt.Sprintf("%d", ex.ThinkingBudget)))
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// hashField writes one length-prefixed field into h so the boundary between
+// fields is unambiguous regardless of their contents.
+func hashField(h hash.Hash, data []byte) {
+	var lenBuf [8]byte
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(data)))
+	h.Write(lenBuf[:])
+	h.Write(data)
 }

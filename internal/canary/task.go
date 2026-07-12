@@ -48,6 +48,10 @@ type CheckResult struct {
 // TrialResult is the outcome and deterministic check result for one sandboxed
 // trajectory.
 type TrialResult struct {
+	// SessionID is the unique per-trial session id set on the CognitiveRequest.
+	// An EventBus subscriber uses it to separate this trial's replay events from
+	// the other trials of the same task.
+	SessionID string
 	// Outcome is the CognitiveOutcome returned by the episode kernel.
 	Outcome agent.CognitiveOutcome
 	// Checks are all deterministic assertion results for this trial.

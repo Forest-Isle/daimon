@@ -27,6 +27,11 @@ type Runner struct {
 	Trials int
 	// TrialTimeout bounds one trial; <=0 means 5 minutes.
 	TrialTimeout time.Duration
+	// EventBus, when non-nil, receives the episode kernel's replay events for
+	// every trial. Each trial runs under a unique SessionID (see TrialResult),
+	// so a subscriber can separate the trajectories. Nil keeps the runner silent
+	// (the default regression path records nothing).
+	EventBus agent.EventBus
 }
 
 // RunTask executes one canary task for the configured number of trials.
@@ -53,7 +58,7 @@ func (r *Runner) RunTask(ctx context.Context, task Task) (TaskResult, error) {
 			return result, err
 		}
 
-		trial, err := r.runTrial(ctx, task, timeout)
+		trial, err := r.runTrial(ctx, task, timeout, i)
 		if err != nil {
 			finalizeTaskResult(&result)
 			return result, err
@@ -72,7 +77,7 @@ func (r *Runner) RunTask(ctx context.Context, task Task) (TaskResult, error) {
 	return result, nil
 }
 
-func (r *Runner) runTrial(ctx context.Context, task Task, timeout time.Duration) (TrialResult, error) {
+func (r *Runner) runTrial(ctx context.Context, task Task, timeout time.Duration, trialIndex int) (TrialResult, error) {
 	sb, err := NewSandbox()
 	if err != nil {
 		return TrialResult{}, err
@@ -88,11 +93,16 @@ func (r *Runner) runTrial(ctx context.Context, task Task, timeout time.Duration)
 	trialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// A unique session id per trial lets an EventBus subscriber separate the
+	// stochastic trajectories of one task from each other.
+	sessionID := fmt.Sprintf("canary:%s:%d", task.Name, trialIndex)
+
 	counting := &countingProvider{Provider: r.Provider}
 	// CostRecorder is intentionally left nil here. Gateway/CLI wiring owns cost
 	// attribution when canary execution is connected to a governed runtime.
-	kernel := episode.NewRunner(counting, sb.World, &world.Identity{Dir: sb.Root}, nil)
+	kernel := episode.NewRunner(counting, sb.World, &world.Identity{Dir: sb.Root}, r.EventBus)
 	outcome, execErr := kernel.Execute(trialCtx, agent.CognitiveRequest{
+		SessionID:     sessionID,
 		Goal:          task.Goal,
 		Trigger:       "canary:" + task.Name,
 		ActivityClass: "canary",
@@ -105,6 +115,7 @@ func (r *Runner) runTrial(ctx context.Context, task Task, timeout time.Duration)
 
 	checks := evaluateChecks(sb.Root, outcome, task.Checks)
 	trial := TrialResult{
+		SessionID:    sessionID,
 		Outcome:      outcome,
 		Checks:       checks,
 		Passed:       execErr == nil && checksPassed(checks),

@@ -115,6 +115,44 @@ func TestPromptKeyStability(t *testing.T) {
 	}
 }
 
+func TestPromptKeyCoversFullContract(t *testing.T) {
+	sys, msgs := "sys", `[{"role":"user","content":"q"}]`
+	base := ex("s", 0, sys, msgs, "r")
+	base.ToolsJSON = nil
+	base.ToolChoice = ""
+	base.ThinkingBudget = 0
+	baseKey := PromptKey(base)
+
+	tools := base
+	tools.ToolsJSON = []byte(`[{"name":"bash"}]`)
+	if PromptKey(tools) == baseKey {
+		t.Error("differing tool affordances must change the key")
+	}
+
+	choice := base
+	choice.ToolChoice = "required"
+	if PromptKey(choice) == baseKey {
+		t.Error("differing tool choice must change the key")
+	}
+
+	think := base
+	think.ThinkingBudget = 1024
+	if PromptKey(think) == baseKey {
+		t.Error("differing thinking budget must change the key")
+	}
+}
+
+func TestPromptKeyNoFieldBoundaryCollision(t *testing.T) {
+	// Length-prefixing must stop one field's tail from merging into the next:
+	// system="ab",choice="" and system="a",choice="b" would collide under naive
+	// concatenation.
+	a := agent.ProviderExchange{SystemPrompt: "ab", ToolChoice: ""}
+	b := agent.ProviderExchange{SystemPrompt: "a", ToolChoice: "b"}
+	if PromptKey(a) == PromptKey(b) {
+		t.Error("field boundaries must be unambiguous")
+	}
+}
+
 func TestLabelSessionSeparatesEpisodesByIterationReset(t *testing.T) {
 	sys, msgs := "sys", `[{"role":"user","content":"q"}]`
 	// One session, two episodes: episode 1 runs iterations 0,1; episode 2
