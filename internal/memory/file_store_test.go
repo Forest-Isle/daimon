@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -58,6 +59,96 @@ func TestFileMemoryStore_SaveAndSearch(t *testing.T) {
 
 	if len(results) == 0 {
 		t.Error("Expected search results, got none")
+	}
+}
+
+func TestFileMemoryStore_SearchScopesAreIdentityAware(t *testing.T) {
+	tmpDir := t.TempDir()
+	db, err := store.Open(filepath.Join(tmpDir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	fileStore, err := NewFileMemoryStore(filepath.Join(tmpDir, "memory"), db.DB, &NoopEmbedding{}, MemoryConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	entries := []Entry{
+		{ID: "session_allowed", Scope: ScopeSession, SessionID: "session-a", Content: "scopeprobe allowed session", CreatedAt: now, UpdatedAt: now},
+		{ID: "session_other", Scope: ScopeSession, SessionID: "session-b", Content: "scopeprobe other session", CreatedAt: now, UpdatedAt: now},
+		{ID: "session_unowned", Scope: ScopeSession, Content: "scopeprobe unowned session", CreatedAt: now, UpdatedAt: now},
+		{ID: "user_allowed", Scope: ScopeUser, UserID: "user-a", Content: "scopeprobe allowed user", CreatedAt: now, UpdatedAt: now},
+		{ID: "user_other", Scope: ScopeUser, UserID: "user-b", Content: "scopeprobe other user", CreatedAt: now, UpdatedAt: now},
+	}
+	for _, entry := range entries {
+		if err := fileStore.Save(context.Background(), entry); err != nil {
+			t.Fatalf("Save(%s) error = %v", entry.ID, err)
+		}
+	}
+
+	results, err := fileStore.Search(context.Background(), SearchQuery{
+		Text:      "scopeprobe",
+		Scopes:    []MemoryScope{ScopeSession, ScopeUser},
+		SessionID: "session-a",
+		UserID:    "user-a",
+		Limit:     10,
+	})
+	if err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+	got := make(map[string]bool, len(results))
+	for _, result := range results {
+		got[result.Entry.ID] = true
+	}
+	if !got["session_allowed"] || !got["user_allowed"] {
+		t.Fatalf("visible memories missing: %v", got)
+	}
+	if got["session_other"] || got["session_unowned"] || got["user_other"] {
+		t.Fatalf("scope filter leaked another identity: %v", got)
+	}
+
+	results, err = fileStore.Search(context.Background(), SearchQuery{
+		Text:   "scopeprobe",
+		Scopes: []MemoryScope{ScopeSession},
+		Limit:  10,
+	})
+	if err != nil {
+		t.Fatalf("Search(empty session id) error = %v", err)
+	}
+	got = make(map[string]bool, len(results))
+	for _, result := range results {
+		got[result.Entry.ID] = true
+	}
+	if !got["session_unowned"] || got["session_allowed"] || got["session_other"] {
+		t.Fatalf("empty session id widened visibility: %v", got)
+	}
+}
+
+func TestFileMemoryStore_RRFFusionHonorsConfiguredWeights(t *testing.T) {
+	idMap := map[string]idxRow{
+		"lexical": {id: "lexical", filePath: "lexical.md"},
+		"vector":  {id: "vector", filePath: "vector.md"},
+	}
+	bm25 := map[string]float64{"lexical": 2, "vector": 1}
+	vectors := map[string]float64{"vector": 2, "lexical": 1}
+
+	lexicalFirst := (&FileMemoryStore{cfg: MemoryConfig{BM25Weight: 0.9, VectorWeight: 0.1}}).rrfFusion(bm25, vectors, idMap)
+	if len(lexicalFirst) != 2 || lexicalFirst[0].Entry.ID != "lexical" {
+		t.Fatalf("BM25-heavy order = %#v", lexicalFirst)
+	}
+	vectorFirst := (&FileMemoryStore{cfg: MemoryConfig{BM25Weight: 0.1, VectorWeight: 0.9}}).rrfFusion(bm25, vectors, idMap)
+	if len(vectorFirst) != 2 || vectorFirst[0].Entry.ID != "vector" {
+		t.Fatalf("vector-heavy order = %#v", vectorFirst)
+	}
+}
+
+func TestSortByScoreBreaksTiesDeterministically(t *testing.T) {
+	got := sortByScore(map[string]float64{"zeta": 1, "alpha": 1, "middle": 2})
+	want := []string{"middle", "alpha", "zeta"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("sortByScore() = %v, want %v", got, want)
 	}
 }
 

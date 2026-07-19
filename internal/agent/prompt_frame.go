@@ -175,6 +175,74 @@ func (a *Agent) buildMemoryPromptSection(ctx context.Context, userText string) s
 	return strings.TrimSpace(sb.String())
 }
 
+// recallEpisodeMemories returns storage-neutral legacy candidates for the
+// episode World ContextAssembler. Unlike buildMemoryPromptSection it preserves
+// ids, kinds, sources, and scores so fusion and deduplication happen before
+// prompt formatting instead of after one source has already won.
+func (a *Agent) recallEpisodeMemories(ctx context.Context, text, sessionID, userID string) ([]RecalledMemory, error) {
+	if a.deps.Memory.Cortex != nil {
+		results, err := a.deps.Memory.Cortex.Search(ctx, text, memory.SearchOptions{
+			Limit:     5,
+			SessionID: sessionID,
+			UserID:    userID,
+		})
+		if err != nil {
+			return nil, err
+		}
+		candidates := make([]RecalledMemory, 0, len(results))
+		for _, result := range results {
+			if result == nil || strings.TrimSpace(result.Content) == "" {
+				continue
+			}
+			source := strings.TrimSpace(result.Source)
+			if source == "" {
+				source = "memory"
+			}
+			candidates = append(candidates, RecalledMemory{
+				ID:     result.ID,
+				Source: "legacy/" + source,
+				Kind:   string(result.Type),
+				Text:   result.Content,
+				Score:  result.Score,
+			})
+		}
+		return candidates, nil
+	}
+
+	if a.deps.Memory.Store == nil {
+		return nil, nil
+	}
+	results, err := a.deps.Memory.Store.Search(ctx, memory.SearchQuery{
+		Text:         text,
+		Limit:        5,
+		SessionID:    sessionID,
+		UserID:       userID,
+		Scopes:       []memory.MemoryScope{memory.ScopeSession, memory.ScopeUser},
+		ExcludeTypes: []string{"profile"},
+	})
+	if err != nil {
+		return nil, err
+	}
+	candidates := make([]RecalledMemory, 0, len(results))
+	for _, result := range results {
+		if strings.TrimSpace(result.Entry.Content) == "" {
+			continue
+		}
+		kind := "episodic"
+		if result.Entry.Metadata != nil && strings.TrimSpace(result.Entry.Metadata["type"]) != "" {
+			kind = result.Entry.Metadata["type"]
+		}
+		candidates = append(candidates, RecalledMemory{
+			ID:     result.Entry.ID,
+			Source: "legacy/memory",
+			Kind:   kind,
+			Text:   result.Entry.Content,
+			Score:  result.Score,
+		})
+	}
+	return candidates, nil
+}
+
 func (a *Agent) renderPromptFrame(ctx context.Context, frame *PromptFrame, sess *session.Session) string {
 	return a.renderPromptFrameForIteration(ctx, frame, sess, -1)
 }

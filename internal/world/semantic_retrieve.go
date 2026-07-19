@@ -5,7 +5,7 @@ import (
 	"sort"
 )
 
-func (s *Store) searchSemanticJournal(ctx context.Context, text string, kinds []string, limit int) []rankedHit {
+func (s *Store) searchSemanticJournal(ctx context.Context, text string, kinds []string, limit int, includeRolledUp bool) []rankedHit {
 	if s.embedder == nil {
 		return nil
 	}
@@ -16,9 +16,9 @@ func (s *Store) searchSemanticJournal(ctx context.Context, text string, kinds []
 
 	kindSQL, kindArgs := kindClause(kinds, "kind")
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, kind, summary, detail, occurred_at, embedding
-		FROM journal
-		WHERE embedding IS NOT NULL`+kindSQL, kindArgs...)
+			SELECT id, kind, summary, detail, occurred_at, embedding
+			FROM journal
+			WHERE embedding IS NOT NULL`+rolledUpClause(includeRolledUp, "rollup_id")+kindSQL, kindArgs...)
 	if err != nil {
 		return nil
 	}

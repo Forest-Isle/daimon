@@ -10,9 +10,10 @@ import (
 
 // Query is a retrieval request against the world model.
 type Query struct {
-	Text  string   // free text; empty returns the most recent journal entries
-	Limit int      // max hits to return; defaults to 8
-	Kinds []string // optional journal-kind filter (outcome|decision|correction|fact)
+	Text            string   // free text; empty returns the most recent journal entries
+	Limit           int      // max hits to return; defaults to 8
+	Kinds           []string // optional journal-kind filter (outcome|decision|correction|fact)
+	IncludeRolledUp bool     // include source rows already represented by a rollup
 }
 
 // Hit is one retrieved world item, ranked across sources.
@@ -57,12 +58,12 @@ func (s *Store) Retrieve(ctx context.Context, q Query) ([]Hit, error) {
 
 	text := sanitizeFTSQuery(q.Text)
 	if text == "" {
-		return s.recentJournal(ctx, q.Kinds, limit)
+		return s.recentJournal(ctx, q.Kinds, limit, q.IncludeRolledUp)
 	}
 
-	journalRanked := s.searchJournal(ctx, text, q.Kinds, limit*3)
+	journalRanked := s.searchJournal(ctx, text, q.Kinds, limit*3, q.IncludeRolledUp)
 	commitRanked := s.searchCommitments(ctx, text, limit*3)
-	semanticRanked := s.searchSemanticJournal(ctx, q.Text, q.Kinds, limit*3)
+	semanticRanked := s.searchSemanticJournal(ctx, q.Text, q.Kinds, limit*3, q.IncludeRolledUp)
 
 	hits := rrfMerge(journalRanked, commitRanked, semanticRanked)
 	if len(hits) > limit {
@@ -185,7 +186,7 @@ func recencyRankByHits(hits []Hit) (map[string]int, int) {
 	return ranks, len(candidates)
 }
 
-func (s *Store) searchJournal(ctx context.Context, ftsText string, kinds []string, limit int) []rankedHit {
+func (s *Store) searchJournal(ctx context.Context, ftsText string, kinds []string, limit int, includeRolledUp bool) []rankedHit {
 	// FTS5 first. OR the terms so any one can match (recall-oriented for memory
 	// retrieval); RRF + bm25 rank handle relevance ordering. The kind filter is
 	// pushed into SQL so it applies before LIMIT (filtering after LIMIT could
@@ -194,32 +195,32 @@ func (s *Store) searchJournal(ctx context.Context, ftsText string, kinds []strin
 	args := append([]any{ftsOrExpr(ftsText)}, kindArgs...)
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT j.id, j.kind, j.summary, j.detail, j.occurred_at
-		FROM journal_fts f
-		JOIN journal j ON j.id = f.journal_id
-		WHERE journal_fts MATCH ?`+kindSQL+`
-		ORDER BY f.rank
-		LIMIT ?`, args...)
+			SELECT j.id, j.kind, j.summary, j.detail, j.occurred_at
+			FROM journal_fts f
+			JOIN journal j ON j.id = f.journal_id
+			WHERE journal_fts MATCH ?`+rolledUpClause(includeRolledUp, "j.rollup_id")+kindSQL+`
+			ORDER BY f.rank
+			LIMIT ?`, args...)
 	if err != nil {
-		return s.likeJournal(ctx, ftsText, kinds, limit)
+		return s.likeJournal(ctx, ftsText, kinds, limit, includeRolledUp)
 	}
 	defer func() { _ = rows.Close() }()
 	hits := scanJournalHits(rows, limit, queryTerms(ftsText))
 	if err := rows.Err(); err != nil {
-		return s.likeJournal(ctx, ftsText, kinds, limit)
+		return s.likeJournal(ctx, ftsText, kinds, limit, includeRolledUp)
 	}
 	return hits
 }
 
-func (s *Store) likeJournal(ctx context.Context, text string, kinds []string, limit int) []rankedHit {
+func (s *Store) likeJournal(ctx context.Context, text string, kinds []string, limit int, includeRolledUp bool) []rankedHit {
 	like := "%" + strings.ReplaceAll(text, " ", "%") + "%"
 	kindSQL, kindArgs := kindClause(kinds, "kind")
 	args := append([]any{like, like}, kindArgs...)
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, kind, summary, detail, occurred_at
-		FROM journal
-		WHERE (summary LIKE ? OR detail LIKE ?)`+kindSQL+`
+			SELECT id, kind, summary, detail, occurred_at
+			FROM journal
+			WHERE (summary LIKE ? OR detail LIKE ?)`+rolledUpClause(includeRolledUp, "rollup_id")+kindSQL+`
 		ORDER BY occurred_at DESC
 		LIMIT ?`, args...)
 	if err != nil {
@@ -264,6 +265,13 @@ func kindClause(kinds []string, col string) (string, []any) {
 		args[i] = k
 	}
 	return " AND " + col + " IN (" + strings.Join(ph, ",") + ")", args
+}
+
+func rolledUpClause(includeRolledUp bool, col string) string {
+	if includeRolledUp {
+		return ""
+	}
+	return " AND COALESCE(" + col + ", '') = ''"
 }
 
 func (s *Store) searchCommitments(ctx context.Context, ftsText string, limit int) []rankedHit {
@@ -323,11 +331,18 @@ func scanCommitmentHits(rows *sql.Rows, limit int, terms []string) []rankedHit {
 }
 
 // recentJournal returns the newest journal entries when there is no query text.
-func (s *Store) recentJournal(ctx context.Context, kinds []string, limit int) ([]Hit, error) {
+func (s *Store) recentJournal(ctx context.Context, kinds []string, limit int, includeRolledUp bool) ([]Hit, error) {
 	kindSQL, kindArgs := kindClause(kinds, "kind")
-	where := ""
+	var whereParts []string
+	if !includeRolledUp {
+		whereParts = append(whereParts, "COALESCE(rollup_id, '') = ''")
+	}
 	if kindSQL != "" {
-		where = " WHERE " + strings.TrimPrefix(kindSQL, " AND ")
+		whereParts = append(whereParts, strings.TrimPrefix(kindSQL, " AND "))
+	}
+	where := ""
+	if len(whereParts) > 0 {
+		where = " WHERE " + strings.Join(whereParts, " AND ")
 	}
 	args := append(append([]any{}, kindArgs...), limit)
 	rows, err := s.db.QueryContext(ctx, `

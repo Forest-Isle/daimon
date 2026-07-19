@@ -26,7 +26,7 @@ type Identity struct { Dir string }
 func (i Identity) Digest() string  // 读 <dir>/digest.md
 ```
 
-身份层是 git 仓库化的 markdown（`daimon world history/revert` 可回滚）。`digest.md` 由 sleep 的 `DigestJob` 重算，Composer 注入。
+身份层是 git 仓库化的 markdown（`daimon world history/revert` 可回滚）。`digest.md` 由 sleep 的 `DigestJob` 重算，Composer 注入。episode 内的 `world_edit` 不直接改文件：它以最终文件内容 + SHA-256 前置/目标哈希生成 `identity.write` mutation，随 Outcome 事务写入 outbox；提交后才原子替换文件并做路径限定的 Git commit。
 
 ### 事项层（commitments 表）
 
@@ -65,7 +65,7 @@ type JournalEntry struct {
 
 ```go
 type Mutation struct {
-    Op     string          // commitment.create | commitment.update | journal.append | fact.upsert | fact.delete
+    Op     string          // commitment.create | commitment.update | journal.append | fact.upsert | fact.delete | identity.write
     Target string          // 更新/删除的目标 id
     Body   json.RawMessage // 操作载荷
 }
@@ -83,14 +83,17 @@ func (s *Store) ApplyOutcome(ctx, episodeID string, muts, summary, meta) error /
 `ApplyOutcome` 是情节退出契约的落点（[04-episode.md](04-episode.md)）：
 
 1. **先 claim outcome marker**：`claimOutcomeJournal` 用 `INSERT OR IGNORE` 写确定性 id `journal_outcome_<episodeID>`。返回 `claimed=false` 意味着该情节 outcome 已记录过（崩溃重投 / 并发双发），**mutation 不再应用**——把幂等保证落到事实层，而非仅内核层。这关键，因为部分 mutation（如 `commitment.create`）非幂等。
-2. claim 成功才 `applyMutations`。
+2. claim 成功才 `applyMutations`。`identity.write` 不在事务中碰文件系统，只向 `world_identity_outbox` 写入可幂等重放的 intent；因此 commitments、facts、journal 和 identity 写入意图与 Outcome 全成或全回滚。
 3. 一个事务，全成或全回滚。
 
-`OutcomeMeta` 写入 outcome 条目的 detail（按优先级单槽：salvaged > tool_failures > unverified_actions）+ 专列 `parent_episode_id`（迁移 035）+ `value_created_usd`（迁移 038）：
+事务提交后，episode runner 调 `ApplyIdentityOutbox`：当前文件哈希等于 `expected_hash` 时用临时文件 + `fsync` + rename 原子替换；已等于 `content_hash` 时视为崩溃后的幂等成功；两者都不等时保留磁盘内容并将行标成 `conflict`。普通 I/O 失败标成 `failed`，下个 episode 会重试 pending/failed 行。同一 episode 对同一路径的连续 append 会投影之前暂存的最终内容，避免相互覆盖。
+
+`OutcomeMeta` 写入 outcome 条目的 detail（按优先级单槽：salvaged > auto_closed > tool_failures > unverified_actions）+ 专列 `parent_episode_id`（迁移 035）+ `value_created_usd`（迁移 038）：
 
 ```go
 type OutcomeMeta struct {
     Salvaged          bool    // 框架兜底（模型没调 episode_close）
+    AutoClosed        bool    // 无工具纯对话由框架干净收尾
     ToolFailures      int     // 工具调用出错数（干净执行信号）
     UnverifiedActions int     // 未客观验证的受治理行动数（§4.8 distill 候选）
     ParentEpisodeID   string  // 子情节的父链
@@ -101,12 +104,20 @@ type OutcomeMeta struct {
 ### Retrieve — 跨层混合检索
 
 ```go
-type Query struct { Text string; Limit int; Kinds []string }
+type Query struct { Text string; Limit int; Kinds []string; IncludeRolledUp bool }
 type Hit struct { Source, ID, Kind, Title, Text, OccurredAt string; Score float64 }
 func (s *Store) Retrieve(ctx, q Query) ([]Hit, error)
 ```
 
-`retrieve.go` 实现 **FTS5（BM25）+ 向量 RRF 融合**（k=60），跨 journal + commitments 检索。FTS5 不可用时降级 LIKE，malformed query 再降级。这是从 legacy `memory` 包整体征用的检索引擎，索引范围扩到三层。Composer 用它供给"相关记忆"段（[04-episode.md](04-episode.md)）。
+`retrieve.go` 实现 **FTS5（BM25）+ 向量 RRF 融合**（k=60），跨 journal + commitments 检索。FTS5 不可用时降级 LIKE，malformed query 再降级。默认 `IncludeRolledUp=false`：无论空查询、FTS/LIKE 还是语义检索，已经被 rollup 表示的源 journal 行都不再重复召回；审计/历史场景可显式设 true。
+
+### ContextAssembler — episode 召回门面
+
+```go
+func (a *ContextAssembler) AssembleContext(ctx, RecallRequest) (ContextPack, error)
+```
+
+Assembler 以真实 trigger 为主查询（自治 goal 只补充语义），从 `Retrieve` 取得 canonical World 候选，再与 Agent 提供的 legacy Cortex/session/user 候选做加权 RRF 融合。随后按 title+detail 内容相似度跨源去重，并在 `TokenBudget`（默认 1200 个估算 token）与 `Limit`（默认 8）下截断打包。估算对 CJK 采用每 rune 一个 token 的保守策略；`RecallTrace` 在 prompt 外提供 world/legacy 候选数、入选数和丢弃数，便于定位召回质量。World 检索失败会连同仍可用的 legacy pack 一起返回错误，让调用方显式告警后降级。
 
 ### 事实安全：upsert / delete 的 kind 守卫
 
@@ -128,17 +139,17 @@ sleep 的 `RollupJob` 把旧 journal 条目折叠成一条 `rollup` 摘要，给
 
 模型通过三个工具直接读写世界（Letta/MemGPT 路线，`subsystem_tool.go:67-69` 注册）：
 
-- `world_read`：读 identity digest / commitments / journal。
-- `commitment`：create/update/list 事项（受治理，Reversible）。
-- `world_edit`：写 identity markdown（受治理，git 仓库化即天然 undo，`daimon world revert`）。
+- `world_read`：读 identity digest / commitments / journal，或通过 `section=search` 做跨 journal/commitments 排名检索；`include_rolled_up=true` 仅用于显式历史追溯。
+- `commitment`：create/update/list 事项（受治理，Reversible）；episode 内写入先暂存，list 投影暂存 mutation，Outcome 成功时才提交。
+- `world_edit`：写 identity markdown（受治理，git 仓库化即天然 undo，`daimon world revert`）；episode 内经 identity outbox 提交，episode 外保留即时写语义。
 
 ## 数据
 
-`commitments` / `journal`（迁移 027）；FTS5 `journal_fts` / `commitments_fts`（迁移 032）；journal 扩列 `parent_episode_id`（035）、`value_created_usd`（038）。详见 [19-data-layer.md](19-data-layer.md)。
+`commitments` / `journal`（迁移 027）；FTS5 `journal_fts` / `commitments_fts`（迁移 032）；journal 扩列 `parent_episode_id`（035）、`value_created_usd`（038）；identity 文件写入意图 `world_identity_outbox`（044）。详见 [19-data-layer.md](19-data-layer.md)。
 
 ## 跨包接缝
 
-- **← episode**：`ApplyOutcome` 是情节交账落点；`Retrieve`/`CommitmentsDigest`/`Identity.Digest` 供 Composer 组装。
+- **← episode**：`ContextAssembler`/`CommitmentsDigest`/`Identity.Digest` 供 Composer 组装；`ApplyOutcome` 是交账落点；`ApplyIdentityOutbox` 在事务提交后落实文件 intent。
 - **← sleep**：reconcile（事实和解）、rollup（折叠）、digest（重算 identity）、distill（扫候选）全读写 world。
 - **← tool**：`world_read`/`world_edit`/`commitment` 工具。
 - **→ vcs**：identity 文件改动经 `vcs.Commit` 落 git。
@@ -152,5 +163,6 @@ sleep 的 `RollupJob` 把旧 journal 条目折叠成一条 `rollup` 摘要，给
 | fact 守卫 + append-only 审计 | 不变量 1/4 | 模型给的 id 不可信，审计行 fail-closed 保护 |
 | rollup 标记而非删除 | 可追溯 | 折叠后 detail 仍可恢复 |
 | 事实经交账 WorldWrites 进入 | 宪法 7 | 退役 per-message LLM 抽取，由情节交账自报 + sleep 兜底 |
+| identity intent 事务入队 + 哈希 CAS | 宪法 1/3/4 | SQLite 与文件系统不能同事务；outbox 关闭崩溃窗口且绝不覆盖外部修改 |
 
 下一篇：[07-values.md](07-values.md) — 价值模型。

@@ -16,6 +16,8 @@ Agent 的身份、价值观、技能、信任、世界模型和审计历史都�
 - **认知必须交账** — 每个有界 episode 都以结构化 Outcome 收尾，并写入 world journal。
 - **行动受控** — 工具副作用统一经过价值检查、信任等级、可逆性分类、hold 窗口、undo、验证和审计。
 - **本地持久状态** — SQLite 与 `~/.daimon` 保存身份、承诺、记忆、技能、行动回执和运行历史。
+- **有界混合召回** — 每个 episode 围绕实际 trigger 融合 World 与 session/user 记忆，跨源去重后在可配置的 token 预算内注入标题和详情。
+- **Episode 记忆原子化** — episode 内工具发起的 commitment 与 identity 修改和 Outcome 一起提交；identity 文件通过可幂等重试、可检测冲突的 outbox 落盘。
 - **离线持续改进** — sleep 作业整固状态、蒸馏重复工作流、生成提案并维护运行时。
 - **模型回归门控** — replay 与确定性 canary 套件在模型晋升前比较行为变化。
 
@@ -121,6 +123,8 @@ daimon soul export                          # 导出可迁移的身份状态
 ## 配置与状态
 
 [configs/daimon.example.yaml](configs/daimon.example.yaml) 是权威配置地图。配置依次来自内置默认值、显式 `-c` 文件或自动发现文件、环境变量展开，以及持久化 feature 覆盖。
+
+`memory.context_token_budget` 限制每个 episode prompt 中召回记忆段的估算 token 数，默认值为 `1200`。World 检索默认不返回已经被 rollup 摘要覆盖的源 journal 行，只有调用方显式请求历史行时才会包含它们。
 
 用户状态位于 `~/.daimon`，包括身份与价值文档、attention 规则、技能、Agent 定义、MCP 配置、feature 状态和 SQLite 数据库。密钥应通过 `${VAR}` 引用注入，不应直接提交到 YAML。详见 [数据层说明](docs/architecture/19-data-layer.md)与[安全模型](SECURITY.md)。
 

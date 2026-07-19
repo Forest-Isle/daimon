@@ -16,6 +16,7 @@ import (
 	"github.com/Forest-Isle/daimon/internal/agent"
 	"github.com/Forest-Isle/daimon/internal/mind"
 	"github.com/Forest-Isle/daimon/internal/tool"
+	"github.com/Forest-Isle/daimon/internal/vcs"
 	"github.com/Forest-Isle/daimon/internal/world"
 )
 
@@ -161,6 +162,7 @@ func (r *Runner) Execute(ctx context.Context, req agent.CognitiveRequest) (resul
 		if done, err := r.world.OutcomeExists(ctx, episodeID); err != nil {
 			slog.Warn("episode: outcome-exists check failed; running anyway", "episode_id", episodeID, "err", err)
 		} else if done {
+			r.flushIdentityOutbox(ctx, episodeID)
 			return agent.CognitiveOutcome{Status: "done", Summary: "already handled (idempotent replay skip)"}, nil
 		}
 	}
@@ -176,6 +178,7 @@ func (r *Runner) Execute(ctx context.Context, req agent.CognitiveRequest) (resul
 			err = fmt.Errorf("episode panic: %v", rec)
 		}
 	}()
+	r.flushIdentityOutbox(ctx, "")
 
 	// Accumulate the tokens consumed across every provider call in this episode and
 	// record one cost row on whichever path the episode exits (normal close, salvage,
@@ -191,6 +194,7 @@ func (r *Runner) Execute(ctx context.Context, req agent.CognitiveRequest) (resul
 	// candidacy). Observational: the collector never affects the episode.
 	actions := &tool.ActionVerification{}
 	ctx = tool.WithActionCollector(ctx, actions)
+	ctx = tool.WithWorldMutationBuffer(ctx, &tool.WorldMutationBuffer{})
 
 	// Expose this episode's id to the work it dispatches: a sub-agent Spawn made
 	// from a tool call reads it (agent.EpisodeIDFromCtx) to link the child episode
@@ -306,6 +310,9 @@ func unverifiedActionCount(a *tool.ActionVerification) int {
 // close applies the outcome's world writes plus a journal entry, plants
 // follow-ups, records the turn-close event, and shapes the user-facing reply.
 func (r *Runner) close(ctx context.Context, req agent.CognitiveRequest, episodeID string, out Outcome, lastReply string, toolFailures, unverifiedActions int) agent.CognitiveOutcome {
+	if buffer := tool.WorldMutationBufferFromContext(ctx); buffer != nil {
+		out.WorldWrites = mergeWorldMutations(buffer.Snapshot(), out.WorldWrites)
+	}
 	// Expand follow-ups: watch/check persist as commitments transactionally with
 	// the outcome; timer follow-ups are planted into the heart for re-entry. Kind
 	// is normalized so casing/whitespace variants are not silently dropped.
@@ -335,6 +342,7 @@ func (r *Runner) close(ctx context.Context, req agent.CognitiveRequest, episodeI
 			// e.g. by the distiller).
 			return r.failEpisode(ctx, req, episodeID, "[world write failed: "+err.Error()+"] "+out.Summary)
 		}
+		r.flushIdentityOutbox(ctx, episodeID)
 	}
 
 	// Timer follow-ups are planted best-effort after the outcome commits: the
@@ -363,6 +371,60 @@ func (r *Runner) close(ctx context.Context, req agent.CognitiveRequest, episodeI
 	}
 	r.publishTurnClosed(req.SessionID, reply)
 	return agent.CognitiveOutcome{Status: out.Status, Reply: reply, Summary: out.Summary}
+}
+
+func (r *Runner) flushIdentityOutbox(ctx context.Context, episodeID string) {
+	if r == nil || r.world == nil || r.identity == nil {
+		return
+	}
+	paths, err := r.world.ApplyIdentityOutbox(ctx, *r.identity, episodeID)
+	if err != nil {
+		slog.Error("episode: apply identity outbox failed", "episode", episodeID, "err", err)
+	}
+	if len(paths) == 0 {
+		return
+	}
+	if err := vcs.EnsureRepo(ctx, r.identity.Dir); err != nil {
+		slog.Warn("episode: ensure identity repo failed", "err", err)
+		return
+	}
+	seen := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		if seen[path] {
+			continue
+		}
+		seen[path] = true
+		if _, _, err := vcs.Commit(ctx, r.identity.Dir, "world memory: "+path, path); err != nil {
+			slog.Warn("episode: commit identity outbox change failed", "path", path, "err", err)
+		}
+	}
+}
+
+func mergeWorldMutations(groups ...[]world.Mutation) []world.Mutation {
+	var result []world.Mutation
+	seen := make(map[string]bool)
+	for _, group := range groups {
+		for _, mutation := range group {
+			key := mutationKey(mutation)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			result = append(result, mutation)
+		}
+	}
+	return result
+}
+
+func mutationKey(mutation world.Mutation) string {
+	var body any
+	canonical := mutation.Body
+	if json.Unmarshal(mutation.Body, &body) == nil {
+		if encoded, err := json.Marshal(body); err == nil {
+			canonical = encoded
+		}
+	}
+	return mutation.Op + "\x00" + mutation.Target + "\x00" + string(canonical)
 }
 
 // followUpCommitment turns a watch/check follow-up into a commitment.create

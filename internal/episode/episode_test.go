@@ -2,6 +2,7 @@ package episode
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -196,6 +197,45 @@ func TestExecuteIdempotentReplaySkip(t *testing.T) {
 	}
 }
 
+func TestExecuteIdempotentReplayFlushesPendingIdentityOutbox(t *testing.T) {
+	db := openEpisodeWorldTestDB(t)
+	ws := world.NewStore(db.DB)
+	identity := &world.Identity{Dir: filepath.Join(t.TempDir(), "identity")}
+	provider := &episodeTestProvider{}
+	runner := NewRunner(provider, ws, identity, nil)
+	content := "durable after replay\n"
+	body, err := json.Marshal(world.IdentityWriteIntent{
+		Content:      content,
+		ExpectedHash: world.IdentityContentHash(""),
+		ContentHash:  world.IdentityContentHash(content),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const episodeID = "evt-identity-replay"
+	if err := ws.ApplyOutcome(context.Background(), episodeID, []world.Mutation{{
+		Op: "identity.write", Target: "profile.md", Body: body,
+	}}, "identity committed", world.OutcomeMeta{}); err != nil {
+		t.Fatal(err)
+	}
+
+	req := chatRequest("remember", "remember")
+	req.EpisodeID = episodeID
+	if _, err := runner.Execute(context.Background(), req); err != nil {
+		t.Fatalf("Execute() error = %v", err)
+	}
+	if len(provider.requests) != 0 {
+		t.Fatalf("idempotent replay called provider %d times", len(provider.requests))
+	}
+	got, err := os.ReadFile(filepath.Join(identity.Dir, "profile.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != content {
+		t.Fatalf("identity content = %q, want %q", got, content)
+	}
+}
+
 func TestExecuteMaxIterationsSalvage(t *testing.T) {
 	streams := make([]providerResponse, defaultMaxIterations)
 	for i := range streams {
@@ -311,6 +351,95 @@ func TestExecuteWorldWriteFailureStillRecordsTrace(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("bad-write episode left no outcome journal: %#v", journal)
+	}
+}
+
+func TestCloseCommitsStagedToolMutationsAtomically(t *testing.T) {
+	runner, ws := testRunner(t, &episodeTestProvider{})
+	body, err := json.Marshal(world.Commitment{
+		ID: "commit_staged", Kind: "project", Title: "Commit with episode", State: "active",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buffer := &tool.WorldMutationBuffer{}
+	buffer.Stage(world.Mutation{Op: "commitment.create", Body: body})
+	ctx := tool.WithWorldMutationBuffer(context.Background(), buffer)
+
+	out := runner.close(ctx, chatRequest("commit memory", "commit memory"), "ep_staged", Outcome{
+		Status: "done", Summary: "committed staged memory",
+	}, "", 0, 0)
+	if out.Status != "done" {
+		t.Fatalf("close status = %q, summary=%q", out.Status, out.Summary)
+	}
+	commitments, err := ws.ListCommitments(context.Background(), []string{"active"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(commitments) != 1 || commitments[0].ID != "commit_staged" || commitments[0].SourceEpisode != "ep_staged" {
+		t.Fatalf("committed staged mutations = %#v", commitments)
+	}
+}
+
+func TestCloseFlushesCommittedIdentityOutbox(t *testing.T) {
+	db := openEpisodeWorldTestDB(t)
+	ws := world.NewStore(db.DB)
+	identity := &world.Identity{Dir: filepath.Join(t.TempDir(), "identity")}
+	runner := NewRunner(&episodeTestProvider{}, ws, identity, nil)
+	intent := world.IdentityWriteIntent{
+		Content:      "prefers deterministic memory\n",
+		ExpectedHash: world.IdentityContentHash(""),
+		ContentHash:  world.IdentityContentHash("prefers deterministic memory\n"),
+	}
+	body, err := json.Marshal(intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buffer := &tool.WorldMutationBuffer{}
+	buffer.Stage(world.Mutation{Op: "identity.write", Target: "preferences/memory.md", Body: body})
+	ctx := tool.WithWorldMutationBuffer(context.Background(), buffer)
+
+	out := runner.close(ctx, chatRequest("remember preference", "remember preference"), "ep_identity_flush", Outcome{
+		Status: "done", Summary: "updated identity",
+	}, "", 0, 0)
+	if out.Status != "done" {
+		t.Fatalf("close status = %q, summary=%q", out.Status, out.Summary)
+	}
+	content, err := os.ReadFile(filepath.Join(identity.Dir, "preferences", "memory.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != intent.Content {
+		t.Fatalf("identity content = %q, want %q", content, intent.Content)
+	}
+}
+
+func TestCloseRollsBackStagedToolMutationsWithInvalidOutcomeWrite(t *testing.T) {
+	runner, ws := testRunner(t, &episodeTestProvider{})
+	body, err := json.Marshal(world.Commitment{
+		ID: "commit_rollback_staged", Kind: "project", Title: "Must roll back", State: "active",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buffer := &tool.WorldMutationBuffer{}
+	buffer.Stage(world.Mutation{Op: "commitment.create", Body: body})
+	ctx := tool.WithWorldMutationBuffer(context.Background(), buffer)
+
+	out := runner.close(ctx, chatRequest("fail atomically", "fail atomically"), "ep_staged_failure", Outcome{
+		Status:      "done",
+		Summary:     "invalid close",
+		WorldWrites: []world.Mutation{{Op: "bogus.op"}},
+	}, "", 0, 0)
+	if out.Status != "failed" {
+		t.Fatalf("close status = %q, summary=%q", out.Status, out.Summary)
+	}
+	commitments, err := ws.ListCommitments(context.Background(), nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(commitments) != 0 {
+		t.Fatalf("staged mutation escaped rollback: %#v", commitments)
 	}
 }
 
@@ -883,31 +1012,35 @@ func TestComposeSystemContent(t *testing.T) {
 	}
 }
 
-// TestComposeSystemUsesWorldMemories verifies the strangler switch: when the
-// world model has entries relevant to the goal, the Relevant Memories section is
-// sourced from world.Retrieve, and the legacy req.Memories is not used.
-func TestComposeSystemUsesWorldMemories(t *testing.T) {
+// TestComposeSystemFusesWorldAndLegacyMemories verifies the migration path:
+// canonical World hits and legacy candidates are assembled together instead of
+// the first non-empty source suppressing the other one.
+func TestComposeSystemFusesWorldAndLegacyMemories(t *testing.T) {
 	db := openEpisodeWorldTestDB(t)
 	ws := world.NewStore(db.DB)
 	ctx := context.Background()
 	if err := ws.AppendJournal(ctx, world.JournalEntry{
-		ID: "j_storage", Kind: "decision", Summary: "chose SQLite for local storage",
+		ID: "j_storage", Kind: "decision", Summary: "chose SQLite for local storage", Detail: "WAL mode preserves durable local writes",
 	}); err != nil {
 		t.Fatalf("AppendJournal: %v", err)
 	}
 
 	system := composeSystem(ctx, agent.CognitiveRequest{
-		Goal:     "what storage engine did we choose",
+		Goal:     "Respond to the user's message",
+		Trigger:  "what SQLite storage mode did we choose",
 		Memories: "LEGACY_MEMORY_SENTINEL",
 	}, ws, &world.Identity{Dir: t.TempDir()}, nil)
 
 	if !strings.Contains(system, "chose SQLite for local storage") {
 		t.Fatalf("expected world journal hit in memories section:\n%s", system)
 	}
-	if strings.Contains(system, "LEGACY_MEMORY_SENTINEL") {
-		t.Fatalf("legacy memories should be superseded when world has hits:\n%s", system)
+	if !strings.Contains(system, "WAL mode preserves durable local writes") {
+		t.Fatalf("expected world journal detail in memories section:\n%s", system)
 	}
-	if !strings.Contains(system, "[decision]") {
+	if !strings.Contains(system, "LEGACY_MEMORY_SENTINEL") {
+		t.Fatalf("legacy memory should be fused with world hits:\n%s", system)
+	}
+	if !strings.Contains(system, "[world/journal/decision]") {
 		t.Fatalf("expected kind label in memories section:\n%s", system)
 	}
 }

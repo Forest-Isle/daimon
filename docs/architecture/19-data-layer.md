@@ -10,7 +10,7 @@
 - **FTS5 优雅降级**：启动探测 FTS5，不可用回退 LIKE。
 - **store 保持 clock-free**：时间戳由调用方传入（如 `costs.OccurredAt`），便于确定性测试。
 
-## 迁移时间线（35 文件，编号至 041）
+## 迁移时间线（38 文件，编号至 044）
 
 编号有跳号（002-005/007/011 缺）= 历史 squash/drop。**三个 DROP 迁移是绞杀者改造的拆除现场**——旧 IronClaw 子系统被逐表移除：
 
@@ -38,7 +38,7 @@
 | `agent_replays` / `agent_replay_events` | 021 | 回放录制（DB 侧）|
 | `sidechain_entries` | 015 | 子代理链（agent_id/chain_id）|
 
-### 世界模型（027/032/035 — [06-world.md](06-world.md)）
+### 世界模型（027/032/035/044 — [06-world.md](06-world.md)）
 
 ```sql
 -- 027_world_model.sql
@@ -51,6 +51,7 @@ journal(id, episode_id, kind, summary, detail, occurred_at, rollup_id)
 - `032_world_fts`：`journal_fts` / `commitments_fts`（FTS5 虚表）+ ai/ad/au 触发器同步。
 - `035_journal_parent`：`parent_episode_id` 列 + 索引（父子情节链）。
 - `038_value_created`：journal 扩 `value_created_usd` 列（[12-economy.md](12-economy.md)）。
+- `044_world_identity_outbox`：`world_identity_outbox(id, episode_id, ordinal, path, content, expected_hash, content_hash, state, attempts, last_error, created_at, applied_at)`；同一 Outcome 事务持久化 identity 文件替换 intent，`UNIQUE(episode_id, ordinal)` 保证确定性编号，state 为 `pending|failed|applied|conflict`。
 - journal 还含 `fact`（身份事实 upsert/delete kind 守卫）。
 
 ### 行动层（028 — [08-action.md](08-action.md)）
@@ -113,6 +114,7 @@ holds(id PK, receipt_id, tool_name, payload, execute_at, state, ...)
 ## 幂等机制
 
 - **journal outcome 幂等**：`ApplyOutcome` 用 `journal_outcome_<episodeID>` 哨兵 id，重投跳过（[06-world.md](06-world.md)）。
+- **identity outbox 幂等**：intent id 为 `identity_outbox_<episodeID>_<ordinal>`；当前文件已等于 `content_hash` 时只补记 applied，等于 `expected_hash` 时原子替换，两者都不等则保留外部修改并转 `conflict`。pending/failed 在后续 episode 重试。
 - **events 去重**：`UNIQUE(source, dedup_key)` INSERT OR IGNORE（[02-heart.md](02-heart.md)）。
 - **hold CAS**：`ClaimHold` pending→executing 原子转移，绝不双发。
 - **FTS5 触发器**：journal/commitments 增删改自动同步虚表。
@@ -125,5 +127,6 @@ holds(id PK, receipt_id, tool_name, payload, execute_at, state, ...)
 | 嵌入迁移字母序自动应用 | 可复现 | 启动即 schema 最新，无手工迁移 |
 | DROP 迁移逐表拆旧 | 绞杀者 | 新路径跑通后移除 legacy 表 |
 | store clock-free | 可测 | 时间由调用方传，确定性断言 |
+| SQLite outbox 桥接 identity 文件 | 原子交账 | DB 与文件系统不能共享事务；先固化 intent，再以哈希 CAS 安全重放 |
 
 下一篇：[20-security-governance.md](20-security-governance.md) — 安全与治理。

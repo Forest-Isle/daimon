@@ -77,7 +77,7 @@ action 段在 permission 放行后、activity 之前——只看到被许可的�
 
 | 类别 | 工具 | 说明 |
 |---|---|---|
-| 世界模型 | `world_read` `world_edit` `commitment` | 读写三层世界（[06-world.md](06-world.md)）|
+| 世界模型 | `world_read` `world_edit` `commitment` | 读写三层世界；`world_read section=search` 支持排名检索（[06-world.md](06-world.md)）|
 | 价值 | `values` | 读写用户价值条目 |
 | Shell | `bash`（channel-routing backend）`test_run` | host/seatbelt 后端路由 |
 | 文件 | `file_read` `file_write` `file_edit` `file_patch` `file_list` | 路径围栏 |
@@ -88,6 +88,14 @@ action 段在 permission 放行后、activity 之前——只看到被许可的�
 | 元 | `tool_search`（DeferredCatalog）| 按需加载工具目录 |
 | 子代理 | `workflow`（multiAgent 就绪时）| 子代理编排 |
 | 内核保留 | `episode_close` | episode 运行时注入（非 registry）|
+
+### Episode 内 World mutation 缓冲
+
+`episode.Runner` 在 ctx 中安装每 episode 独占的 `WorldMutationBuffer`。`commitment create/update` 与 `world_edit` 检测到该缓冲区后，只生成 `world.Mutation`，不立即改 SQLite/文件系统；`commitment list` 把暂存 create/update 投影到数据库快照上，因此同一 episode 具备 read-your-writes。`close` 将缓冲 mutation 合并进 Outcome，再由 `world.ApplyOutcome` 原子提交。若 provider、工具或 Outcome 事务失败，暂存写随 ctx 丢弃，不会留下与 journal 脱节的记忆。
+
+`world_edit` 暂存的是同一路径的“最终完整内容”，而不是不可幂等的 append 操作；连续 append 会先读取之前的暂存投影。事务只写 identity outbox，提交后的原子文件替换、哈希冲突检测和 Git commit 由 episode runner 完成。未处于 episode ctx 时，这两个工具保持原有即时写行为，兼容 CLI/直接调用方。
+
+`world_read section=search` 接收 `query`、`kinds`、`limit` 与 `include_rolled_up`。默认不返回已被 rollup 表示的源 journal 行；显式历史调查才打开 `include_rolled_up`。
 
 ## 沙箱后端
 
@@ -111,7 +119,7 @@ codebase index（嵌入）在 gateway-lifetime ctx 上独立 goroutine 跑（不
 ## 跨包接缝
 
 - **→ action**：行动拦截器挂在链上。
-- **→ world / values / memory**：对应工具读写。
+- **→ world / values / memory**：对应工具读写；World 写在 episode ctx 中先经 mutation buffer 暂存。
 - **← gateway**：`InitTools` 装配；notifier/approver/audit sink 由 gateway 提供。
 - **→ mcp**：MCP 工具经 adapter 注入 registry。
 

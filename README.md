@@ -16,6 +16,8 @@ The agent's identity, values, skills, trust, world model, and audit history live
 - **Accountable cognition** — each bounded episode ends with a structured outcome recorded in the world journal.
 - **Governed actions** — value checks, trust levels, reversibility classes, hold windows, undo, verification, and audit surround tool side effects.
 - **Durable local state** — SQLite plus `~/.daimon` store identity, commitments, memory, skills, receipts, and runtime history.
+- **Bounded hybrid recall** — each episode fuses World and session/user memory around the actual trigger, deduplicates results, and packs titles plus details under a configurable token budget.
+- **Atomic episode memory** — commitment and identity edits made by tools inside an episode commit with its outcome; identity files are applied through an idempotent, conflict-detecting outbox.
 - **Offline improvement** — sleep jobs consolidate state, distill repeated workflows, generate proposals, and maintain the runtime.
 - **Model regression gates** — replay and deterministic canary suites compare provider changes before promotion.
 
@@ -131,6 +133,8 @@ Run `daimon <command> --help` for exact flags. The full command map is in the [C
 ## Configuration and state
 
 The canonical configuration map is [configs/daimon.example.yaml](configs/daimon.example.yaml). Configuration is resolved from built-in defaults, an explicit `-c` file or auto-discovered file, environment-variable expansion, and persistent feature overrides.
+
+`memory.context_token_budget` caps the estimated tokens used by the recalled-memory section of each episode prompt; the default is `1200`. World retrieval omits journal source rows already represented by a rollup unless a caller explicitly requests historical rows.
 
 User-owned state lives under `~/.daimon`, including identity and values documents, attention rules, skills, agent definitions, MCP configuration, feature state, and the SQLite database. Secrets should be injected through `${VAR}` references rather than committed to YAML. See the [data-layer guide](docs/architecture/19-data-layer.md) and [security model](SECURITY.md).
 

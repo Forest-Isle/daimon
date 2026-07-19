@@ -105,10 +105,11 @@ func (lm *LifecycleManager) Process(ctx context.Context, fact ExtractedFact, ses
 	}
 
 	similar, err := lm.store.Search(ctx, SearchQuery{
-		Text:   fact.Content,
-		Limit:  5,
-		UserID: userID,
-		Scopes: []MemoryScope{scope, ScopeUser},
+		Text:      fact.Content,
+		Limit:     5,
+		SessionID: sessionID,
+		UserID:    userID,
+		Scopes:    []MemoryScope{scope, ScopeUser},
 	})
 	if err != nil {
 		slog.Warn("lifecycle: similarity search failed", "err", err)

@@ -35,6 +35,9 @@ func (ms *MemorySubsystem) Cortex() *memory.UnifiedRetriever           { return 
 func (ms *MemorySubsystem) MemoryDir() string                          { return ms.memoryDir }
 
 func InitMemorySystem(features *FeatureSubsystem, cfg *config.Config, builder *agent.DepsBuilder, provider mind.Provider, db *store.DB, toolsReg *tool.Registry) *MemorySubsystem {
+	// World recall remains active when the legacy memory feature is disabled, so
+	// its prompt budget must not be hidden behind that feature gate.
+	builder.Memory.ContextTokenBudget = cfg.Memory.ContextTokenBudget
 	if !features.IsEnabled("memory") {
 		return &MemorySubsystem{}
 	}

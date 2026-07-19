@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -32,7 +31,7 @@ func NewWorldReadTool(store *world.Store, identity world.Identity) *WorldReadToo
 
 func (t *WorldReadTool) Name() string { return "world_read" }
 func (t *WorldReadTool) Description() string {
-	return "Read world state: identity digest, active commitments digest, or recent journal entries."
+	return "Read world state: identity digest, active commitments, recent journal entries, or ranked memory search results."
 }
 func (t *WorldReadTool) RequiresApproval() bool { return false }
 func (t *WorldReadTool) IsReadOnly() bool       { return true }
@@ -52,12 +51,28 @@ func (t *WorldReadTool) InputSchema() map[string]any {
 		"properties": map[string]any{
 			"section": map[string]any{
 				"type":        "string",
-				"enum":        []string{"identity", "commitments", "journal"},
+				"enum":        []string{"identity", "commitments", "journal", "search"},
 				"description": "World section to read (default: commitments)",
+			},
+			"query": map[string]any{
+				"type":        "string",
+				"description": "Free-text World memory query (search only)",
+			},
+			"kinds": map[string]any{
+				"type":        "array",
+				"description": "Optional journal kinds to include in search",
+				"items": map[string]any{
+					"type": "string",
+					"enum": []string{"outcome", "decision", "correction", "fact", "rollup"},
+				},
+			},
+			"include_rolled_up": map[string]any{
+				"type":        "boolean",
+				"description": "Include source journal rows already represented by a rollup (search only; default false)",
 			},
 			"limit": map[string]any{
 				"type":        "integer",
-				"description": "Maximum journal entries to return (journal only; default: 20)",
+				"description": "Maximum results to return (journal or search; defaults: journal 20, search 8)",
 			},
 			"due_within": map[string]any{
 				"type":        "string",
@@ -68,9 +83,12 @@ func (t *WorldReadTool) InputSchema() map[string]any {
 }
 
 type worldReadInput struct {
-	Section   string `json:"section"`
-	Limit     int    `json:"limit"`
-	DueWithin string `json:"due_within"`
+	Section         string   `json:"section"`
+	Query           string   `json:"query"`
+	Kinds           []string `json:"kinds"`
+	Limit           int      `json:"limit"`
+	DueWithin       string   `json:"due_within"`
+	IncludeRolledUp bool     `json:"include_rolled_up"`
 }
 
 func (t *WorldReadTool) Execute(ctx context.Context, input []byte) (Result, error) {
@@ -98,9 +116,36 @@ func (t *WorldReadTool) Execute(ctx context.Context, input []byte) (Result, erro
 			return Result{Error: "world_read journal: " + err.Error()}, nil
 		}
 		return Result{Output: formatJournalEntries(entries)}, nil
+	case "search":
+		hits, err := t.store.Retrieve(ctx, world.Query{
+			Text:            in.Query,
+			Kinds:           in.Kinds,
+			Limit:           in.Limit,
+			IncludeRolledUp: in.IncludeRolledUp,
+		})
+		if err != nil {
+			return Result{Error: "world_read search: " + err.Error()}, nil
+		}
+		return Result{Output: formatWorldHits(hits)}, nil
 	default:
-		return Result{Error: fmt.Sprintf("world_read: unknown section %q (valid: identity, commitments, journal)", section)}, nil
+		return Result{Error: fmt.Sprintf("world_read: unknown section %q (valid: identity, commitments, journal, search)", section)}, nil
 	}
+}
+
+func formatWorldHits(hits []world.Hit) string {
+	if len(hits) == 0 {
+		return "No matching world memories."
+	}
+	var b strings.Builder
+	for _, hit := range hits {
+		label := strings.Trim(hit.Source+"/"+hit.Kind, "/")
+		content := compactWorldLine(hit.Title)
+		if detail := compactWorldLine(hit.Text); detail != "" && !strings.EqualFold(content, detail) {
+			content += " — " + detail
+		}
+		fmt.Fprintf(&b, "%s [%s] %s\n", hit.ID, label, content)
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // CommitmentTool creates, updates, and lists commitments.
@@ -226,14 +271,24 @@ func (t *CommitmentTool) handleCreate(ctx context.Context, in commitmentInput) (
 		return Result{Error: "commitment create: title is required"}, nil
 	}
 	id := "commitment_" + uuid.NewString()
-	if err := t.store.CreateCommitment(ctx, world.Commitment{
+	commitment := world.Commitment{
 		ID:      id,
 		Kind:    kind,
 		Title:   title,
 		Body:    in.Body,
+		State:   "active",
 		DueAt:   in.DueAt,
 		Horizon: in.Horizon,
-	}); err != nil {
+	}
+	if buffer := WorldMutationBufferFromContext(ctx); buffer != nil {
+		body, err := json.Marshal(commitment)
+		if err != nil {
+			return Result{Error: "commitment create: " + err.Error()}, nil
+		}
+		buffer.Stage(world.Mutation{Op: "commitment.create", Body: body})
+		return Result{Output: fmt.Sprintf("commitment staged: %s (commits with episode outcome)", id)}, nil
+	}
+	if err := t.store.CreateCommitment(ctx, commitment); err != nil {
 		return Result{Error: "commitment create: " + err.Error()}, nil
 	}
 	return Result{Output: fmt.Sprintf("commitment created: %s", id)}, nil
@@ -266,6 +321,22 @@ func (t *CommitmentTool) handleUpdate(ctx context.Context, in commitmentInput, r
 		set["horizon"] = in.Horizon
 	}
 
+	if buffer := WorldMutationBufferFromContext(ctx); buffer != nil {
+		commitments, err := t.store.ListCommitments(ctx, nil, "")
+		if err != nil {
+			return Result{Error: "commitment update: " + err.Error()}, nil
+		}
+		commitments = projectCommitments(commitments, buffer.Snapshot())
+		if !containsCommitment(commitments, id) {
+			return Result{Error: fmt.Sprintf("commitment update: commitment %q not found", id)}, nil
+		}
+		body, err := json.Marshal(set)
+		if err != nil {
+			return Result{Error: "commitment update: " + err.Error()}, nil
+		}
+		buffer.Stage(world.Mutation{Op: "commitment.update", Target: id, Body: body})
+		return Result{Output: "commitment staged: " + id + " (commits with episode outcome)"}, nil
+	}
 	if err := t.store.UpdateCommitment(ctx, id, set); err != nil {
 		return Result{Error: "commitment update: " + err.Error()}, nil
 	}
@@ -281,11 +352,104 @@ func (t *CommitmentTool) handleList(ctx context.Context, in commitmentInput) (Re
 		}
 		states = append(states, normalized)
 	}
-	commitments, err := t.store.ListCommitments(ctx, states, "")
+	queryStates := states
+	buffer := WorldMutationBufferFromContext(ctx)
+	if buffer != nil {
+		queryStates = nil
+	}
+	commitments, err := t.store.ListCommitments(ctx, queryStates, "")
 	if err != nil {
 		return Result{Error: "commitment list: " + err.Error()}, nil
 	}
+	if buffer != nil {
+		commitments = projectCommitments(commitments, buffer.Snapshot())
+		commitments = filterCommitmentStates(commitments, states)
+	}
 	return Result{Output: formatCommitments(commitments)}, nil
+}
+
+func containsCommitment(commitments []world.Commitment, id string) bool {
+	for _, commitment := range commitments {
+		if commitment.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func projectCommitments(base []world.Commitment, mutations []world.Mutation) []world.Commitment {
+	result := append([]world.Commitment(nil), base...)
+	index := make(map[string]int, len(result))
+	for i, commitment := range result {
+		index[commitment.ID] = i
+	}
+	for _, mutation := range mutations {
+		switch mutation.Op {
+		case "commitment.create":
+			var commitment world.Commitment
+			if json.Unmarshal(mutation.Body, &commitment) != nil || commitment.ID == "" {
+				continue
+			}
+			if commitment.State == "" {
+				commitment.State = "active"
+			}
+			if i, ok := index[commitment.ID]; ok {
+				result[i] = commitment
+			} else {
+				index[commitment.ID] = len(result)
+				result = append(result, commitment)
+			}
+		case "commitment.update":
+			i, ok := index[strings.TrimSpace(mutation.Target)]
+			if !ok {
+				continue
+			}
+			var set map[string]any
+			if json.Unmarshal(mutation.Body, &set) != nil {
+				continue
+			}
+			applyCommitmentProjection(&result[i], set)
+		}
+	}
+	return result
+}
+
+func applyCommitmentProjection(commitment *world.Commitment, set map[string]any) {
+	for field, value := range set {
+		text, ok := value.(string)
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(field) {
+		case "title":
+			commitment.Title = text
+		case "body":
+			commitment.Body = text
+		case "state":
+			commitment.State = text
+		case "due_at", "dueat":
+			commitment.DueAt = text
+		case "horizon":
+			commitment.Horizon = text
+		}
+	}
+}
+
+func filterCommitmentStates(commitments []world.Commitment, states []string) []world.Commitment {
+	if len(states) == 0 {
+		return commitments
+	}
+	allowed := make(map[string]bool, len(states))
+	for _, state := range states {
+		allowed[state] = true
+	}
+	filtered := make([]world.Commitment, 0, len(commitments))
+	for _, commitment := range commitments {
+		if allowed[commitment.State] {
+			filtered = append(filtered, commitment)
+		}
+	}
+	return filtered
 }
 
 // WorldEditTool writes identity files inside the fenced world identity root.
@@ -321,7 +485,7 @@ func (t *WorldEditTool) ExtractPaths(input []byte) ([]string, error) {
 	if err := json.Unmarshal(input, &in); err != nil {
 		return nil, err
 	}
-	path, _, err := t.resolveIdentityPath(in.File)
+	path, _, err := t.identity.ResolveWritePath(in.File)
 	if err != nil || path == "" {
 		return nil, err
 	}
@@ -368,11 +532,36 @@ func (t *WorldEditTool) Execute(ctx context.Context, input []byte) (Result, erro
 		return Result{Error: "world_edit: content is required"}, nil
 	}
 
-	path, displayPath, err := t.resolveIdentityPath(in.File)
+	path, displayPath, err := t.identity.ResolveWritePath(in.File)
 	if err != nil {
 		return Result{Error: err.Error()}, nil
 	}
-	if err := ensureWorldEditParent(path, t.identity.Dir); err != nil {
+	if buffer := WorldMutationBufferFromContext(ctx); buffer != nil {
+		if err := t.identity.ValidateWritePath(path); err != nil {
+			return Result{Error: err.Error()}, nil
+		}
+		diskContent, err := os.ReadFile(path)
+		if err != nil && !os.IsNotExist(err) {
+			return Result{Error: "world_edit: " + err.Error()}, nil
+		}
+		before := world.ProjectedIdentityContent(displayPath, string(diskContent), buffer.Snapshot())
+		after := in.Content
+		if in.Append {
+			after = before + in.Content
+		}
+		intent := world.IdentityWriteIntent{
+			Content:      after,
+			ExpectedHash: world.IdentityContentHash(before),
+			ContentHash:  world.IdentityContentHash(after),
+		}
+		body, err := json.Marshal(intent)
+		if err != nil {
+			return Result{Error: "world_edit: " + err.Error()}, nil
+		}
+		buffer.Stage(world.Mutation{Op: "identity.write", Target: displayPath, Body: body})
+		return Result{Output: fmt.Sprintf("world identity file staged: %s (commits with episode outcome)", displayPath)}, nil
+	}
+	if err := t.identity.PrepareWritePath(path); err != nil {
 		return Result{Error: err.Error()}, nil
 	}
 
@@ -401,122 +590,6 @@ func (t *WorldEditTool) Execute(ctx context.Context, input []byte) (Result, erro
 		slog.Warn("world_edit: commit identity change failed", "err", err)
 	}
 	return Result{Output: fmt.Sprintf("world identity file %s: %s", action, displayPath)}, nil
-}
-
-func (t *WorldEditTool) resolveIdentityPath(file string) (string, string, error) {
-	file = strings.TrimSpace(file)
-	if file == "" {
-		return "", "", fmt.Errorf("world_edit: file is required")
-	}
-	if filepath.IsAbs(file) {
-		return "", "", fmt.Errorf("world_edit: file must be a relative path inside the identity root")
-	}
-	clean := filepath.Clean(file)
-	if clean == "." || clean == string(filepath.Separator) {
-		return "", "", fmt.Errorf("world_edit: file must name a file inside the identity root")
-	}
-	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-		return "", "", fmt.Errorf("world_edit: path %q escapes identity root", file)
-	}
-
-	root, err := filepath.Abs(filepath.Clean(t.identity.Dir))
-	if err != nil {
-		return "", "", fmt.Errorf("world_edit: resolve identity root: %w", err)
-	}
-	target := filepath.Join(root, clean)
-	if !pathWithinRoot(root, target) {
-		return "", "", fmt.Errorf("world_edit: path %q escapes identity root", file)
-	}
-	return target, clean, nil
-}
-
-func ensureWorldEditParent(target, root string) error {
-	rootAbs, err := filepath.Abs(filepath.Clean(root))
-	if err != nil {
-		return fmt.Errorf("world_edit: resolve identity root: %w", err)
-	}
-	if err := os.MkdirAll(rootAbs, 0o755); err != nil {
-		return fmt.Errorf("world_edit: ensure identity root: %w", err)
-	}
-	rootReal, err := filepath.EvalSymlinks(rootAbs)
-	if err != nil {
-		return fmt.Errorf("world_edit: resolve identity root symlinks: %w", err)
-	}
-
-	if err := rejectExistingSymlinkEscape(rootAbs, rootReal, target); err != nil {
-		return err
-	}
-
-	parent := filepath.Dir(target)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return fmt.Errorf("world_edit: create parent dirs: %w", err)
-	}
-	parentReal, err := filepath.EvalSymlinks(parent)
-	if err != nil {
-		return fmt.Errorf("world_edit: resolve parent symlinks: %w", err)
-	}
-	if !pathWithinRoot(rootReal, parentReal) {
-		return fmt.Errorf("world_edit: symlink target %q escapes identity root", parent)
-	}
-	if _, err := os.Lstat(target); err == nil {
-		targetReal, evalErr := filepath.EvalSymlinks(target)
-		if evalErr != nil {
-			return fmt.Errorf("world_edit: resolve target symlinks: %w", evalErr)
-		}
-		if !pathWithinRoot(rootReal, targetReal) {
-			return fmt.Errorf("world_edit: symlink target %q escapes identity root", target)
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("world_edit: inspect target: %w", err)
-	}
-	return nil
-}
-
-func rejectExistingSymlinkEscape(rootAbs, rootReal, target string) error {
-	rel, err := filepath.Rel(rootAbs, target)
-	if err != nil {
-		return fmt.Errorf("world_edit: resolve relative target: %w", err)
-	}
-	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return fmt.Errorf("world_edit: path %q escapes identity root", target)
-	}
-
-	parts := strings.Split(rel, string(filepath.Separator))
-	current := rootAbs
-	for _, part := range parts {
-		if part == "" {
-			continue
-		}
-		current = filepath.Join(current, part)
-		info, err := os.Lstat(current)
-		if os.IsNotExist(err) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("world_edit: inspect path: %w", err)
-		}
-		if info.Mode()&os.ModeSymlink == 0 {
-			continue
-		}
-		realPath, err := filepath.EvalSymlinks(current)
-		if err != nil {
-			return fmt.Errorf("world_edit: resolve symlink: %w", err)
-		}
-		if !pathWithinRoot(rootReal, realPath) {
-			return fmt.Errorf("world_edit: symlink target %q escapes identity root", current)
-		}
-	}
-	return nil
-}
-
-func pathWithinRoot(root, path string) bool {
-	root = filepath.Clean(root)
-	path = filepath.Clean(path)
-	rel, err := filepath.Rel(root, path)
-	if err != nil {
-		return false
-	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))
 }
 
 func normalizeCommitmentKind(kind, op string) (string, error) {

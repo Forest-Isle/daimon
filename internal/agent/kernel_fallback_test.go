@@ -94,3 +94,32 @@ func TestAgentKernelFailureFallbackRequiresExplicitConfig(t *testing.T) {
 		t.Fatalf("legacy reply not sent: %#v", ch.sent)
 	}
 }
+
+func TestAgentKernelKeepsUserMessageInTrigger(t *testing.T) {
+	db := newTestDB(t)
+	deps := AgentDeps{
+		Core: CoreDeps{
+			Tools:    tool.NewRegistry(),
+			Sessions: session.NewManager(db),
+			DB:       db,
+			Cfg:      config.AgentConfig{MaxIterations: 1},
+			LLMCfg:   config.LLMConfig{Model: "test-model", MaxTokens: 100},
+		},
+	}.WithDefaults()
+	a := NewAgent(&deps, &LinearLoop{}, NewEventBus())
+	kernel := &fakeKernel{outcome: CognitiveOutcome{Status: "done", Summary: "done"}}
+	a.SetKernel(kernel, true)
+
+	const userText = "explain the SQLite WAL memory decision"
+	if err := a.HandleMessage(context.Background(), &kernelCaptureChannel{}, channel.InboundMessage{
+		Channel: "test", ChannelID: "u1", Text: userText,
+	}); err != nil {
+		t.Fatalf("HandleMessage() error = %v", err)
+	}
+	if kernel.req.Goal != "Respond to the user's message" || kernel.req.Trigger != userText {
+		t.Fatalf("goal/trigger = %q/%q, want stable goal and actual user trigger", kernel.req.Goal, kernel.req.Trigger)
+	}
+	if kernel.req.MemoryTokenBudget <= 0 {
+		t.Fatalf("memory token budget = %d, want positive default", kernel.req.MemoryTokenBudget)
+	}
+}

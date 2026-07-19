@@ -3,6 +3,7 @@ package episode
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/Forest-Isle/daimon/internal/agent"
@@ -63,27 +64,48 @@ func identityDigest(id *world.Identity) string {
 	return "Not yet configured."
 }
 
-// relevantMemories assembles the "Relevant Memories" section from the world
-// model — journal entries and commitments retrieved for the episode goal. This
-// is the strangler switch from the legacy memory package: world.Retrieve is the
-// primary source; req.Memories (legacy injection) is used only as a fallback
-// while the memory package is still present. Once the replay harness confirms
-// assembly quality, the legacy path and req.Memories can be removed.
+// relevantMemories delegates retrieval, cross-source fusion, deduplication, and
+// token packing to the World ContextAssembler. Structured legacy candidates
+// remain a migration input; preformatted req.Memories is retained only for
+// direct callers that have not moved to RecalledMemories yet.
 func relevantMemories(ctx context.Context, ws *world.Store, req agent.CognitiveRequest) string {
-	if ws != nil {
-		if hits, err := ws.Retrieve(ctx, world.Query{Text: req.Goal, Limit: 6}); err == nil && len(hits) > 0 {
-			var b strings.Builder
-			for _, h := range hits {
-				label := h.Kind
-				if label == "" {
-					label = h.Source
-				}
-				fmt.Fprintf(&b, "- [%s] %s\n", label, strings.TrimSpace(h.Title))
-			}
-			return strings.TrimRight(b.String(), "\n")
-		}
+	legacy := make([]world.RecallCandidate, 0, len(req.RecalledMemories)+1)
+	for _, candidate := range req.RecalledMemories {
+		legacy = append(legacy, world.RecallCandidate{
+			Source: candidate.Source,
+			ID:     candidate.ID,
+			Kind:   candidate.Kind,
+			Title:  candidate.Title,
+			Text:   candidate.Text,
+			Score:  candidate.Score,
+		})
 	}
-	return strings.TrimSpace(req.Memories)
+	if fallback := strings.TrimSpace(req.Memories); fallback != "" {
+		legacy = append(legacy, world.RecallCandidate{
+			Source: "legacy/formatted",
+			Kind:   "memory",
+			Text:   fallback,
+		})
+	}
+
+	pack, err := world.NewContextAssembler(ws).AssembleContext(ctx, world.RecallRequest{
+		QueryText:   req.Trigger,
+		Goal:        req.Goal,
+		Legacy:      legacy,
+		Limit:       8,
+		TokenBudget: req.MemoryTokenBudget,
+	})
+	if err != nil {
+		slog.Warn("episode: world memory recall degraded", "query_bytes", len(pack.Query), "err", err)
+	}
+	slog.Debug("episode: memory context assembled",
+		"query_bytes", len(pack.Query),
+		"world_candidates", pack.Trace.WorldCandidates,
+		"legacy_candidates", pack.Trace.LegacyCandidates,
+		"selected", pack.Trace.Selected,
+		"dropped", pack.Trace.Dropped,
+		"estimated_tokens", pack.EstimatedTokens)
+	return pack.Text
 }
 
 func commitmentsDigest(ctx context.Context, ws *world.Store) string {

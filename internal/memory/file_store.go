@@ -118,13 +118,22 @@ func (s *FileMemoryStore) Search(ctx context.Context, query SearchQuery) ([]Sear
 	whereClause := []string{"1=1"}
 	args := []interface{}{}
 
-	if query.UserID != "" {
-		whereClause = append(whereClause, "user_id = ?")
-		args = append(args, query.UserID)
-	}
-	if query.SessionID != "" {
-		whereClause = append(whereClause, "session_id = ?")
-		args = append(args, query.SessionID)
+	if len(query.Scopes) > 0 {
+		visibility, visibilityArgs := memoryVisibilityClause(query.Scopes, query.SessionID, query.UserID)
+		whereClause = append(whereClause, visibility)
+		args = append(args, visibilityArgs...)
+	} else {
+		// Preserve the Store API's historical exact filters when no explicit scope
+		// set is supplied. Scoped retrieval uses the union visibility predicate
+		// above, so session and user memories do not get accidentally ANDed.
+		if query.UserID != "" {
+			whereClause = append(whereClause, "user_id = ?")
+			args = append(args, query.UserID)
+		}
+		if query.SessionID != "" {
+			whereClause = append(whereClause, "session_id = ?")
+			args = append(args, query.SessionID)
+		}
 	}
 	if query.TypeFilter != "" {
 		whereClause = append(whereClause, "memory_type = ?")
@@ -206,6 +215,44 @@ func (s *FileMemoryStore) Search(ctx context.Context, query SearchQuery) ([]Sear
 		})
 	}
 	return results, nil
+}
+
+func memoryVisibilityClause(scopes []MemoryScope, sessionID, userID string) (string, []interface{}) {
+	seen := make(map[MemoryScope]bool, len(scopes))
+	clauses := make([]string, 0, len(scopes))
+	args := make([]interface{}, 0, len(scopes)*2)
+	for _, scope := range scopes {
+		if seen[scope] {
+			continue
+		}
+		seen[scope] = true
+		switch scope {
+		case ScopeSession:
+			// A missing session id must not widen a scoped query to every
+			// session. Binding the empty value keeps legacy unowned rows visible
+			// without leaking explicitly owned session memories.
+			clauses = append(clauses, "(scope = ? AND session_id = ?)")
+			args = append(args, scope, sessionID)
+		case ScopeUser:
+			clause := "(scope = ?"
+			args = append(args, scope)
+			if userID != "" {
+				// Empty user_id is the legacy local-single-user representation.
+				// Keep it visible while isolating records explicitly owned by a
+				// different user.
+				clause += " AND (user_id = ? OR user_id = '')"
+				args = append(args, userID)
+			}
+			clauses = append(clauses, clause+")")
+		default:
+			clauses = append(clauses, "(scope = ?)")
+			args = append(args, scope)
+		}
+	}
+	if len(clauses) == 0 {
+		return "0=1", nil
+	}
+	return "(" + strings.Join(clauses, " OR ") + ")", args
 }
 
 // idxRow holds a row from memory_index used during search.
@@ -290,14 +337,15 @@ func (s *FileMemoryStore) hybridSearch(ctx context.Context, query SearchQuery, i
 func (s *FileMemoryStore) rrfFusion(bm25Results, vectorResults map[string]float64, idMap map[string]idxRow) []scoredResult {
 	const k = 60.0
 	scores := make(map[string]float64)
+	bm25Weight, vectorWeight := normalizedFusionWeights(s.cfg.BM25Weight, s.cfg.VectorWeight)
 
 	bm25Sorted := sortByScore(bm25Results)
 	for rank, id := range bm25Sorted {
-		scores[id] += 1.0 / (k + float64(rank+1))
+		scores[id] += bm25Weight / (k + float64(rank+1))
 	}
 	vectorSorted := sortByScore(vectorResults)
 	for rank, id := range vectorSorted {
-		scores[id] += 1.0 / (k + float64(rank+1))
+		scores[id] += vectorWeight / (k + float64(rank+1))
 	}
 
 	for id, score := range scores {
@@ -325,6 +373,20 @@ func (s *FileMemoryStore) rrfFusion(bm25Results, vectorResults map[string]float6
 	return results
 }
 
+func normalizedFusionWeights(bm25, vector float64) (float64, float64) {
+	if bm25 < 0 {
+		bm25 = 0
+	}
+	if vector < 0 {
+		vector = 0
+	}
+	if bm25 == 0 && vector == 0 {
+		bm25, vector = 0.4, 0.6
+	}
+	total := bm25 + vector
+	return bm25 / total, vector / total
+}
+
 func sortByScore(m map[string]float64) []string {
 	type kv struct {
 		key   string
@@ -334,7 +396,12 @@ func sortByScore(m map[string]float64) []string {
 	for k, v := range m {
 		sorted = append(sorted, kv{k, v})
 	}
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].value > sorted[j].value })
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].value != sorted[j].value {
+			return sorted[i].value > sorted[j].value
+		}
+		return sorted[i].key < sorted[j].key
+	})
 	ids := make([]string, len(sorted))
 	for i, kv := range sorted {
 		ids[i] = kv.key

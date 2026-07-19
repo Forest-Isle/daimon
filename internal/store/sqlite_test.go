@@ -54,6 +54,7 @@ func TestOpen_MigrationsApplied(t *testing.T) {
 		"messages",
 		"scheduled_tasks",
 		"tool_log",
+		"world_identity_outbox",
 		"_migrations",
 	}
 

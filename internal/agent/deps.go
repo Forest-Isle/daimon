@@ -30,11 +30,12 @@ type CoreDeps struct {
 // MemoryDeps holds optional memory subsystem dependencies. Call WithDefaults()
 // to fill nil interface fields with no-op implementations.
 type MemoryDeps struct {
-	Store        memory.Store             // default: memory.NoopStore()
-	Cortex       *memory.UnifiedRetriever // nil = direct Store fallback for prompt memory injection
-	LifecycleMgr *memory.LifecycleManager // nil = NOOP lifecycle decisions
-	ContextMgr   ContextManager           // default: noopContextManager{}
-	BaseDir      string                   // base directory for file-based memory storage
+	Store              memory.Store             // default: memory.NoopStore()
+	Cortex             *memory.UnifiedRetriever // nil = direct Store fallback for prompt memory injection
+	LifecycleMgr       *memory.LifecycleManager // nil = NOOP lifecycle decisions
+	ContextMgr         ContextManager           // default: noopContextManager{}
+	BaseDir            string                   // base directory for file-based memory storage
+	ContextTokenBudget int                      // estimated token cap for episode memory context
 }
 
 // WithDefaults returns a copy of MemoryDeps with nil interface fields filled.
@@ -44,6 +45,9 @@ func (d MemoryDeps) WithDefaults() MemoryDeps {
 	}
 	if d.ContextMgr == nil {
 		d.ContextMgr = noopContextManager{}
+	}
+	if d.ContextTokenBudget <= 0 {
+		d.ContextTokenBudget = DefaultMemoryContextTokenBudget
 	}
 	return d
 }

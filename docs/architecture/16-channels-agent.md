@@ -68,7 +68,9 @@ HandleMessage(ch, msg):
 ```
 runKernel(ch, sess, msg, transcript):
   ParentEpisodeID = EpisodeIDFromCtx(ctx)   父子情节链
-  构建 CognitiveRequest{Goal:"Respond...", Persona, Rules, Memories, Invoke, ...}
+  recallEpisodeMemories(msg.Text, sessionID, userID)  结构化 legacy/Cortex 候选
+  构建 CognitiveRequest{Goal:"Respond...", Trigger:msg.Text,
+                       RecalledMemories, MemoryTokenBudget, Invoke, ...}
   kernel.Execute(req)
   子代理（SubagentContextFromCtx）→ 暂存 LastKernelOutcome（供 Spawn 结果传播）
   kernel 错误 / status="failed" → 默认 surface 失败；仅 chat 且 kernel_fallback_enabled=true 时回退 legacy loop
@@ -77,18 +79,22 @@ runKernel(ch, sess, msg, transcript):
 
 `Invoke` 闭包 = `invokeTool`：经拦截链（权限/审批/hook/verify/action/审计）+ 事件录制。这保证 episode 工具调用与 legacy 路径同治理。
 
+聊天的 `Goal` 固定为 `"Respond to the user's message"`，真实用户文本只放在 `Trigger` 与 transcript 中：这样 ContextAssembler 能用本轮消息召回，又不会把不可信用户文本复制到 system prompt 的 Goal 段。`recallEpisodeMemories` 优先从 `UnifiedRetriever` 取得带 id/source/type/score 的候选；否则直接查 legacy Store。session scope 始终精确匹配当前 sessionID；userID 非空时，user scope 只允许当前用户与空 userID 的本地旧数据，userID 为空时按单用户模式读取非 private 的 user scope。候选不在 agent 层格式化，统一交给 episode/world 做融合、去重和 token 打包。
+
 ### RunInternalEpisode — 自治事件路径
 
 ```
 RunInternalEpisode(idempotencyKey, goal, trigger, activityClass):
   内核可用？否 → error
   内部 session（channelID = "evt_" + eventID，幂等）
-  CognitiveRequest{EpisodeID:idempotencyKey, Goal, Trigger, ActivityClass, Invoke(nil channel)}
+  recallEpisodeMemories(trigger + goal, internalSessionID, "")
+  CognitiveRequest{EpisodeID:idempotencyKey, Goal, Trigger, RecalledMemories,
+                   MemoryTokenBudget, ActivityClass, Invoke(nil channel)}
   kernel.Execute(req)
   → nil channel → 需审批工具被拒（自治无人签）
 ```
 
-由 `heart_dispatch` cognize 分支调用。事件 id 作幂等键，事件 kind 作 activity class。
+由 `heart_dispatch` cognize 分支调用。事件 id 作幂等键，事件 kind 作 activity class。自治场景的 trigger 可能只是事件载荷，所以 recall 查询会追加 goal；ContextAssembler 会保留 trigger 在前的主查询语义。
 
 ### 子代理（in-process）
 
@@ -112,7 +118,7 @@ Spawn：fresh sessionID/agentID/chainID → scoped tool registry（**排除 `age
 
 ## 跨包接缝
 
-- **→ episode**：`SetKernel(EpisodeRunner)`；`CognitiveRequest.Invoke` 装配工具治理。
+- **→ episode**：`SetKernel(EpisodeRunner)`；`CognitiveRequest` 传结构化召回候选和预算，`Invoke` 装配工具治理。
 - **← channel**：`HandleMessage(ch, msg)`；回复经 channel.Send。
 - **→ heart**：`RunInternalEpisode` 被 cognize 分支调用。
 - **→ tool**：`invokeTool` 经拦截链。

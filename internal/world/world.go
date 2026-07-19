@@ -593,7 +593,7 @@ func (s *Store) ensure() error {
 }
 
 func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts []Mutation) error {
-	for _, mut := range muts {
+	for ordinal, mut := range muts {
 		switch mut.Op {
 		case "commitment.create":
 			var c Commitment
@@ -638,6 +638,10 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 			}
 		case "fact.delete":
 			if err := deleteFact(ctx, exec, strings.TrimSpace(mut.Target)); err != nil {
+				return err
+			}
+		case "identity.write":
+			if err := enqueueIdentityWrite(ctx, exec, episodeID, ordinal, mut); err != nil {
 				return err
 			}
 		default:

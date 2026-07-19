@@ -94,6 +94,11 @@ func TestWorldReadToolSectionsAndValidation(t *testing.T) {
 			wantAbsent: "journal_old",
 		},
 		{
+			name:  "ranked search includes detail",
+			input: `{"section":"search","query":"new","limit":5}`,
+			want:  "journal_new [journal/decision] new",
+		},
+		{
 			name:      "unknown section",
 			input:     `{"section":"unknown"}`,
 			wantError: "unknown section",
@@ -202,6 +207,51 @@ func TestCommitmentToolActionsAndValidation(t *testing.T) {
 	}
 }
 
+func TestCommitmentToolStagesEpisodeWritesAndProjectsReads(t *testing.T) {
+	_, store, _ := openToolWorldTestDB(t)
+	buffer := &WorldMutationBuffer{}
+	ctx := WithWorldMutationBuffer(context.Background(), buffer)
+	commitmentTool := NewCommitmentTool(store)
+
+	created, err := commitmentTool.Execute(ctx, []byte(`{"action":"create","kind":"project","title":"Atomic memory migration"}`))
+	if err != nil || created.Error != "" {
+		t.Fatalf("create result/error = %#v/%v", created, err)
+	}
+	if !strings.Contains(created.Output, "commitment staged: commitment_") {
+		t.Fatalf("create Output = %q", created.Output)
+	}
+	createdID := strings.Fields(created.Output)[2]
+	persisted, err := store.ListCommitments(context.Background(), nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(persisted) != 0 {
+		t.Fatalf("episode tool write persisted before close: %#v", persisted)
+	}
+
+	list, err := commitmentTool.Execute(ctx, []byte(`{"action":"list","states":["active"]}`))
+	if err != nil || list.Error != "" || !strings.Contains(list.Output, "Atomic memory migration") {
+		t.Fatalf("projected list result/error = %#v/%v", list, err)
+	}
+
+	updated, err := commitmentTool.Execute(ctx, []byte(`{"action":"update","id":"`+createdID+`","title":"Atomic memory pipeline"}`))
+	if err != nil || updated.Error != "" {
+		t.Fatalf("update staged create result/error = %#v/%v", updated, err)
+	}
+	list, err = commitmentTool.Execute(ctx, []byte(`{"action":"list","states":["active"]}`))
+	if err != nil || list.Error != "" || !strings.Contains(list.Output, "Atomic memory pipeline") {
+		t.Fatalf("projected update result/error = %#v/%v", list, err)
+	}
+
+	missing, err := commitmentTool.Execute(ctx, []byte(`{"action":"update","id":"missing","state":"done"}`))
+	if err != nil || !strings.Contains(missing.Error, "not found") {
+		t.Fatalf("missing staged update result/error = %#v/%v", missing, err)
+	}
+	if len(buffer.Snapshot()) != 2 {
+		t.Fatalf("staged mutations = %d, want 2", len(buffer.Snapshot()))
+	}
+}
+
 func TestWorldEditToolWriteAppendAndFence(t *testing.T) {
 	_, _, identity := openToolWorldTestDB(t)
 	ctx := context.Background()
@@ -259,6 +309,39 @@ func TestWorldEditToolWriteAppendAndFence(t *testing.T) {
 	}
 	if !strings.Contains(missingContent.Error, "content is required") {
 		t.Fatalf("missing content Error = %q, want content is required", missingContent.Error)
+	}
+}
+
+func TestWorldEditToolStagesEpisodeWritesInIdentityOutbox(t *testing.T) {
+	_, store, identity := openToolWorldTestDB(t)
+	buffer := &WorldMutationBuffer{}
+	ctx := WithWorldMutationBuffer(context.Background(), buffer)
+	worldEdit := NewWorldEditTool(identity)
+
+	for _, input := range []string{
+		`{"file":"preferences/coding.md","content":"one\n"}`,
+		`{"file":"preferences/coding.md","content":"two\n","append":true}`,
+	} {
+		result, err := worldEdit.Execute(ctx, []byte(input))
+		if err != nil || result.Error != "" {
+			t.Fatalf("Execute(%s) result/error = %#v/%v", input, result, err)
+		}
+		if !strings.Contains(result.Output, "staged") {
+			t.Fatalf("Output = %q, want staged", result.Output)
+		}
+	}
+	target := filepath.Join(identity.Dir, "preferences", "coding.md")
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("identity file written before outcome commit: %v", err)
+	}
+	if err := store.ApplyOutcome(context.Background(), "ep_world_edit", buffer.Snapshot(), "identity edit", world.OutcomeMeta{}); err != nil {
+		t.Fatalf("ApplyOutcome() error = %v", err)
+	}
+	if _, err := store.ApplyIdentityOutbox(context.Background(), identity, "ep_world_edit"); err != nil {
+		t.Fatalf("ApplyIdentityOutbox() error = %v", err)
+	}
+	if got := readString(t, target); got != "one\ntwo\n" {
+		t.Fatalf("staged identity content = %q", got)
 	}
 }
 

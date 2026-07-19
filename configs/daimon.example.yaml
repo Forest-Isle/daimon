@@ -168,6 +168,9 @@ memory:
   # 适合中等规模记忆库；大规模前应先引入索引。
   semantic_retrieval: false
 
+  # Relevant Memories 注入单个 episode prompt 的估算 Token 上限。
+  context_token_budget: 1200
+
   # fact_extraction: true          # legacy key: enable lifecycle decisions for explicit memory saves
   # similarity_threshold: 0.85     # 去重阈值
   # bm25_weight: 0.4               # BM25 权重

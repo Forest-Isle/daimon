@@ -191,24 +191,29 @@ func (a *Agent) runKernel(ctx context.Context, ch channel.Channel, sess *session
 	if SubagentContextFromCtx(ctx) != nil {
 		activityClass = "subagent"
 	}
+	recalled, recallErr := a.recallEpisodeMemories(ctx, msg.Text, sess.ID, msg.UserID)
+	if recallErr != nil {
+		slog.Warn("agent: legacy memory recall failed", "session", sess.ID, "err", recallErr)
+	}
 
 	req := CognitiveRequest{
 		SessionID: sess.ID,
 		// A sub-agent episode runs inside its spawning episode's tool dispatch, which
 		// installed that parent's id in ctx (EpisodeIDToCtx). Recording it links the
 		// child episode to its parent (§4.3); top-level chat/heart episodes read "".
-		ParentEpisodeID: EpisodeIDFromCtx(ctx),
-		Goal:            "Respond to the user's message",
-		Trigger:         msg.Text,
-		Persona:         a.deps.Core.Cfg.Personality,
-		Rules:           a.deps.Core.Cfg.PersistentRules,
-		Memories:        a.buildMemoryPromptSection(ctx, msg.Text),
-		Model:           a.deps.Core.LLMCfg.Model,
-		Provider:        a.deps.Core.LLMCfg.Provider,
-		MaxTokens:       a.deps.Core.LLMCfg.MaxTokens,
-		ActivityClass:   activityClass,
-		Transcript:      transcript,
-		ToolDefs:        a.buildToolDefs(),
+		ParentEpisodeID:   EpisodeIDFromCtx(ctx),
+		Goal:              "Respond to the user's message",
+		Trigger:           msg.Text,
+		Persona:           a.deps.Core.Cfg.Personality,
+		Rules:             a.deps.Core.Cfg.PersistentRules,
+		RecalledMemories:  recalled,
+		MemoryTokenBudget: a.deps.Memory.ContextTokenBudget,
+		Model:             a.deps.Core.LLMCfg.Model,
+		Provider:          a.deps.Core.LLMCfg.Provider,
+		MaxTokens:         a.deps.Core.LLMCfg.MaxTokens,
+		ActivityClass:     activityClass,
+		Transcript:        transcript,
+		ToolDefs:          a.buildToolDefs(),
 		Invoke: func(ctx context.Context, iteration int, call mind.ToolUseBlock) (string, bool) {
 			return a.invokeTool(ctx, ch, sess, target, iteration, call, "", false)
 		},
@@ -304,24 +309,29 @@ func (a *Agent) RunInternalEpisode(ctx context.Context, idempotencyKey, goal, tr
 		return CognitiveOutcome{}, fmt.Errorf("get internal session: %w", err)
 	}
 	target := channel.MessageTarget{Channel: "internal", ChannelID: channelID}
+	recalled, recallErr := a.recallEpisodeMemories(ctx, trigger+"\n"+goal, sess.ID, "")
+	if recallErr != nil {
+		slog.Warn("agent: legacy memory recall failed", "session", sess.ID, "err", recallErr)
+	}
 
 	start := time.Now()
 	a.eventBus.Publish(SessionStarted{SessionID: sess.ID, Channel: "internal"})
 
 	req := CognitiveRequest{
-		SessionID:     sess.ID,
-		EpisodeID:     idempotencyKey,
-		Goal:          goal,
-		Trigger:       trigger,
-		Persona:       a.deps.Core.Cfg.Personality,
-		Rules:         a.deps.Core.Cfg.PersistentRules,
-		Memories:      a.buildMemoryPromptSection(ctx, trigger),
-		Model:         a.deps.Core.LLMCfg.Model,
-		Provider:      a.deps.Core.LLMCfg.Provider,
-		MaxTokens:     a.deps.Core.LLMCfg.MaxTokens,
-		ActivityClass: activityClass,
-		Transcript:    []mind.CompletionMessage{{Role: "user", Content: trigger}},
-		ToolDefs:      a.buildToolDefs(),
+		SessionID:         sess.ID,
+		EpisodeID:         idempotencyKey,
+		Goal:              goal,
+		Trigger:           trigger,
+		Persona:           a.deps.Core.Cfg.Personality,
+		Rules:             a.deps.Core.Cfg.PersistentRules,
+		RecalledMemories:  recalled,
+		MemoryTokenBudget: a.deps.Memory.ContextTokenBudget,
+		Model:             a.deps.Core.LLMCfg.Model,
+		Provider:          a.deps.Core.LLMCfg.Provider,
+		MaxTokens:         a.deps.Core.LLMCfg.MaxTokens,
+		ActivityClass:     activityClass,
+		Transcript:        []mind.CompletionMessage{{Role: "user", Content: trigger}},
+		ToolDefs:          a.buildToolDefs(),
 		Invoke: func(ctx context.Context, iteration int, call mind.ToolUseBlock) (string, bool) {
 			// nil channel ⇒ approval-required tools are denied (see handleApproval).
 			return a.invokeTool(ctx, nil, sess, target, iteration, call, "", false)

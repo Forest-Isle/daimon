@@ -171,6 +171,50 @@ func TestRetrieve_TriggerSyncOnUpdateAndDelete(t *testing.T) {
 	}
 }
 
+func TestRetrieve_ExcludesRolledUpSourceEntriesByDefault(t *testing.T) {
+	db := openWorldTestDB(t)
+	s := NewStore(db.DB)
+	ctx := context.Background()
+	if _, err := db.Exec(`
+		INSERT INTO journal (id, kind, summary, detail, rollup_id)
+		VALUES ('j_null_rollup', 'fact', 'unrolled null marker', '', NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AppendJournal(ctx, JournalEntry{
+		ID: "j_folded", Kind: "decision", Summary: "retired alpha deployment", Detail: "raw deployment detail",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Rollup(ctx, "retired alpha deployment summary", []string{"j_folded"}); err != nil {
+		t.Fatal(err)
+	}
+
+	hits, err := s.Retrieve(ctx, Query{Text: "retired alpha deployment"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hit := range hits {
+		if hit.ID == "j_folded" {
+			t.Fatalf("folded source leaked into default retrieval: %+v", hits)
+		}
+	}
+	nullHits, err := s.Retrieve(ctx, Query{Text: "unrolled null marker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ids(nullHits)["journal:j_null_rollup"] {
+		t.Fatalf("legacy NULL rollup marker was treated as folded: %+v", nullHits)
+	}
+
+	hits, err = s.Retrieve(ctx, Query{Text: "retired alpha deployment", IncludeRolledUp: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ids(hits)["journal:j_folded"] {
+		t.Fatalf("explicit historical retrieval missing folded source: %+v", hits)
+	}
+}
+
 func TestSanitizeFTSQuery(t *testing.T) {
 	cases := map[string]string{
 		"":                    "",

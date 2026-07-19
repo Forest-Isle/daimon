@@ -57,10 +57,12 @@ func (r *Runner) Execute(ctx, req agent.CognitiveRequest) (agent.CognitiveOutcom
 | Identity Digest | `world.Identity.Digest()`（sleep 维护的 digest.md） | "Not yet configured." |
 | Active Commitments | `world.CommitmentsDigest(ctx, "")` | "None." |
 | Values | `valueDigester.Digest()`（高置信条目） | 跳过 |
-| Relevant Memories | `world.Retrieve(Query{Text:goal, Limit:6})` | 回退 `req.Memories`（legacy） |
+| Relevant Memories | `world.ContextAssembler`：以 `req.Trigger` 为主查询，融合 World + 结构化 legacy 候选 | 无候选则跳过；检索错误可观测并降级 |
 | Goal | `req.Goal` + **必须调 episode_close** 指令 | "Respond to the trigger event." |
 
-`relevantMemories`（`composer.go:72`）是绞杀者开关：`world.Retrieve` 是主源，`req.Memories`（legacy memory 包注入）仅作回退。回放 harness 确认组装质量后，legacy 路径与 `req.Memories` 可删。
+`relevantMemories` 把 `req.RecalledMemories` 转成 storage-neutral 候选后交给 `world.ContextAssembler`。查询以真实 trigger/用户消息为主；自治 episode 的 goal 只作补充，chat 的固定 goal 不会把用户输入抬升成 system 指令。Assembler 对 World 与 legacy/Cortex 两条排名流做加权 RRF、按内容跨源去重，并同时注入 title 与 detail/body；最终按 `req.MemoryTokenBudget` 估算打包（零值默认 1200 token）。`RecallTrace` 记录查询、两侧候选数、选中数和丢弃数，检索错误通过日志暴露；仍有 legacy 候选时可降级继续。
+
+`req.Memories` 仅保留给尚未迁移的直接内核调用方，并作为一个预格式化候选参与同一套融合，不再是“World 非空就完全忽略 legacy”的 first-nonempty 回退。生产 Agent 路径使用结构化 `req.RecalledMemories`。
 
 消息列表（transcript）由调用方单独提供，不进 system prompt——保持缓存边界在静态段后。
 
@@ -69,15 +71,16 @@ func (r *Runner) Execute(ctx, req agent.CognitiveRequest) (agent.CognitiveOutcom
 ```
 Execute(req):
   0. provider nil? → failed
-  1. 幂等检查：req.EpisodeID 已有 outcome？→ 跳过（崩溃重投安全）
+  1. 幂等检查：req.EpisodeID 已有 outcome？→ 重放该 episode 的 identity outbox 后跳过（崩溃重投安全）
                 EpisodeID 空 → 生成新 ep_<time><rand>
   2. defer panic 恢复 → failEpisode（交账强制）
-  3. defer recordCost（累计 Usage → 经济台账，任何退出路径都记一行）
-  4. ctx 装 ActionVerification collector（统计 governed/verified 行动）
-  5. ctx 装 EpisodeIDToCtx（父子情节链）
-  6. system = composeSystem(...)
-  7. toolDefs = req.ToolDefs + episode_close（保留工具）
-  8. ── 裸 ReAct 环（≤20 轮）──
+  3. 重试所有 pending/failed identity outbox
+  4. defer recordCost；ctx 装 ActionVerification collector
+  5. ctx 装 WorldMutationBuffer（episode 内工具写入先暂存）
+  6. ctx 装 EpisodeIDToCtx（父子情节链）
+  7. system = composeSystem(...)
+  8. toolDefs = req.ToolDefs + episode_close（保留工具）
+  9. ── 裸 ReAct 环（≤20 轮）──
        creq = {Model, System, Messages, Tools}
        fullText, toolCalls, stop, usage, err = streamCompletion(provider, creq)
        used.Add(usage); publishExchange(...)  → 回放录制
@@ -92,8 +95,8 @@ Execute(req):
                成功 → return close(...)   ★ 正常退出
            其它工具 → req.Invoke(ctx, iter, tc)（经拦截链）→ 回灌结果
                        isErr → toolFailures++
-  9. 环耗尽未交账 → out = salvage(...)（兜底）
- 10. return close(...)
+ 10. 环耗尽未交账 → out = salvage(...)（兜底）
+ 11. return close(...)
 ```
 
 ### 退出契约流程（宪法第 3 条「交账强制」的承重实现）
@@ -111,9 +114,11 @@ Execute(req):
 
 `close`（`episode.go:281`）：
 
-1. **展开 FollowUps**：`watch`/`check` → `commitment.create` mutation（与 outcome 事务性同落）；`timer` → 收集后经 `planter.Plant` 写 heart followup 队列（best-effort，独立 store 不能并入 world 事务）。未知 kind 丢弃并告警。
-2. **world.ApplyOutcome**：事务性写 WorldWrites + journal outcome 条目，附 `OutcomeMeta{Salvaged, ToolFailures, UnverifiedActions, ParentEpisodeID, ValueCreatedUSD}`，按 episodeID 幂等（`journal_outcome_<episodeID>` claim）。写失败 → `failEpisode`（重应用无写的 outcome，summary 保留失败标记在前以防截断）。
-3. **发布事件**：Salvaged 则发 `EpisodeSalvaged`；总是发 `TurnClosed`（reply 优先用 lastReply，空则用 summary）。
+1. **合并 episode 内工具写入**：`commitment create/update` 与 `world_edit` 在工具执行时只进入 `WorldMutationBuffer`；`close` 将缓冲区 mutation 放在模型 `WorldWrites` 前并按 op/target/body 去重。`commitment list` 会投影缓冲区，提供 read-your-writes。
+2. **展开 FollowUps**：`watch`/`check` → `commitment.create` mutation（与 outcome 事务性同落）；`timer` → 收集后经 `planter.Plant` 写 heart followup 队列（best-effort，独立 store 不能并入 world 事务）。未知 kind 丢弃并告警。
+3. **world.ApplyOutcome**：同一 SQLite 事务写 commitments/facts/journal、identity outbox intent 与 journal outcome 条目，附 `OutcomeMeta{Salvaged, ToolFailures, UnverifiedActions, ParentEpisodeID, ValueCreatedUSD}`，按 episodeID 幂等（`journal_outcome_<episodeID>` claim）。写失败时工具暂存写与 Outcome 一起回滚，再由 `failEpisode` 重应用无写 outcome。
+4. **应用 identity outbox**：事务提交后以原子 rename 替换 identity 文件；SHA-256 `expected_hash` 防止覆盖 staging 后的外部修改，`content_hash` 识别“文件已写、状态未更新”的崩溃窗口。成功路径限定提交到 identity Git 仓库；pending/failed 行在后续 episode 重试，冲突行保留用户文件并标成 `conflict`。
+5. **发布事件**：Salvaged 则发 `EpisodeSalvaged`；总是发 `TurnClosed`（reply 优先用 lastReply，空则用 summary）。identity 文件属于提交后的 outbox 副作用，失败会显式记录/告警，但不会篡改已提交的 Outcome。
 
 ### 长任务：handed_off
 
@@ -121,7 +126,7 @@ Execute(req):
 
 ## 父子情节链（§4.3 parent linkage）
 
-子代理 Spawn 来自工具调用时，读 `agent.EpisodeIDFromCtx(ctx)`（由 `Execute` 第 5 步 `EpisodeIDToCtx` 注入）得到父 episodeID → 填入子情节 `CognitiveRequest.ParentEpisodeID` → `ApplyOutcome` 记入 `OutcomeMeta.ParentEpisodeID` → journal `parent_episode_id` 列（迁移 035）。顶层情节该列为空，零特例。父子情节树由此可从 journal 重建。
+子代理 Spawn 来自工具调用时，读 `agent.EpisodeIDFromCtx(ctx)`（由 `Execute` 第 6 步 `EpisodeIDToCtx` 注入）得到父 episodeID → 填入子情节 `CognitiveRequest.ParentEpisodeID` → `ApplyOutcome` 记入 `OutcomeMeta.ParentEpisodeID` → journal `parent_episode_id` 列（迁移 035）。顶层情节该列为空，零特例。父子情节树由此可从 journal 重建。
 
 ## 行动验证信号（§4.8 distill 候选）
 
@@ -129,12 +134,12 @@ Execute(req):
 
 ## 数据
 
-写入 `world` 的 `journal`（kind=outcome）与 `commitments` 表（迁移 027/035/038）；cost 写 `costs` 表（迁移 034）。详见 [06-world.md](06-world.md) 与 [19-data-layer.md](19-data-layer.md)。
+写入 `world` 的 `journal`（kind=outcome）与 `commitments` 表（迁移 027/035/038），identity intent 写 `world_identity_outbox`（迁移 044）；cost 写 `costs` 表（迁移 034）。详见 [06-world.md](06-world.md) 与 [19-data-layer.md](19-data-layer.md)。
 
 ## 跨包接缝
 
 - **← agent**：实现 `CognitiveKernel`；`req.Invoke` 是 agent 的工具调用装配（经拦截链/审批/hook/录制）。
-- **→ world**：`ApplyOutcome` 事务交账；`Retrieve`/`CommitmentsDigest` 组装上下文。
+- **→ world**：`ContextAssembler` 召回上下文；`ApplyOutcome` 事务交账并入队 identity intent；`ApplyIdentityOutbox` 提交后落文件。
 - **→ heart**：`FollowUpPlanter` 种续跑 timer。
 - **→ mind**：`streamCompletion` 调 `provider.Stream`；salvage 调 `provider.Complete`。
 - **→ telemetry**（经 EventBus）：`ProviderExchange`/`TurnClosed`/`EpisodeSalvaged` 录制进 replays/。
@@ -148,6 +153,7 @@ Execute(req):
 | 内核零子系统依赖 | 宪法 2「换脑无感」 | 一切资产由 agent 注入 request，换模型只动 mind |
 | recordCost 严格 observational | 宪法 3 | 成本记录失败/panic 绝不影响 outcome |
 | 幂等 ApplyOutcome | heart at-least-once | 崩溃重投不双记 |
+| 工具写先暂存 + identity outbox | 宪法 1/3 | episode 失败不泄漏部分记忆写；文件副作用可恢复且不覆盖并发修改 |
 
 蓝图验收：交账率 >98%（salvaged <2%）；同一事件 + 同一世界模型快照重组的上下文逐字节可复现（回放前提）；并行 10 情节互不串扰。
 

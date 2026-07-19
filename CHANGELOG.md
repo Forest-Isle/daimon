@@ -4,6 +4,22 @@ All notable changes to Daimon are tracked here.
 
 ## Unreleased
 
+### Added
+
+- Added a World `ContextAssembler` that fuses ranked World and legacy session/user memories with weighted RRF, removes cross-source duplicates, includes title plus detail, records a recall trace, and packs the prompt section under `memory.context_token_budget` (default `1200`).
+- Added ranked `world_read` search with query, kind filters, result limits, and an explicit `include_rolled_up` historical switch.
+- Added per-episode World mutation buffering and a transactional identity-write outbox with atomic file replacement, idempotent crash recovery, external-edit conflict detection, and Git-backed identity commits.
+
+### Changed
+
+- Episode recall now uses the actual trigger as its primary query, with autonomous goals as supplemental context; chat goals remain stable system instructions rather than user-controlled prompt text.
+- World retrieval now excludes journal rows already represented by a rollup by default, including semantic retrieval, while commitment reads inside an episode project staged creates and updates.
+- Legacy memory retrieval now enforces session/user scope visibility and applies configured BM25/vector fusion weights (`0.4`/`0.6` by default).
+
+### Fixed
+
+- Commitment and identity tool writes made during an episode no longer survive a failed Outcome transaction or become detached from the episode that produced them.
+
 ## [0.1.0] - 2026-07-11
 
 ### Added

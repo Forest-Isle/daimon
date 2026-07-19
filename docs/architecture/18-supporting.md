@@ -19,6 +19,7 @@ func ExpandEnv(data []byte) []byte  // ${VAR} → os.LookupEnv，缺失保留原
 - `${VAR}` 环境展开（`envVarPattern`）——凭据（DeepSeek/Telegram/OpenAI key）从环境注入，不硬编码；启用 admin 时，未解析的 `server.token` 占位符会校验失败。
 - `validate.go`：加载时校验。`watcher.go`：文件变更热重载 → `OnReload` 回调路由（gateway 注册）。
 - `EconomyConfig.Prices`：per-MTok 费率 map；`ThrottleConfig.Enforce` 默认 false（[12-economy.md](12-economy.md)）。
+- `MemoryConfig.ContextTokenBudget`：单个 episode 的 Relevant Memories 估算 token 上限，默认 1200；legacy 检索融合权重 `BM25Weight`/`VectorWeight` 默认 0.4/0.6。
 
 ## feature — 特性开关
 
@@ -65,7 +66,9 @@ type Manager  // sessions/messages 持久化
 
 ## memory — 绞杀中遗留检索
 
-mem0 式事实抽取 + FTS5 混合检索（旧 IronClaw 残留）。**绞杀者改造中**：world 模型（[06-world.md](06-world.md)）的 `Retrieve` 是目标态，逐步取代直连 memory 路径。`prompt_frame.go` 仍有 legacy `Cortex.Search` 直连——CF3 legacy memory 退役需 P2-H 生产浸泡后才能拆（绞杀者纪律"旧路径跑通才拆"）。`memory` 工具仍注册供查/更新。
+mem0 式事实抽取 + FTS5/向量混合检索（旧 IronClaw 残留）。**绞杀者改造中**：Agent 不再把 `Cortex.Search`/Store 结果直接格式化进 prompt，而是保留 id/source/type/score，交给 world `ContextAssembler` 与 canonical World 候选做加权 RRF、跨源去重和有界打包（[06-world.md](06-world.md)）。因此 legacy memory 当前是迁移期的并列召回源，不再是 World 为空时才启用的 fallback；生产浸泡确认后才能拆。
+
+`FileMemoryStore.Search` 在提供 `Scopes` 时使用 union 可见性：session 记忆限定当前 session，user 记忆在给定 userID 时限定该用户并兼容空 userID 的本地单用户旧数据，避免过去把 sessionID 与 userID 误 AND 后漏召回。BM25/向量 RRF 现在实际读取配置权重，负值归零、两者都为零时回落默认 0.4/0.6。`memory` 工具仍注册供查/更新。
 
 ## appdir / userdir — 磁盘布局
 
@@ -91,7 +94,7 @@ func RevertFileToPrevious(dir, path) error  // 按文件自身历史 git log -n 
 func hasCommits(dir) (bool, error)
 ```
 
-`~/.daimon` 自我修改可逆性基底——身份/技能/规则各有 revert CLI（[20-security-governance.md](20-security-governance.md)）。全 path `--` 守卫无 argument injection。world_edit 成功后 best-effort `EnsureRepo`+`Commit`（失败仅 warn 不阻塞）。
+`~/.daimon` 自我修改可逆性基底——身份/技能/规则各有 revert CLI（[20-security-governance.md](20-security-governance.md)）。全 path `--` 守卫无 argument injection。episode 外的 `world_edit` 成功后直接 best-effort `EnsureRepo`+`Commit`；episode 内则先事务入 identity outbox，文件成功落盘后再做同样的路径限定 commit（失败仅 warn，不改变已提交 Outcome）。
 
 ## store — 数据库底座
 
