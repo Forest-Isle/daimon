@@ -2,14 +2,15 @@ package agent
 
 import (
 	"context"
+	"log/slog"
 	"sort"
 	"strings"
 
 	"github.com/Forest-Isle/daimon/internal/channel"
 	"github.com/Forest-Isle/daimon/internal/hook"
-	"github.com/Forest-Isle/daimon/internal/memory"
 	"github.com/Forest-Isle/daimon/internal/mind"
 	"github.com/Forest-Isle/daimon/internal/session"
+	"github.com/Forest-Isle/daimon/internal/world"
 )
 
 // PromptLayerScope describes how long a prompt layer should remain valid.
@@ -144,103 +145,25 @@ func (a *Agent) buildPromptFrame(ctx context.Context, userText string) *PromptFr
 }
 
 func (a *Agent) buildMemoryPromptSection(ctx context.Context, userText string) string {
-	if a.deps.Memory.Cortex != nil {
-		results, err := a.deps.Memory.Cortex.Search(ctx, userText, memory.SearchOptions{Limit: 5})
-		if err == nil && len(results) > 0 {
-			if sections := a.deps.Memory.Cortex.BuildPromptSection(results); sections != nil {
-				return strings.TrimSpace(sections.Combined)
-			}
-		}
+	if a.deps.Memory.World == nil {
 		return ""
 	}
-
-	if a.deps.Memory.Store == nil {
-		return ""
-	}
-	results, err := a.deps.Memory.Store.Search(ctx, memory.SearchQuery{
-		Text:         userText,
-		Limit:        5,
-		ExcludeTypes: []string{"profile"},
-	})
-	if err != nil || len(results) == 0 {
-		return ""
-	}
-	var sb strings.Builder
-	sb.WriteString("\n\n## Relevant Memories\n")
-	for _, res := range results {
-		sb.WriteString("- ")
-		sb.WriteString(res.Entry.Content)
-		sb.WriteString("\n")
-	}
-	return strings.TrimSpace(sb.String())
-}
-
-// recallEpisodeMemories returns storage-neutral legacy candidates for the
-// episode World ContextAssembler. Unlike buildMemoryPromptSection it preserves
-// ids, kinds, sources, and scores so fusion and deduplication happen before
-// prompt formatting instead of after one source has already won.
-func (a *Agent) recallEpisodeMemories(ctx context.Context, text, sessionID, userID string) ([]RecalledMemory, error) {
-	if a.deps.Memory.Cortex != nil {
-		results, err := a.deps.Memory.Cortex.Search(ctx, text, memory.SearchOptions{
-			Limit:     5,
-			SessionID: sessionID,
-			UserID:    userID,
-		})
-		if err != nil {
-			return nil, err
-		}
-		candidates := make([]RecalledMemory, 0, len(results))
-		for _, result := range results {
-			if result == nil || strings.TrimSpace(result.Content) == "" {
-				continue
-			}
-			source := strings.TrimSpace(result.Source)
-			if source == "" {
-				source = "memory"
-			}
-			candidates = append(candidates, RecalledMemory{
-				ID:     result.ID,
-				Source: "legacy/" + source,
-				Kind:   string(result.Type),
-				Text:   result.Content,
-				Score:  result.Score,
-			})
-		}
-		return candidates, nil
-	}
-
-	if a.deps.Memory.Store == nil {
-		return nil, nil
-	}
-	results, err := a.deps.Memory.Store.Search(ctx, memory.SearchQuery{
-		Text:         text,
-		Limit:        5,
-		SessionID:    sessionID,
-		UserID:       userID,
-		Scopes:       []memory.MemoryScope{memory.ScopeSession, memory.ScopeUser},
-		ExcludeTypes: []string{"profile"},
+	owner := world.MemoryOwnerFromContext(ctx)
+	pack, err := world.NewContextAssembler(a.deps.Memory.World).AssembleContext(ctx, world.RecallRequest{
+		QueryText: userText, Limit: 5,
+		UserID: owner.UserID, SessionID: owner.SessionID,
+		TokenBudget: a.deps.Memory.ContextTokenBudget,
 	})
 	if err != nil {
-		return nil, err
-	}
-	candidates := make([]RecalledMemory, 0, len(results))
-	for _, result := range results {
-		if strings.TrimSpace(result.Entry.Content) == "" {
-			continue
+		slog.Warn("agent: World memory recall degraded", "query_bytes", len(pack.Query), "err", err)
+		if pack.Text == "" {
+			return ""
 		}
-		kind := "episodic"
-		if result.Entry.Metadata != nil && strings.TrimSpace(result.Entry.Metadata["type"]) != "" {
-			kind = result.Entry.Metadata["type"]
-		}
-		candidates = append(candidates, RecalledMemory{
-			ID:     result.Entry.ID,
-			Source: "legacy/memory",
-			Kind:   kind,
-			Text:   result.Entry.Content,
-			Score:  result.Score,
-		})
 	}
-	return candidates, nil
+	if strings.TrimSpace(pack.Text) == "" {
+		return ""
+	}
+	return "## Relevant Memories\n" + pack.Text
 }
 
 func (a *Agent) renderPromptFrame(ctx context.Context, frame *PromptFrame, sess *session.Session) string {

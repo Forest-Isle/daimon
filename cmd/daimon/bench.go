@@ -93,10 +93,10 @@ func runSemanticBench(ctx context.Context) (retrievaleval.SystemReport, retrieva
 		return retrievaleval.SystemReport{}, retrievaleval.SystemReport{}, fmt.Errorf("seed semantic paraphrase corpus: %w", err)
 	}
 	embedder := retrievaleval.ConceptEmbedder{}
+	semanticStore.SetEmbedder(embedder)
 	if err := embedBenchJournal(ctx, semanticStore, embedder); err != nil {
 		return retrievaleval.SystemReport{}, retrievaleval.SystemReport{}, err
 	}
-	semanticStore.SetEmbedder(embedder)
 	semanticReport, err := retrievaleval.Run(ctx, semanticStore.Retrieve, semanticQueries, 6)
 	if err != nil {
 		return retrievaleval.SystemReport{}, retrievaleval.SystemReport{}, fmt.Errorf("run semantic paraphrase benchmark: %w", err)
@@ -119,17 +119,17 @@ func newParaphraseBenchStore(suffix string) (*world.Store, func(), error) {
 }
 
 func embedBenchJournal(ctx context.Context, ws *world.Store, embedder retrievaleval.ConceptEmbedder) error {
-	entries, err := ws.ListJournal(ctx, "", 100)
+	targets, err := ws.ListPendingEmbeddings(ctx, embedder.Model(), embedder.Dimensions(), 100)
 	if err != nil {
-		return fmt.Errorf("list semantic bench journal: %w", err)
+		return fmt.Errorf("list semantic bench targets: %w", err)
 	}
-	for _, entry := range entries {
-		vec, err := embedder.Embed(ctx, entry.Summary+" "+entry.Detail)
+	for _, target := range targets {
+		vec, err := embedder.Embed(ctx, target.Text)
 		if err != nil {
-			return fmt.Errorf("embed semantic bench journal %s: %w", entry.ID, err)
+			return fmt.Errorf("embed semantic bench target %s: %w", target.ID, err)
 		}
-		if err := ws.SetJournalEmbedding(ctx, entry.ID, vec); err != nil {
-			return fmt.Errorf("set semantic bench journal embedding %s: %w", entry.ID, err)
+		if err := ws.SetEmbedding(ctx, target.Kind, target.ID, vec, embedder.Model()); err != nil {
+			return fmt.Errorf("set semantic bench embedding %s: %w", target.ID, err)
 		}
 	}
 	return nil

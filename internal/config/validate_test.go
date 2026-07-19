@@ -165,3 +165,24 @@ func TestBuildKnownKeys_HasExpectedKeys(t *testing.T) {
 		t.Error("'rl' key should not be in knownTopLevelKeys (RL was removed)")
 	}
 }
+
+func TestCheckUnknownKeysWarnsForRemovedMemoryOptions(t *testing.T) {
+	var buf bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	CheckUnknownKeys([]byte("memory:\n  storage_type: file\n  bm25_weight: 0.4\n"))
+	if !strings.Contains(buf.String(), "storage_type") || !strings.Contains(buf.String(), "bm25_weight") {
+		t.Fatalf("removed memory key warnings missing: %s", buf.String())
+	}
+}
+
+func TestValidateRejectsNegativeMemoryContextBudget(t *testing.T) {
+	cfg := &Config{}
+	cfg.LLM.Provider = "claude"
+	cfg.LLM.APIKey = "test"
+	cfg.Memory.ContextTokenBudget = -1
+	if err := validate(cfg); err == nil || !strings.Contains(err.Error(), "context_token_budget") {
+		t.Fatalf("validate() error = %v", err)
+	}
+}

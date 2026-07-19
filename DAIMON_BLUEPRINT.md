@@ -4,6 +4,7 @@
 > 日期: 2026-06-12
 > 基线: `main` @ 63166d2（约 42k LOC Go，26 个迁移，session/plan/Reflexion/taskruntime/workflow 均已在线）
 > 目标: 把一个 coding-agent runtime 重铸为主权个人代理（sovereign personal agent），探寻 agent 极限实践。
+> Memory V2 收口（2026-07-20）：`internal/memory` 已删除，旧 Markdown 只作为幂等迁移输入；当前唯一运行时后端、生命周期和召回门面均在 `internal/world`。下文涉及旧 memory 代码“征用”的原始设想以此更新为准。
 
 ---
 
@@ -56,7 +57,7 @@
 
 ### 修正五：不开新仓库，原地换心脏（绞杀者模式）
 
-复查代码后发现可征用资产远多于预想：`task_ledger`/`task_checkpoints`（019/018）、`execution_events`（020）、`agent_replays`（021）、`temporal_facts`（023）、`memory/autobiographical.go`、workflow step-cache（026）、`telemetry/jsonl.go`。回放评测需要持续运行的真实数据流——推倒重写会中断数据积累。结论：**新包在旁边长，gateway 逐步换接线，旧路径跑到新路径验收通过再拆。** 每个 Phase 结束时二进制都可用。
+复查代码后发现可征用资产远多于预想：`task_ledger`/`task_checkpoints`（019/018）、`execution_events`（020）、`agent_replays`（021）、`temporal_facts`（023）、workflow step-cache（026）、`telemetry/jsonl.go`。回放评测需要持续运行的真实数据流——推倒重写会中断数据积累。结论：**新包在旁边长，gateway 逐步换接线，旧路径跑到新路径验收通过再拆。** 每个 Phase 结束时二进制都可用。Memory V2 最终没有保留旧 memory 运行时代码，只保留其磁盘数据的显式导入边界。
 
 ---
 
@@ -147,7 +148,8 @@ internal/
   skill/        保留   技能库 = 蒸馏流水线输出端
   workflow/     保留   确定性编排 = 反射执行底座
   session/      降格   聊天 transcript 存储
-  memory/       吸收   检索引擎并入 world,其余拆解
+  embedding/    拆出   通用 embedding provider（有界缓存、模型/维度版本）
+  memory/       删除   旧 Markdown/Cortex/lifecycle 运行时退役，数据由 world 导入
   store/ config/ feature/ hook/ mcp/ errors/ userdir/ util/  保留
 ```
 
@@ -278,10 +280,10 @@ type Runner struct { /* 裸 ReAct: stream → tools → loop */ }
 | 段 | 来源 | 预算 |
 |---|---|---|
 | 人格 + 宪法摘要 | 静态 | 1k |
-| 身份层 digest | `world/identity/digest.md`（sleep 维护） | 1.5k |
+| 身份层 digest | `world/identity/digest.md`（显式 `world_edit` 维护） | 1.5k |
 | 价值观 digest | `values` 高置信条目 | 1k |
 | 相关事项 | commitments 检索 top-8 | 2k |
-| 相关记忆 | journal/识别层混合检索 top-10 | 2.5k |
+| 相关记忆 | World 对 memories/journal/commitments/archive 的统一召回 | 2.5k |
 | 触发事件 + 必要 transcript | event payload；聊天事件附最近对话片段 | 2k |
 | 工具清单 | 按情节 Goal 域过滤 | — |
 
@@ -312,11 +314,27 @@ type Runner struct { /* 裸 ReAct: stream → tools → loop */ }
   identity/                 身份层(月级变化) —— 代理可自编辑的 markdown
     profile.md              是谁:角色/关系/环境
     preferences/*.md        偏好(按域分文件)
-    digest.md               sleep 维护的≤1.5k压缩摘要,Composer 直接用
+    digest.md               显式维护的身份摘要,Composer 直接用
   values/                   价值层(见 4.5,物理上同住)
 ```
 
 ```sql
+-- 可变长期知识（迁移 045）：与 append-only journal 分离
+CREATE TABLE memories (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,             -- semantic | episodic | procedural | profile | autobiographical
+    scope TEXT NOT NULL,            -- session | user | global
+    user_id TEXT, session_id TEXT,
+    content TEXT NOT NULL,
+    status TEXT NOT NULL,           -- active | superseded | forgotten
+    sensitivity TEXT NOT NULL,
+    importance INTEGER, confidence REAL,
+    source TEXT, source_episode TEXT,
+    valid_from DATETIME, valid_to DATETIME,
+    supersedes_id TEXT,
+    embedding BLOB, embedding_model TEXT, embedding_dimension INTEGER
+);
+
 -- 事项层(天级变化): 改造现有 task_ledger (迁移 029 重命名+扩列)
 CREATE TABLE commitments (
     id TEXT PRIMARY KEY,
@@ -341,7 +359,7 @@ CREATE TABLE journal (
 package world
 
 type Mutation struct {        // Outcome.WorldWrites 的元素
-    Op     string             // fact.upsert | commitment.create | commitment.update | identity.edit
+    Op     string             // memory.remember|supersede|forget | commitment.* | journal.append | identity.write
     Target string
     Body   json.RawMessage
 }
@@ -355,11 +373,11 @@ type Model interface {
 
 **自编辑**：模型通过 `world_read` / `world_edit` / `commitment` 三个工具直接读写（Letta/MemGPT 路线）。`world_edit` 走行动层（identity 文件改动 = Reversible，git 仓库化 `~/.daimon/world/` 即天然 undo）。
 
-**检索**：现有 FTS5 + 向量 RRF 引擎（`memory/file_store.go`、`retriever.go`）整体征用，索引范围扩到三层。`temporal_facts`（023）的时效语义并入 journal 事实。
+**检索**：`world.Store.Retrieve` 在 owner/scope/status/sensitivity SQL 前置过滤后，一次融合 memories 与 journal 的 lexical/semantic 通道、commitments lexical 通道和低权重 rolled archive；`ContextAssembler` 再做跨聚合去重和 token packing。通用 provider 位于 `internal/embedding`，向量携带 model/dimension 版本。
 
-**消息级抽事实管线退役**：`memory/facts.go` 的 per-message LLM 抽取停用——事实进入世界模型的唯一通道是情节交账的 WorldWrites（修正：抽取时机从"每条消息"变为"每次认知收尾"，由模型在交账时自报，sleep 整固兜底查漏）。
+**消息级抽事实管线退役**：旧 per-message LLM 抽取停用——长期知识由模型在 `memory` 工具或情节交账的 `memory.*` WorldWrites 中显式报告；普通用户原文只进入 transcript，不再自动变成长记忆。
 
-**迁移来源**：`taskruntime/ledger.go` → commitments 引擎；`memory/autobiographical.go` → journal 的决策记录；`memory/file_store.go` + `retriever.go` + `cache.go` → 检索门面；`memory/lifecycle.go` 的和解逻辑移入 sleep。
+**迁移来源**：`taskruntime/ledger.go` → commitments 引擎；旧 Markdown memory → 启动/CLI 幂等导入 `memories`；旧 file store、Cortex、cache 和 lifecycle 实现全部删除，和解语义在 `sleep/reconcile` 重新落到 canonical records。
 
 **验收**：杀掉一切运行时内存后，仅凭 `~/.daimon` 目录重启，代理对"我是谁/你在帮我做什么/上周发生了什么"三问的回答与重启前一致（连续性测试，进回归集）。
 
@@ -494,12 +512,13 @@ type Shadow struct { /* 订阅事件副本, 只推理不执行, 结果进 replay
 
 | 作业 | 做什么 | 吸收自 |
 |---|---|---|
-| `reconcile` | 记忆和解：时间衰减、访问强化、嵌入级去重、矛盾事实 UPDATE+SoftInvalidate | 原 P1-2 全部内容，`memory/lifecycle.go` |
-| `rollup` | journal 按周卷叠成摘要，原条目标 rollup_id（可追溯不删除） | 新写 |
+| `embed` | 最旧优先补齐 memories + journal 向量；model/dimension 改变时自动重建 | `internal/embedding` + World |
+| `reconcile` | 按 owner partition 保守识别 semantic memory 矛盾/近重复，软 supersede 并留 correction 审计 | World canonical records |
+| `rollup` | journal 按 owner 折叠成摘要，原条目标 rollup_id（可追溯不删除） | 新写 |
 | `distill` | 技能蒸馏：扫描 journal 中重复 ≥3 次且全 verified 的情节模式 → 生成 workflow spec 或 SKILL.md + 测试 → 金丝雀注册（首次执行仍 hold）→ 转正进 attention 反射表 | 新写，输出端 = 现有 skill/ + workflow/ |
 | `synthesize-rules` | 从 attention_feedback 合成路由规则 | 新写 |
 | `drift` | 价值漂移检测（见 4.5） | 新写 |
-| `digest` | 重算 identity/digest.md 与 commitments digest | 新写 |
+| `digest` | 按 owner partition 重算稳定 ID 的 autobiographical 自摘要 memory | 新写 |
 
 **蒸馏闭环是本模块的灵魂**：情节（贵）→ 技能（便宜）→ 反射（免费）。每个转正技能都在把一类认知成本永久清零。
 
@@ -594,7 +613,8 @@ CREATE TABLE proposals (        -- 迁移 031
 | costs | 新建 | 032 |
 | episodes / outcomes | execution_events + agent_replays 扩列 | 033 |
 | sessions / messages | 保留（降格为 transcript） | — |
-| memory_index / 向量 / FTS | 保留（检索引擎） | — |
+| memories / memories_fts / memory_legacy_imports | canonical 长期知识、FTS 与迁移标记 | 045 |
+| memory_index | 仅旧 Markdown 导入时恢复历史 metadata，不参与运行时写入/召回 | 历史 006/009/023 |
 | task_checkpoints | 退役（重组取代 checkpoint） | 034 drop |
 
 ---
@@ -606,10 +626,10 @@ CREATE TABLE proposals (        -- 迁移 031
 | `gateway/`（组合根+subsystem 模式） | **保留** | 接线对象逐 Phase 换血 |
 | `tool/interceptor*.go` 责任链 | **升格** | → `action/` 执行管线骨架 |
 | `taskruntime/ledger.go` | **升格** | → `world/` commitments 引擎 |
-| `memory/file_store.go` `retriever.go` `cache.go` | **征用** | → `world/` 检索门面 |
-| `memory/autobiographical.go` | **征用** | → `world/` journal |
-| `memory/lifecycle.go` | **迁移** | → `sleep/reconcile` |
-| `memory/facts.go` per-message 抽取 | **退役** | 交账 WorldWrites + sleep 兜底取代 |
+| 旧 `memory/file_store.go` / Cortex / cache | **删除** | World 自有 canonical SQL/FTS/semantic 召回 |
+| 旧 `memory/autobiographical.go` | **删除** | append-only journal + autobiographical memories 明确分工 |
+| 旧 `memory/lifecycle.go` | **删除** | `sleep/reconcile` 基于 World 重新实现软 supersede |
+| 旧 `memory/facts.go` per-message 抽取 | **退役** | 显式 `memory.*` WorldWrites 取代 |
 | `agent/provider*.go` `circuit_breaker.go` `cache_metrics.go` | **迁入** | → `mind/` |
 | `agent/linear_loop.go` `loop_common.go` | **瘦身抽出** | → `episode/` Runner（裸 ReAct） |
 | `agent/buildSystemPrompt` | **重写** | → `episode/` Composer |

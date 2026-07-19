@@ -9,10 +9,11 @@ import (
 
 	"github.com/Forest-Isle/daimon/internal/appdir"
 	"github.com/Forest-Isle/daimon/internal/config"
+	"github.com/Forest-Isle/daimon/internal/embedding"
 	"github.com/Forest-Isle/daimon/internal/mcp"
-	"github.com/Forest-Isle/daimon/internal/memory"
 	"github.com/Forest-Isle/daimon/internal/skill"
 	"github.com/Forest-Isle/daimon/internal/store"
+	"github.com/Forest-Isle/daimon/internal/world"
 	"github.com/spf13/cobra"
 )
 
@@ -46,17 +47,11 @@ func newMCPCmd() *cobra.Command {
 			}
 			defer func() { _ = db.Close() }()
 
-			var memStore memory.Store
-			var embedder memory.EmbeddingProvider = &memory.NoopEmbedding{}
-			if cfg.Memory.OpenAIAPIKey != "" {
-				embedder = memory.NewCachedEmbedder(memory.NewOpenAIEmbeddingWithURL(cfg.Memory.OpenAIAPIKey, cfg.Memory.EmbeddingModel, cfg.Memory.EmbeddingBaseURL))
-			}
-			memCfg := memory.MemoryConfig{
-				FactExtraction:      cfg.Memory.FactExtraction,
-				SimilarityThreshold: cfg.Memory.SimilarityThreshold,
-				BM25Weight:          cfg.Memory.BM25Weight,
-				VectorWeight:        cfg.Memory.VectorWeight,
-				EmbeddingDimension:  cfg.Memory.VectorDimension,
+			worldStore := world.NewStore(db.DB)
+			if cfg.Memory.SemanticRetrieval {
+				if provider := mcpEmbeddingProvider(cfg); provider != nil {
+					worldStore.SetEmbedder(provider)
+				}
 			}
 			storageDir := cfg.Memory.StorageDir
 			if storageDir == "" {
@@ -64,10 +59,10 @@ func newMCPCmd() *cobra.Command {
 			} else if strings.HasPrefix(storageDir, "~/") {
 				storageDir = filepath.Join(filepath.Dir(appdir.BaseDir()), storageDir[2:])
 			}
-			if fileStore, err := memory.NewFileMemoryStore(storageDir, db.DB, embedder, memCfg); err != nil {
-				slog.Warn("mcp server: create memory store failed", "dir", storageDir, "err", err)
-			} else {
-				memStore = fileStore
+			if report, err := worldStore.ImportLegacyDirectory(cmd.Context(), storageDir); err != nil {
+				slog.Warn("mcp server: import legacy memory failed", "dir", storageDir, "err", err)
+			} else if len(report.Failed) > 0 {
+				slog.Warn("mcp server: some legacy memories were not imported", "failed", len(report.Failed))
 			}
 
 			skillMgr := skill.New()
@@ -80,7 +75,7 @@ func newMCPCmd() *cobra.Command {
 			}
 
 			srv := mcp.NewServer()
-			mcp.RegisterDefaultTools(srv, mcp.ServerDeps{MemoryStore: memStore, SkillMgr: skillMgr})
+			mcp.RegisterDefaultTools(srv, mcp.ServerDeps{WorldStore: worldStore, SkillMgr: skillMgr})
 
 			ctx := context.Background()
 
@@ -98,4 +93,19 @@ func newMCPCmd() *cobra.Command {
 
 	cmd.AddCommand(serveCmd)
 	return cmd
+}
+
+func mcpEmbeddingProvider(cfg *config.Config) embedding.Provider {
+	if key := strings.TrimSpace(cfg.Memory.OpenAIAPIKey); key != "" && !strings.HasPrefix(key, "${") {
+		return embedding.NewCachedProvider(embedding.NewOpenAIProviderWithURL(
+			key, cfg.Memory.EmbeddingModel, cfg.Memory.EmbeddingBaseURL))
+	}
+	if cfg.Memory.LocalEmbedding.Enabled {
+		provider, _ := embedding.StartLocal(embedding.LocalOptions{
+			Engine: cfg.Memory.LocalEmbedding.Engine, Model: cfg.Memory.LocalEmbedding.Model,
+			Host: cfg.Memory.LocalEmbedding.Host, AutoPull: cfg.Memory.LocalEmbedding.AutoPull,
+		})
+		return provider
+	}
+	return nil
 }

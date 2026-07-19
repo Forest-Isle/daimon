@@ -6,19 +6,36 @@ All notable changes to Daimon are tracked here.
 
 ### Added
 
-- Added a World `ContextAssembler` that fuses ranked World and legacy session/user memories with weighted RRF, removes cross-source duplicates, includes title plus detail, records a recall trace, and packs the prompt section under `memory.context_token_budget` (default `1200`).
+- Added the canonical World `memories` aggregate with typed kind/scope/status/sensitivity, owner isolation, provenance, temporal validity, exact deduplication, soft forget/supersede, and FTS5 indexing.
+- Added idempotent import of legacy Markdown memory, including archived and temporally invalid records, per-file failure reporting, and retained source files.
+- Added unified journal/memory embedding backfill with model and dimension versioning, oldest-first scheduling, provider-side batching, bounded query-vector caching, and automatic rebuild after provider changes.
+- Added per-source recall traces with candidate counts, latency, degradation errors, cross-aggregate deduplication, CJK-safe lexical fallback, and token-budget decisions.
 - Added ranked `world_read` search with query, kind filters, result limits, and an explicit `include_rolled_up` historical switch.
-- Added per-episode World mutation buffering and a transactional identity-write outbox with atomic file replacement, idempotent crash recovery, external-edit conflict detection, and Git-backed identity commits.
+- Added per-episode World mutation buffering for memory and commitments plus a transactional identity-write outbox with atomic file replacement, idempotent crash recovery, external-edit conflict detection, and Git-backed identity commits.
 
 ### Changed
 
 - Episode recall now uses the actual trigger as its primary query, with autonomous goals as supplemental context; chat goals remain stable system instructions rather than user-controlled prompt text.
-- World retrieval now excludes journal rows already represented by a rollup by default, including semantic retrieval, while commitment reads inside an episode project staged creates and updates.
-- Legacy memory retrieval now enforces session/user scope visibility and applies configured BM25/vector fusion weights (`0.4`/`0.6` by default).
+- World is now the only runtime long-term-memory backend. Retrieval performs one RRF pass across memory/journal/commitment lexical and semantic channels; rolled source rows remain reachable as a low-weight archive.
+- The `memory` tool stages save/forget operations with the Outcome transaction and projects staged writes into search/list for read-your-writes behavior.
+- Sleep digest, reconcile, rollup, and embedding maintenance now operate on canonical records and preserve exact owner partitions.
+- `daimon memory reindex` was replaced by `daimon memory migrate-legacy`; MCP memory search now reads canonical World state under a server-configured owner.
+- Memory configuration now contains only runtime enablement, migration input, embedding provider, semantic retrieval, and context-budget settings.
+- Composite memory search/list calls are classified as read-only regardless of hold configuration; MCP memory search is trimmed, owner-scoped, and limited to canonical memory kinds.
 
 ### Fixed
 
-- Commitment and identity tool writes made during an episode no longer survive a failed Outcome transaction or become detached from the episode that produced them.
+- Memory, commitment, and identity tool writes made during an episode no longer survive a failed Outcome transaction or become detached from the episode that produced them.
+- Session-scoped recall now checks both session and user ownership, and model-supplied owner ids are overwritten at the trusted Episode boundary.
+- Synchronous sub-agents now inherit the parent memory user owner while keeping an isolated session, preventing recall gaps and writes into a synthetic `orchestrator` partition.
+- Retrieval source failures no longer discard successful candidates or masquerade as an empty result.
+- Exact duplicate writes can no longer declassify an existing memory, and legacy re-import no longer retires rows shared by another source or collides when a file returns to an earlier version.
+- Secret memories are excluded from embedding candidate generation, and stale vector writeback is rejected if a target is secret by commit time.
+
+### Removed
+
+- Removed `internal/memory`, including `FileMemoryStore`, Cortex, lifecycle extraction, legacy caches, and the second Agent-side fusion path.
+- Removed dead file-store, BM25/vector-weight, VSS, cache, retention, and fact-extraction configuration keys.
 
 ## [0.1.0] - 2026-07-11
 

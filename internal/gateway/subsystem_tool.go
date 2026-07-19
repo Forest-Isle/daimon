@@ -11,8 +11,8 @@ import (
 	"github.com/Forest-Isle/daimon/internal/agent"
 	"github.com/Forest-Isle/daimon/internal/appdir"
 	"github.com/Forest-Isle/daimon/internal/config"
+	"github.com/Forest-Isle/daimon/internal/embedding"
 	"github.com/Forest-Isle/daimon/internal/hook"
-	"github.com/Forest-Isle/daimon/internal/memory"
 	"github.com/Forest-Isle/daimon/internal/session"
 	"github.com/Forest-Isle/daimon/internal/store"
 	"github.com/Forest-Isle/daimon/internal/tool"
@@ -243,7 +243,7 @@ func InitTools(ctx context.Context, cfg *config.Config, features *FeatureSubsyst
 func newCodebaseIndexFromCfg(cfg *config.Config) (*agent.CodebaseIndex, func(context.Context) bool) {
 	idxCfg := agent.IndexConfig{ChunkSize: 50, Overlap: 10, EmbeddingModel: cfg.Memory.EmbeddingModel}
 	h := buildEmbedder(cfg)
-	if _, noop := h.provider.(*memory.NoopEmbedding); noop {
+	if _, noop := h.provider.(*embedding.Noop); noop {
 		return agent.NewCodebaseIndex(nil, idxCfg), nil
 	}
 	idx := agent.NewCodebaseIndex(memoryEmbeddingAdapter{provider: h.provider}, idxCfg)
@@ -280,7 +280,7 @@ func permissionProfilesFromConfig(cfg *config.Config) map[tool.ToolChannelClass]
 	return profiles
 }
 
-type memoryEmbeddingAdapter struct{ provider memory.EmbeddingProvider }
+type memoryEmbeddingAdapter struct{ provider embedding.Provider }
 
 func (a memoryEmbeddingAdapter) Embed(ctx context.Context, text string) ([]float64, error) {
 	e, err := a.provider.Embed(ctx, text)

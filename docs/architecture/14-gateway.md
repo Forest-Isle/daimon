@@ -44,7 +44,7 @@
 | `DatabaseSubsystem` | `subsystem_database.go` | SQLite + sessions |
 | `AdminSubsystem` | `subsystem_admin.go` | 可选管理 HTTP server + bearer auth |
 | `ToolSubsystem` | `subsystem_tool.go` | 注册表 + 拦截链 + world/values/action store + 沙箱后端 |
-| `MemorySubsystem` | `subsystem_memory.go` | autobiography/procedural/facts + cortex |
+| `MemorySubsystem` | `subsystem_memory.go` | 将 canonical World memory 注入 Agent/工具，幂等导入旧 Markdown |
 | `SkillSubsystem` | `subsystem_skill.go` | 技能加载 + promote/demote |
 | `FeatureSubsystem` | `subsystem_feature.go` | 布尔特性开关 |
 | `MultiAgentSubsystem` | (init) | 子代理 spawn + context mgr |

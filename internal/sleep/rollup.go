@@ -19,7 +19,7 @@ const (
 	rollupMinFold = 3
 )
 
-const rollupSystemPrompt = `You are the consolidation phase of a personal agent. Given a chronological batch of older journal entries (decisions, outcomes, corrections, facts), write a compact rollup (3-8 sentences) preserving the durable throughlines: what was done, what was decided, and anything still open. Drop incidental detail; keep what future-you would need to understand this period. Plain prose, no preamble. Do not invent anything not present in the input.`
+const rollupSystemPrompt = `You are the consolidation phase of a personal agent. Given a chronological batch of older append-only journal entries (decisions, outcomes, and corrections), write a compact rollup (3-8 sentences) preserving the durable throughlines: what was done, what was decided, and anything still open. Drop incidental detail; keep what future-you would need to understand this period. Plain prose, no preamble. Do not invent anything not present in the input.`
 
 // RollupJob folds older journal entries into a single rollup summary, keeping the
 // recent window detailed while preventing unbounded journal growth. It is

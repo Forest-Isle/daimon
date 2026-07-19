@@ -171,13 +171,13 @@ func TestRetrieve_TriggerSyncOnUpdateAndDelete(t *testing.T) {
 	}
 }
 
-func TestRetrieve_ExcludesRolledUpSourceEntriesByDefault(t *testing.T) {
+func TestRetrieve_UsesRolledUpSourceAsLowWeightArchive(t *testing.T) {
 	db := openWorldTestDB(t)
 	s := NewStore(db.DB)
 	ctx := context.Background()
 	if _, err := db.Exec(`
 		INSERT INTO journal (id, kind, summary, detail, rollup_id)
-		VALUES ('j_null_rollup', 'fact', 'unrolled null marker', '', NULL)`); err != nil {
+		VALUES ('j_null_rollup', 'decision', 'unrolled null marker', '', NULL)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.AppendJournal(ctx, JournalEntry{
@@ -193,10 +193,11 @@ func TestRetrieve_ExcludesRolledUpSourceEntriesByDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, hit := range hits {
-		if hit.ID == "j_folded" {
-			t.Fatalf("folded source leaked into default retrieval: %+v", hits)
-		}
+	if !ids(hits)["journal_archive:j_folded"] {
+		t.Fatalf("folded raw detail must remain reachable as archive fallback: %+v", hits)
+	}
+	if len(hits) < 2 || hits[0].Kind != "rollup" {
+		t.Fatalf("archive source should rank below its rollup summary: %+v", hits)
 	}
 	nullHits, err := s.Retrieve(ctx, Query{Text: "unrolled null marker"})
 	if err != nil {
@@ -219,14 +220,38 @@ func TestSanitizeFTSQuery(t *testing.T) {
 	cases := map[string]string{
 		"":                    "",
 		"hello world":         "hello world",
-		"a OR b AND c":        "", // boolean keywords dropped, single chars dropped
+		"a OR b AND c":        "a b c", // boolean keywords dropped; valid single-character terms remain
 		"rm -rf /tmp":         "rm -rf tmp",
 		"quoted \"thing\" ok": "quoted thing ok",
-		"x":                   "", // single char dropped
+		"x":                   "x",
 	}
 	for in, want := range cases {
 		if got := sanitizeFTSQuery(in); got != want {
 			t.Fatalf("sanitizeFTSQuery(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestRetrieveDistinguishesSingleCharacterAndPunctuationFromEmptyQuery(t *testing.T) {
+	s := NewStore(openWorldTestDB(t).DB)
+	ctx := context.Background()
+	if _, _, err := s.Remember(ctx, MemoryRecord{
+		ID: "memory-c", Scope: MemoryScopeGlobal, Content: "C language toolchain",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AppendJournal(ctx, JournalEntry{
+		ID: "recent-journal", Kind: "outcome", Summary: "unrelated recent activity",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	hits, err := s.Retrieve(ctx, Query{Text: "C", Kinds: []string{"semantic"}})
+	if err != nil || len(hits) == 0 || hits[0].ID != "memory-c" {
+		t.Fatalf("single-character recall hits=%+v err=%v", hits, err)
+	}
+	hits, err = s.Retrieve(ctx, Query{Text: "***"})
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("punctuation query returned recent history: hits=%+v err=%v", hits, err)
 	}
 }

@@ -1,14 +1,14 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/Forest-Isle/daimon/internal/appdir"
 	"github.com/Forest-Isle/daimon/internal/config"
-	"github.com/Forest-Isle/daimon/internal/memory"
 	"github.com/Forest-Isle/daimon/internal/store"
+	"github.com/Forest-Isle/daimon/internal/world"
 	"github.com/spf13/cobra"
 )
 
@@ -19,20 +19,20 @@ func newMemoryCmd() *cobra.Command {
 		Short: "Manage Daimon memory storage",
 	}
 	cmd.AddCommand(
-		newMemoryReindexCmd(),
+		newMemoryMigrateLegacyCmd(),
 		newMemoryBenchCmd(),
 	)
 	return cmd
 }
 
-func newMemoryReindexCmd() *cobra.Command {
-	var configPath string
+func newMemoryMigrateLegacyCmd() *cobra.Command {
+	var configPath, sourceDir string
 
 	cmd := &cobra.Command{
-		Use:   "reindex",
-		Short: "Rebuild memory index from files",
+		Use:   "migrate-legacy",
+		Short: "Import legacy Markdown memories into the canonical World store",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx := context.Background()
+			ctx := cmd.Context()
 
 			resolvedPath, err := config.FindConfigPath(configPath, false)
 			if err != nil {
@@ -49,24 +49,34 @@ func newMemoryReindexCmd() *cobra.Command {
 			}
 			defer func() { _ = db.Close() }()
 
-			memoryDir := filepath.Join(appdir.BaseDir(), "memory")
+			memoryDir := strings.TrimSpace(sourceDir)
+			if memoryDir == "" {
+				memoryDir = strings.TrimSpace(cfg.Memory.StorageDir)
+			}
+			if memoryDir == "" {
+				memoryDir = filepath.Join(appdir.BaseDir(), "memory")
+			} else if strings.HasPrefix(memoryDir, "~/") {
+				memoryDir = filepath.Join(filepath.Dir(appdir.BaseDir()), memoryDir[2:])
+			}
 
-			fileStore, err := memory.NewFileMemoryStore(memoryDir, db.DB, &memory.NoopEmbedding{}, memory.MemoryConfig{})
+			report, err := world.NewStore(db.DB).ImportLegacyDirectory(ctx, memoryDir)
 			if err != nil {
-				return err
+				return fmt.Errorf("import legacy memory: %w", err)
 			}
-
-			fmt.Println("Rebuilding index...")
-			if err := fileStore.RebuildIndex(ctx); err != nil {
-				return err
+			for _, failure := range report.Failed {
+				fmt.Fprintf(cmd.ErrOrStderr(), "failed: %s: %v\n", failure.Path, failure.Err)
 			}
-
-			fmt.Println("Index rebuilt successfully")
+			fmt.Fprintf(cmd.OutOrStdout(), "Legacy memory import complete: imported=%d skipped=%d failed=%d source=%s\n",
+				report.Imported, report.Skipped, len(report.Failed), memoryDir)
+			if len(report.Failed) > 0 {
+				return fmt.Errorf("%d legacy memory file(s) could not be imported", len(report.Failed))
+			}
 			return nil
 		},
 	}
 
 	cmd.Flags().StringVarP(&configPath, "config", "c", "", "config file")
+	cmd.Flags().StringVar(&sourceDir, "source", "", "legacy Markdown memory directory")
 
 	return cmd
 }

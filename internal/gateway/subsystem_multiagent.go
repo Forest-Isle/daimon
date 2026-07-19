@@ -6,7 +6,6 @@ import (
 
 	"github.com/Forest-Isle/daimon/internal/agent"
 	"github.com/Forest-Isle/daimon/internal/config"
-	"github.com/Forest-Isle/daimon/internal/memory"
 	"github.com/Forest-Isle/daimon/internal/mind"
 	"github.com/Forest-Isle/daimon/internal/session"
 	"github.com/Forest-Isle/daimon/internal/store"
@@ -26,7 +25,7 @@ func (ma *MultiAgentSubsystem) Start(_ context.Context) error { return nil }
 func (ma *MultiAgentSubsystem) Stop(_ context.Context) error  { return nil }
 
 func InitMultiAgent(features *FeatureSubsystem, cfg *config.Config, builder *agent.DepsBuilder,
-	provider mind.Provider, sessions *session.Manager, db *store.DB, memStore memory.Store,
+	provider mind.Provider, sessions *session.Manager, db *store.DB,
 	toolsReg *tool.Registry, resultStore *tool.ResultStore) *MultiAgentSubsystem {
 
 	ma := &MultiAgentSubsystem{}
@@ -40,7 +39,7 @@ func InitMultiAgent(features *FeatureSubsystem, cfg *config.Config, builder *age
 		subDeps := builder.Build()
 		subDeps.Core.AgentID = "subagent-manager"
 		builder.MultiAgent.SubAgentMgr = agent.NewSubAgentManager(subDeps)
-		agentMgr := agent.NewAgentManager(provider, sessions, db, memStore, toolsReg, cfg.Agent, cfg.LLM)
+		agentMgr := agent.NewAgentManager(provider, sessions, db, toolsReg, cfg.Agent, cfg.LLM)
 		if err := agentMgr.LoadDir(userdir.AgentsDir()); err != nil {
 			slog.Warn("multi-agent: load agents dir failed", "dir", userdir.AgentsDir(), "err", err)
 		}

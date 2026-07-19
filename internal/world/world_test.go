@@ -309,53 +309,26 @@ func TestJournalAppendAndListOrdering(t *testing.T) {
 	}
 }
 
-func TestListJournalWithoutEmbedding(t *testing.T) {
+func TestListPendingEmbeddingsIsUnifiedOldestFirstAndVersioned(t *testing.T) {
 	ctx := context.Background()
-	cases := []struct {
-		name  string
-		limit int
-		want  []string
-	}{
-		{name: "recent first with limit", limit: 2, want: []string{"journal_new", "journal_mid"}},
-		{name: "default limit includes all missing", limit: 0, want: []string{"journal_new", "journal_mid", "journal_old"}},
+	db := openWorldTestDB(t)
+	store := NewStore(db.DB)
+	if err := store.AppendJournal(ctx, JournalEntry{ID: "journal_old", Kind: "decision", Summary: "old", OccurredAt: "2029-01-01T00:00:00Z"}); err != nil {
+		t.Fatal(err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			db := openWorldTestDB(t)
-			world := NewStore(db.DB)
-			entries := []JournalEntry{
-				{ID: "journal_old", Kind: "fact", Summary: "old", OccurredAt: "2029-01-01T00:00:00Z"},
-				{ID: "journal_embedded", Kind: "decision", Summary: "embedded", OccurredAt: "2030-01-01T00:00:00Z"},
-				{ID: "journal_mid", Kind: "decision", Summary: "mid", Detail: "detail", OccurredAt: "2030-01-02T00:00:00Z"},
-				{ID: "journal_new", Kind: "outcome", Summary: "new", OccurredAt: "2030-01-03T00:00:00Z"},
-			}
-			for _, entry := range entries {
-				if err := world.AppendJournal(ctx, entry); err != nil {
-					t.Fatalf("AppendJournal(%s) error = %v", entry.ID, err)
-				}
-			}
-			if err := world.SetJournalEmbedding(ctx, "journal_embedded", []float32{1, 2}); err != nil {
-				t.Fatalf("SetJournalEmbedding() error = %v", err)
-			}
-
-			got, err := world.ListJournalWithoutEmbedding(ctx, tc.limit)
-			if err != nil {
-				t.Fatalf("ListJournalWithoutEmbedding() error = %v", err)
-			}
-			if len(got) != len(tc.want) {
-				t.Fatalf("len = %d, want %d: %#v", len(got), len(tc.want), got)
-			}
-			for i, want := range tc.want {
-				if got[i].ID != want {
-					t.Fatalf("got[%d].ID = %q, want %q; all = %#v", i, got[i].ID, want, got)
-				}
-			}
-			for _, entry := range got {
-				if entry.EpisodeID != "" || entry.RollupID != "" {
-					t.Fatalf("unexpected unselected fields populated: %#v", entry)
-				}
-			}
-		})
+	if _, _, err := store.Remember(ctx, MemoryRecord{ID: "memory_new", Scope: MemoryScopeGlobal,
+		Content: "new", CreatedAt: "2030-01-01T00:00:00Z", UpdatedAt: "2030-01-01T00:00:00Z"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetEmbedding(ctx, EmbeddingTargetJournal, "journal_old", []float32{1, 2}, "old-model"); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := store.ListPendingEmbeddings(ctx, "new-model", 2, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 2 || pending[0].ID != "journal_old" || pending[1].ID != "memory_new" {
+		t.Fatalf("pending targets = %#v", pending)
 	}
 }
 
@@ -473,13 +446,13 @@ func TestListFactsFiltersKindAndFactDeleteGuardsAuditRows(t *testing.T) {
 		}
 	}
 
-	// ListFacts returns only kind=fact rows.
-	facts, err := w.ListFacts(ctx, 100)
+	// Canonical semantic-memory listing excludes append-only audit rows.
+	facts, err := w.ListMemories(ctx, MemoryQuery{Kinds: []MemoryKind{MemorySemantic}, AllOwners: true, Limit: 100})
 	if err != nil {
-		t.Fatalf("ListFacts: %v", err)
+		t.Fatalf("ListMemories: %v", err)
 	}
 	if len(facts) != 1 || facts[0].ID != "f-1" {
-		t.Fatalf("ListFacts = %+v, want only f-1", facts)
+		t.Fatalf("ListMemories = %+v, want only f-1", facts)
 	}
 
 	// fact.delete on an audit row's id is a guarded no-op: the decision row stays.
@@ -504,17 +477,57 @@ func TestListFactsFiltersKindAndFactDeleteGuardsAuditRows(t *testing.T) {
 	if err := w.Apply(ctx, "sleep", []Mutation{{Op: "fact.delete", Target: "f-1"}}); err != nil {
 		t.Fatalf("fact.delete (fact): %v", err)
 	}
-	facts, err = w.ListFacts(ctx, 100)
+	facts, err = w.ListMemories(ctx, MemoryQuery{Kinds: []MemoryKind{MemorySemantic}, AllOwners: true, Limit: 100})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(facts) != 0 {
-		t.Fatalf("fact f-1 should be deleted, ListFacts = %+v", facts)
+		t.Fatalf("fact f-1 should be inactive, ListMemories = %+v", facts)
 	}
 
 	// A blank target id is rejected (so it can never match an arbitrary row).
 	if err := w.Apply(ctx, "sleep", []Mutation{{Op: "fact.delete", Target: ""}}); err == nil {
 		t.Fatal("fact.delete with empty target must error")
+	}
+}
+
+func TestRollupNeverCrossesOwnerPartitions(t *testing.T) {
+	db := openWorldTestDB(t)
+	store := NewStore(db.DB)
+	ctx := context.Background()
+	entries := []JournalEntry{
+		{ID: "u1-old", Kind: "outcome", Summary: "u1 old", Scope: "user", UserID: "u1", OccurredAt: "2029-01-01T00:00:00Z"},
+		{ID: "u1-new", Kind: "decision", Summary: "u1 new", Scope: "user", UserID: "u1", OccurredAt: "2029-01-02T00:00:00Z"},
+		{ID: "u2-old", Kind: "outcome", Summary: "u2 old", Scope: "user", UserID: "u2", OccurredAt: "2029-01-03T00:00:00Z"},
+		{ID: "u2-new", Kind: "decision", Summary: "u2 new", Scope: "user", UserID: "u2", OccurredAt: "2029-01-04T00:00:00Z"},
+	}
+	for _, entry := range entries {
+		if err := store.AppendJournal(ctx, entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eligible, err := store.UnrolledBeyond(ctx, 0, 10)
+	if err != nil || len(eligible) != 2 {
+		t.Fatalf("eligible=%+v err=%v", eligible, err)
+	}
+	for _, entry := range eligible {
+		if entry.UserID != "u1" {
+			t.Fatalf("mixed owner batch=%+v", eligible)
+		}
+	}
+	if _, err := store.Rollup(ctx, "invalid mixed summary", []string{"u1-old", "u2-old"}); err == nil {
+		t.Fatal("mixed-owner rollup should fail")
+	}
+	rollupID, err := store.Rollup(ctx, "u1 summary", []string{"u1-old", "u1-new"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var userID, scope string
+	if err := store.db.QueryRowContext(ctx, `SELECT scope, user_id FROM journal WHERE id = ?`, rollupID).Scan(&scope, &userID); err != nil {
+		t.Fatal(err)
+	}
+	if scope != "user" || userID != "u1" {
+		t.Fatalf("rollup owner=%s/%s", scope, userID)
 	}
 }
 

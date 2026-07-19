@@ -34,6 +34,9 @@ func (defaultClassifier) Classify(call *tool.ToolCall) (Class, bool) {
 	if call.Capabilities.IsReadOnly {
 		return Reversible, false
 	}
+	if isReadOnlyCompositeToolCall(call) {
+		return Reversible, false
+	}
 	if class, ok := classifyDynamicTool(call); ok {
 		return class, true
 	}
@@ -48,33 +51,27 @@ func (defaultClassifier) ContextKey(call *tool.ToolCall) string {
 }
 
 func (c holdAwareClassifier) Classify(call *tool.ToolCall) (Class, bool) {
+	return c.defaultClassifier.Classify(call)
+}
+
+func isReadOnlyCompositeToolCall(call *tool.ToolCall) bool {
 	if call == nil {
-		return Reversible, false
-	}
-	if call.Capabilities.IsReadOnly {
-		return Reversible, false
-	}
-	if class, ok := classifyDynamicTool(call); ok {
-		return class, true
+		return false
 	}
 	switch call.ToolName {
 	case "memory":
 		// Read operations carry no side effects, so they are ungoverned and
 		// safe to run autonomously. Writes (save/delete) and any malformed or
 		// unknown op fall through to the tool's declared irreversible class.
-		if isReadOnlyToolOp(call.Input, "search", "list") {
-			return Reversible, false
-		}
+		return isReadOnlyToolOp(call.Input, "search", "list")
 	case "values":
 		// values.list is a harmless read; values.record mints a value, which
 		// is a permission source for autonomous actions - it must stay governed
 		// so the agent can never self-authorize (constitution #4). Only "list"
 		// is ungoverned; record/unknown fall through to governed.
-		if isReadOnlyToolOp(call.Input, "list") {
-			return Reversible, false
-		}
+		return isReadOnlyToolOp(call.Input, "list")
 	}
-	return classifyDeclaredOrFailClosed(call)
+	return false
 }
 
 func classifyDynamicTool(call *tool.ToolCall) (Class, bool) {

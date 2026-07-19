@@ -3,12 +3,12 @@ package agent
 import (
 	"github.com/Forest-Isle/daimon/internal/config"
 	"github.com/Forest-Isle/daimon/internal/hook"
-	"github.com/Forest-Isle/daimon/internal/memory"
 	"github.com/Forest-Isle/daimon/internal/mind"
 	"github.com/Forest-Isle/daimon/internal/session"
 	"github.com/Forest-Isle/daimon/internal/skill"
 	"github.com/Forest-Isle/daimon/internal/store"
 	"github.com/Forest-Isle/daimon/internal/tool"
+	"github.com/Forest-Isle/daimon/internal/world"
 )
 
 // ────────────────────────────── CoreDeps ──────────────────────────────
@@ -30,19 +30,13 @@ type CoreDeps struct {
 // MemoryDeps holds optional memory subsystem dependencies. Call WithDefaults()
 // to fill nil interface fields with no-op implementations.
 type MemoryDeps struct {
-	Store              memory.Store             // default: memory.NoopStore()
-	Cortex             *memory.UnifiedRetriever // nil = direct Store fallback for prompt memory injection
-	LifecycleMgr       *memory.LifecycleManager // nil = NOOP lifecycle decisions
-	ContextMgr         ContextManager           // default: noopContextManager{}
-	BaseDir            string                   // base directory for file-based memory storage
-	ContextTokenBudget int                      // estimated token cap for episode memory context
+	World              *world.Store   // canonical long-term memory store
+	ContextMgr         ContextManager // default: noopContextManager{}
+	ContextTokenBudget int            // estimated token cap for episode memory context
 }
 
 // WithDefaults returns a copy of MemoryDeps with nil interface fields filled.
 func (d MemoryDeps) WithDefaults() MemoryDeps {
-	if d.Store == nil {
-		d.Store = memory.NoopStore()
-	}
 	if d.ContextMgr == nil {
 		d.ContextMgr = noopContextManager{}
 	}

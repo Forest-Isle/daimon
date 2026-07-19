@@ -74,7 +74,7 @@ flowchart TB
 
     KERNEL --> TOOLS["工具治理链<br/>internal/tool + internal/action"]
     LINEAR --> TOOLS
-    KERNEL --> WORLD["World 真相源<br/>internal/world (journal/facts/commitments)"]
+    KERNEL --> WORLD["World 真相源<br/>internal/world (memories/journal/commitments)"]
 
     KERNEL --> MIND["Mind 认知引擎<br/>internal/mind (LLM Provider)"]
 
@@ -104,7 +104,7 @@ flowchart TB
 | `heart` | 心跳：事件源（timer/fs/mail/followup）+ 事件存储 + 分发 | 理解自治怎么被唤醒 |
 | `action` | **行动治理**：value gate→trust→classify→hold→undo→verify | 理解"自治动作"的护栏 |
 | `tool` | 工具实现（bash/file/http/...）+ 拦截器链（权限/hook/审计/...） | 理解每个工具调用经过什么 |
-| `world` | **世界模型**：journal/facts/commitments + 混合召回 + identity outbox | 理解"真相源"、召回和原子落账 |
+| `world` | **世界模型**：memories/journal/commitments + 混合召回 + identity outbox | 理解"真相源"、召回和原子落账 |
 | `values` | 用户价值模型（markdown 持久化）——自治动作的"许可源" | 理解 value gate 凭什么放行 |
 | `sleep` | 维护作业：digest/drift/reconcile/rollup/distill/proposals/synthesize | 理解后台"消化" |
 | `proposals` | 预判闭环：sleep 填队列 → 决策 → Telegram 投递 → dismiss 学习 | 理解主动提案 |
@@ -113,7 +113,7 @@ flowchart TB
 | `selfops` | 自我运维看门狗：确定性健康巡检 + 错误日志聚类 | 理解自检 |
 | `vcs` | 极简 git 封装（os/exec）：身份/规则文件可 revert | 理解自我修改可逆性 |
 | `mcp` | Model Context Protocol 工具集成（STDIO 外部 server） | 接入外部工具时 |
-| `memory` | 文件记忆 + embedding + 事实抽取；作为迁移期召回源接入 World ContextAssembler | 理解 legacy 记忆如何逐步并入 World |
+| `embedding` | 通用向量 Provider：OpenAI/本地 Ollama/缓存/重试 | 理解 World 语义召回与向量重建 |
 | `skill` | 技能加载（懒加载 `read_skill`）+ 草稿晋升 | 理解技能系统 |
 | `session` | 会话/消息持久化 | 理解会话状态 |
 | `store` | SQLite 连接 + 嵌入式迁移 | 理解 DB |
@@ -243,11 +243,10 @@ channel(telegram/tui) 收到消息
           │     frame = preparePromptFrame()
           │     ContextMgr.Compress()               // 上下文压缩（layered 三层）
           │     strategy.Execute()                   linear_loop.go:16  ← legacy ReAct
-          ├ Memory.Store.Save(user 消息)
           └ Sessions.Persist(sess)
 ```
 
-**`runKernel`（`agent.go:187`）做了什么**：用真实消息 + session/user 身份召回结构化 legacy/Cortex 候选，再把这一轮组装成 `CognitiveRequest`（固定 chat goal、真实 trigger、persona/rules、`RecalledMemories`、memory token budget、toolDefs + 一个 `Invoke` 闭包）→ 调 `kernel.Execute` → 把 `Outcome.Reply` 经 `ch.Send` 回给用户。真实用户文本不进入 system prompt 的 Goal 段；ContextAssembler 以 Trigger 为主查询，将这些候选与 World 结果融合。
+**`runKernel`（`agent.go:187`）做了什么**：把这一轮组装成 `CognitiveRequest`（固定 chat goal、真实 trigger、session/user owner、persona/rules、memory token budget、toolDefs + 一个 `Invoke` 闭包）→ 调 `kernel.Execute` → 把 `Outcome.Reply` 经 `ch.Send` 回给用户。Agent 不预取记忆；Composer 以 Trigger 为主查询，在 World 内一次完成 memories/journal/commitments/archive 候选融合。原始用户消息只进 session transcript，不再自动当作长期记忆写入。
 
 - 内核失败或 `Status=="failed"` → 默认直接 surface 失败，**不回退 legacy loop**；只有 `agent.kernel_fallback_enabled: true` 时聊天路径才回退。子代理路径始终 terminal，已交账不回退，避免双跑+绕过治理。
 - `Invoke` 闭包指向 `agent.invokeTool`——这就是内核与"工具治理链"的接缝。
@@ -328,7 +327,7 @@ flowchart TB
 | 成本累计 | `:180` | `defer recordCost`：跨所有 provider 调用累加 token，无论从哪条路退出都记一次（economy §4.11） |
 | outbox + action/mutation ctx | `:181` | 先重试 pending/failed identity intent；`WithActionCollector` 统计未验证动作，`WithWorldMutationBuffer` 让工具写到 close 前都无持久副作用 |
 | 父链注入 | `:192` | `EpisodeIDToCtx`：子代理 Spawn 时读它，把子 episode 链回父（§4.3） |
-| 组装 system | `:194` | `composeSystem`：ContextAssembler 以 Trigger 召回 World + legacy 记忆，去重并按预算打包，再注入 identity/commitments/values |
+| 组装 system | `:194` | `composeSystem`：ContextAssembler 以 Trigger 召回 canonical World，在单次 RRF 后去重并按预算打包，再注入 identity/commitments/values |
 | ReAct 循环 | `:206` | 最多 20 轮：`streamCompletion` → `publishExchange`（replay 录制）→ 处理工具调用 |
 | 无工具调用 | `:232` | 提醒"必须 `episode_close`"，再没有就 break |
 | `episode_close` | `:243` | **唯一正常出口**：`parseOutcome` schema 校验通过 → `close()` |
@@ -343,7 +342,7 @@ flowchart TB
 type Outcome struct {
     Status          string           // 必须 ∈ {done, blocked, handed_off}
     Summary         string           // 必填，≤500 字，落 journal
-    WorldWrites     []world.Mutation // 模型声明 commitment.* | journal.append | fact.*；工具缓冲可追加 identity.write
+    WorldWrites     []world.Mutation // 模型声明 memory.* | commitment.* | journal.append；工具缓冲可追加 identity.write
     Receipts        []string         // 工具产生的动作回执 id
     FollowUps       []FollowUp       // timer(重入心跳) | watch/check(落 commitment)
     OpenQuestion    *string          // blocked 时：要问用户的确切问题
@@ -354,9 +353,9 @@ type Outcome struct {
 
 ### `close()` 落账（`episode.go:281`）
 
-1. 合并 `WorldMutationBuffer`：episode 内 `commitment`/`world_edit` 工具写先暂存；commitment list 已能投影这些写，提供 read-your-writes。
+1. 合并 `WorldMutationBuffer`：episode 内 `memory`/`commitment`/`world_edit` 工具写先暂存；search/list 已能投影这些写，提供 read-your-writes。
 2. 展开 follow-ups：`timer` → 种回 heart 重入；`watch`/`check` → 转成 commitment 事务落账。
-3. `world.ApplyOutcome`（事务）：commitments/facts/journal + identity intent + outcome marker 全成或全回滚。**world 写失败 → 暂存工具写也不泄漏，`failEpisode` 重落空写**。
+3. `world.ApplyOutcome`（事务）：memories/commitments/journal + identity intent + outcome marker 全成或全回滚。**world 写失败 → 暂存工具写也不泄漏，`failEpisode` 重落空写**。
 4. 提交后应用 identity outbox：哈希匹配才原子替换并 Git commit；文件已是目标内容则幂等补状态，外部修改冲突则保留原文件并标 `conflict`，pending/failed 后续重试。
 5. 种 timer follow-up 到 heart 队列（best-effort），发 `TurnClosed` 事件 → 聊天链据此回复用户。
 
@@ -444,7 +443,7 @@ flowchart TB
 | **economy** | `internal/economy` | 每 episode token 归因 + activity-class 分类 + 月报 + ROI-by-class + **throttle 节流**(超预算/低价值的类自动跳过自治，可 `/throttle` 否决) | 自动落账 + `daimon costs` |
 | **replay** | `internal/replay` | 录制 ProviderExchange → `daimon correct` 纠正集 → `replay --against --canary` model-swap 重打分(fail-closed，不退化才放行) | `daimon replay` |
 | **selfops** | `internal/selfops` | 确定性巡检：salvaged 率 / 路由漏报 / holds 积压 / 磁盘 / **错误日志聚类** → critical 唤醒用户 / warn 提案 | feature `selfops` + `health_interval_minutes` |
-| **world** | `internal/world` | journal / commitments / facts + ContextAssembler 混合召回 + identity outbox + `ClassifyOutcome` | 内核召回与落账 |
+| **world** | `internal/world` | memories / journal / commitments + ContextAssembler 混合召回 + identity outbox + `ClassifyOutcome` | 内核召回与落账 |
 
 ### 关于剩余"诚实墙"（避免你白找）
 
@@ -464,8 +463,8 @@ flowchart TB
 | **Outcome** | episode 的结构化退出契约（status/summary/world_writes/follow_ups/...） |
 | **episode_close** | 模型必须调用的收尾工具；不调用则 salvage 兜底 |
 | **Salvage** | 模型没 close 时框架的兜底恢复（先 LLM 抽 JSON，再启发式） |
-| **World（世界模型）** | 唯一真相源：journal(日志) + commitments(承诺) + facts(可检索事实) |
-| **ContextAssembler** | episode 记忆读门面：以 Trigger 查询，融合 World/legacy 排名、跨源去重并按 token 预算打包 |
+| **World（世界模型）** | 唯一真相源：memories(可变长期知识) + journal(append-only 日志) + commitments(承诺) + identity |
+| **ContextAssembler** | episode 记忆读门面：以 Trigger 查询，复用 World 单次 RRF，跨聚合去重并按 token 预算打包 |
 | **Identity outbox** | 与 Outcome 同事务持久化的文件替换意图；提交后幂等落盘，哈希冲突 fail-closed |
 | **Heart（心跳）** | 自治事件循环：timer/fs/mail/followup 事件源 |
 | **Attention（注意力）** | 路由：决定事件是 Ignore/Reflex/Cognize/WakeUser |
@@ -516,7 +515,7 @@ flowchart TB
 | `agent.heart` | `heartbeat/daily_brief/health/sleep_interval_minutes`(均 0=off)/`fs_watch_dirs`/`mail`/`model_router` | 自治节奏 |
 | `agent.action` | `hold_enabled`(off)/`hold_window_seconds`(120) | 可补偿动作队列 |
 | `agent.compression` | `strategy: layered`(三层:30%/60%/85%) | 上下文压缩 |
-| `memory` | `context_token_budget`(1200)/`bm25_weight`(0.4)/`vector_weight`(0.6)/`semantic_retrieval` | episode 召回预算与 legacy/World 检索配置 |
+| `memory` | `context_token_budget`(1200)/`semantic_retrieval`/OpenAI 或 `local_embedding`/`storage_dir` | World 召回预算与语义通道；`storage_dir` 仅供旧 Markdown 导入 |
 | `tools` | `bash`/`file`/`http`/`email`/`exec.backend`(host/seatbelt)/`mcp` | 工具开关 |
 | `permissions` | `default: approve` + `profiles` + `rules` | 权限策略 |
 | `hooks` | `pre_tool_use`/`post_tool_use`/`on_user_message` | 生命周期钩子 |
@@ -549,7 +548,10 @@ flowchart TB
 | 039 `proposal_action_kind` | typed 提案 | distill 转正 |
 | 040 `undo_episode` | episode 级撤销 | undo §4.3 |
 | 041 `mail_state` | IMAP 去重高水位 | mail 感官源 §4.1 |
+| 042 `drop_dead_tables` | 移除无运行时引用的早期表 | schema 收口 |
+| 043 `journal_embedding` | journal embedding BLOB | 语义召回 |
 | 044 `world_identity_outbox` | identity 文件替换 intent + 哈希 CAS 状态 | Outcome/文件系统崩溃一致性 |
+| 045 `memory_v2` | canonical memories + owner/scope + embedding version + legacy import marker | 长期记忆收口 |
 
 ---
 
@@ -571,7 +573,7 @@ make build-bin                                         # 只构建 Go 二进制 
 |---|---|
 | `start` / `tui` | 启动 runtime（start=完整含 Telegram；tui=终端 UI） |
 | `skill list/search/install/update/remove/drafts/promote/demote` | 技能管理（含草稿晋升） |
-| `memory` | 记忆操作 |
+| `memory migrate-legacy / bench` | 导入旧 Markdown / 运行召回基准 |
 | `mcp` | MCP server 管理 |
 | `replay` | 回放/金丝雀（`--against --canary`） |
 | `correct <session-id>` | 录入回归纠正 |
@@ -643,8 +645,8 @@ make test        # 全量：CGO + fts5 tag + race 检测（最权威）
 - [ ] value gate 拒绝一个动作时，模型应该怎么收尾？
 - [ ] trust 怎么升级？为什么升级必须有通知+审计？
 - [ ] world 为什么是"唯一真相源"？成本/价值/撤销怎么都挂在它上面？
-- [ ] 一条用户消息如何变成召回 query？World 与 legacy 候选在哪里融合、去重和受 token 预算约束？
-- [ ] episode 内 commitment/identity 工具写为何不会在 Outcome 失败后残留？identity outbox 如何处理崩溃与外部编辑冲突？
+- [ ] 一条用户消息如何变成召回 query？memories/journal/commitments/archive 在哪里融合、去重和受 token 预算约束？
+- [ ] episode 内 memory/commitment/identity 工具写为何不会在 Outcome 失败后残留？identity outbox 如何处理崩溃与外部编辑冲突？
 - [ ] 哪些 feature flag 默认关？关了之后行为和旧版有区别吗？
 - [ ] 哪些功能是"有意未实现的死胡同"？为什么？
 

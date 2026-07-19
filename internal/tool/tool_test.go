@@ -132,7 +132,7 @@ func TestBuiltinToolReversibilityCoverage(t *testing.T) {
 		NewWorldEditTool(world.Identity{}),
 		NewCommitmentTool(nil),
 		NewSendEmailTool("smtp.example.com", 587, "agent@example.com", "password", "", false),
-		NewMemoryTool(nil, nil),
+		NewMemoryTool(nil),
 		NewValuesTool(nil),
 		NewBashTool(time.Second, false, NewPolicy(nil)),
 		NewHTTPTool(time.Second, false),

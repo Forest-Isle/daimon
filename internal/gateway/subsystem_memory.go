@@ -5,106 +5,68 @@ import (
 	"log/slog"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/Forest-Isle/daimon/internal/agent"
 	"github.com/Forest-Isle/daimon/internal/appdir"
 	"github.com/Forest-Isle/daimon/internal/config"
-	"github.com/Forest-Isle/daimon/internal/memory"
-	"github.com/Forest-Isle/daimon/internal/mind"
-	"github.com/Forest-Isle/daimon/internal/store"
 	"github.com/Forest-Isle/daimon/internal/tool"
+	"github.com/Forest-Isle/daimon/internal/world"
 )
 
 type MemorySubsystem struct {
-	memStore     memory.Store
-	embedder     memory.EmbeddingProvider
-	lifecycleMgr *memory.LifecycleManager
-	cortex       *memory.UnifiedRetriever
-	memoryDir    string
+	store     *world.Store
+	legacyDir string
 }
 
 func (ms *MemorySubsystem) Name() string                  { return "memory" }
 func (ms *MemorySubsystem) Start(_ context.Context) error { return nil }
 func (ms *MemorySubsystem) Stop(_ context.Context) error  { return nil }
+func (ms *MemorySubsystem) Store() *world.Store           { return ms.store }
 
-func (ms *MemorySubsystem) Store() memory.Store                        { return ms.memStore }
-func (ms *MemorySubsystem) Embedder() memory.EmbeddingProvider         { return ms.embedder }
-func (ms *MemorySubsystem) LifecycleManager() *memory.LifecycleManager { return ms.lifecycleMgr }
-func (ms *MemorySubsystem) Cortex() *memory.UnifiedRetriever           { return ms.cortex }
-func (ms *MemorySubsystem) MemoryDir() string                          { return ms.memoryDir }
-
-func InitMemorySystem(features *FeatureSubsystem, cfg *config.Config, builder *agent.DepsBuilder, provider mind.Provider, db *store.DB, toolsReg *tool.Registry) *MemorySubsystem {
-	// World recall remains active when the legacy memory feature is disabled, so
-	// its prompt budget must not be hidden behind that feature gate.
+func InitMemorySystem(
+	ctx context.Context,
+	features *FeatureSubsystem,
+	cfg *config.Config,
+	builder *agent.DepsBuilder,
+	store *world.Store,
+	toolsReg *tool.Registry,
+) *MemorySubsystem {
+	builder.Memory.World = store
 	builder.Memory.ContextTokenBudget = cfg.Memory.ContextTokenBudget
-	if !features.IsEnabled("memory") {
-		return &MemorySubsystem{}
-	}
-	ms := &MemorySubsystem{}
-
-	embedder := buildEmbedder(cfg).provider
-	if _, noop := embedder.(*memory.NoopEmbedding); !noop {
-		slog.Info("memory: embedder enabled")
-	}
-	ms.embedder = embedder
-
-	memCfg := memory.MemoryConfig{
-		FactExtraction: cfg.Memory.FactExtraction, SimilarityThreshold: cfg.Memory.SimilarityThreshold,
-		BM25Weight: cfg.Memory.BM25Weight, VectorWeight: cfg.Memory.VectorWeight,
-		EmbeddingDimension: cfg.Memory.VectorDimension,
-	}
-
-	storageDir := cfg.Memory.StorageDir
-	if storageDir == "" {
-		storageDir = filepath.Join(appdir.BaseDir(), "memory")
-	} else if strings.HasPrefix(storageDir, "~/") {
-		storageDir = filepath.Join(filepath.Dir(appdir.BaseDir()), storageDir[2:])
-	}
-
-	fileStore, err := memory.NewFileMemoryStore(storageDir, db.DB, embedder, memCfg)
-	if err != nil {
-		slog.Warn("memory: create file store failed", "err", err)
+	ms := &MemorySubsystem{store: store, legacyDir: legacyMemoryDir(cfg)}
+	if store == nil {
+		slog.Error("memory: canonical World store unavailable")
 		return ms
 	}
-	ms.memStore = fileStore
-	ms.memoryDir = storageDir
-	slog.Info("memory: file-based storage enabled", "dir", storageDir)
 
-	if cfg.Memory.EnableSearchCache {
-		sz, ttl := cfg.Memory.SearchCacheSize, cfg.Memory.SearchCacheTTL
-		if sz <= 0 {
-			sz = 500
+	// Import is intentionally independent of the runtime feature flag: disabling
+	// the memory tool must not strand pre-V2 durable data during an upgrade.
+	report, err := store.ImportLegacyDirectory(ctx, ms.legacyDir)
+	if err != nil {
+		slog.Error("memory: legacy import failed", "dir", ms.legacyDir, "err", err)
+	} else if report.Imported > 0 || report.Skipped > 0 || len(report.Failed) > 0 {
+		slog.Info("memory: legacy import complete",
+			"dir", ms.legacyDir, "imported", report.Imported,
+			"skipped", report.Skipped, "failed", len(report.Failed))
+		for _, failure := range report.Failed {
+			slog.Warn("memory: legacy file not imported", "path", failure.Path, "err", failure.Err)
 		}
-		if ttl <= 0 {
-			ttl = 5 * time.Minute
-		}
-		ms.memStore = memory.NewCachedStore(ms.memStore, sz, ttl)
-		slog.Info("memory: search cache enabled", "size", sz, "ttl", ttl)
 	}
 
-	builder.Memory.Store = ms.memStore
-	builder.Memory.BaseDir = storageDir
-
-	if cfg.Memory.FactExtraction {
-		completer := &completerAdapter{provider: provider, model: cfg.LLM.Model}
-		ms.lifecycleMgr = memory.NewLifecycleManager(ms.memStore, embedder, completer, memCfg)
-		ms.lifecycleMgr.SetAuditLogger(memory.NewAuditLogger(db.DB))
-		builder.Memory.LifecycleMgr = ms.lifecycleMgr
-		slog.Info("memory: lifecycle management enabled")
+	if features.IsEnabled("memory") && toolsReg != nil {
+		toolsReg.Register(tool.NewMemoryTool(store))
+		slog.Info("memory: canonical World memory tool registered")
 	}
-
-	if toolsReg != nil {
-		toolsReg.Register(tool.NewMemoryTool(ms.memStore, ms.lifecycleMgr))
-		slog.Info("memory: unified memory tool registered")
-	}
-
 	return ms
 }
 
-func (ms *MemorySubsystem) BuildCortex() {
-	if ms.memStore != nil && ms.embedder != nil {
-		procedural := memory.NewProceduralStore(ms.memStore, ms.embedder)
-		ms.cortex = memory.NewUnifiedRetriever(ms.memStore, procedural, ms.embedder)
+func legacyMemoryDir(cfg *config.Config) string {
+	dir := strings.TrimSpace(cfg.Memory.StorageDir)
+	if dir == "" {
+		return filepath.Join(appdir.BaseDir(), "memory")
 	}
+	if strings.HasPrefix(dir, "~/") {
+		return filepath.Join(filepath.Dir(appdir.BaseDir()), dir[2:])
+	}
+	return dir
 }

@@ -147,7 +147,7 @@ func New(cfg *config.Config, opts ...GatewayOptions) (*Gateway, error) {
 	gw.EpisodeEnabled = cfg.Agent.EpisodeEnabled
 
 	// Sleep: consolidation jobs over the world model. The digest job regenerates
-	// the agent's self-summary; the drift job flags active values that recent
+	// owner-partitioned autobiographical memories; the drift job flags active values that recent
 	// activity contradicts. Both use the LLM provider. Triggered on demand via
 	// /sleep today; the heart can schedule it later.
 	sleepSummarizer := &completerAdapter{provider: agentSub.Provider, model: cfg.LLM.Model, maxTokens: 1024}
@@ -168,9 +168,9 @@ func New(cfg *config.Config, opts ...GatewayOptions) (*Gateway, error) {
 		sleep.NewDigestJob(gw.toolSub.WorldStore, sleepSummarizer),
 		sleep.NewDriftJob(gw.toolSub.ValuesStore, gw.toolSub.WorldStore, sleepSummarizer),
 		sleep.NewRollupJob(gw.toolSub.WorldStore, sleepSummarizer),
-		// Reconcile: supersede contradicting/duplicate facts so the world stays
-		// internally consistent (invariant #1); the canonical fact survives, stale
-		// ones are removed from retrieval with a correction journal audit trace.
+		// Reconcile: supersede contradicting/duplicate semantic memories so the
+		// world stays internally consistent (invariant #1); the canonical record
+		// survives and stale records leave active recall with a journal audit trace.
 		sleep.NewReconcileJob(gw.toolSub.WorldStore, sleepSummarizer),
 		// Distill: mine the journal for recurring successful episode patterns and
 		// surface each as an append-only "distill candidate" decision (blueprint §4.8
@@ -201,14 +201,12 @@ func New(cfg *config.Config, opts ...GatewayOptions) (*Gateway, error) {
 		throttleEvalJob{refresh: gw.refreshThrottle},
 	)
 
-	gw.memory = InitMemorySystem(featSub, cfg, builder, agentSub.Provider, gw.db, gw.toolSub.Registry)
-	gw.memory.BuildCortex()
-	builder.Memory.Cortex = gw.memory.Cortex()
+	gw.memory = InitMemorySystem(gw.initCtx, featSub, cfg, builder, gw.toolSub.WorldStore, gw.toolSub.Registry)
 
 	gw.skills = InitSkills(featSub, cfg, gw.toolSub.Registry, builder)
 
 	gw.multiAgent = InitMultiAgent(featSub, cfg, builder, agentSub.Provider,
-		gw.sessions, gw.db, gw.memory.Store(), gw.toolSub.Registry, gw.toolSub.ResultStore)
+		gw.sessions, gw.db, gw.toolSub.Registry, gw.toolSub.ResultStore)
 	if gw.multiAgent.SubAgentMgr != nil {
 		gw.multiAgent.SubAgentMgr.SetEpisodeKernel(gw.EpisodeRunner, gw.EpisodeEnabled && cfg.Agent.SubagentEpisodeEnabled)
 	}

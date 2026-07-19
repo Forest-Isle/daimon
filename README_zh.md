@@ -16,8 +16,8 @@ Agent 的身份、价值观、技能、信任、世界模型和审计历史都�
 - **认知必须交账** — 每个有界 episode 都以结构化 Outcome 收尾，并写入 world journal。
 - **行动受控** — 工具副作用统一经过价值检查、信任等级、可逆性分类、hold 窗口、undo、验证和审计。
 - **本地持久状态** — SQLite 与 `~/.daimon` 保存身份、承诺、记忆、技能、行动回执和运行历史。
-- **有界混合召回** — 每个 episode 围绕实际 trigger 融合 World 与 session/user 记忆，跨源去重后在可配置的 token 预算内注入标题和详情。
-- **Episode 记忆原子化** — episode 内工具发起的 commitment 与 identity 修改和 Outcome 一起提交；identity 文件通过可幂等重试、可检测冲突的 outbox 落盘。
+- **Canonical 混合召回** — 唯一的 World 管线围绕实际 trigger，对带 scope 的 memories、journal、commitments 和低权重历史归档做 lexical/semantic 排名，再统一去重并按 token 预算打包。
+- **Episode 记忆原子化** — episode 内产生的 memory、commitment、journal 与 identity 写入和 Outcome 一起提交；identity 文件通过可幂等重试、可检测冲突的 outbox 落盘。
 - **离线持续改进** — sleep 作业整固状态、蒸馏重复工作流、生成提案并维护运行时。
 - **模型回归门控** — replay 与确定性 canary 套件在模型晋升前比较行为变化。
 
@@ -116,6 +116,8 @@ daimon holds list                           # 查看延迟执行的行动
 daimon undo list                            # 查看可撤销行动回执
 daimon world history identity.md            # 查看自我修改历史
 daimon soul export                          # 导出可迁移的身份状态
+daimon memory migrate-legacy                # 幂等导入旧版 Markdown 记忆
+daimon memory bench                         # 运行召回基准
 ```
 
 精确参数以 `daimon <command> --help` 为准，完整命令地图见 [CLI 参考](docs/architecture/21-cli-reference.md)。
@@ -124,7 +126,9 @@ daimon soul export                          # 导出可迁移的身份状态
 
 [configs/daimon.example.yaml](configs/daimon.example.yaml) 是权威配置地图。配置依次来自内置默认值、显式 `-c` 文件或自动发现文件、环境变量展开，以及持久化 feature 覆盖。
 
-`memory.context_token_budget` 限制每个 episode prompt 中召回记忆段的估算 token 数，默认值为 `1200`。World 检索默认不返回已经被 rollup 摘要覆盖的源 journal 行，只有调用方显式请求历史行时才会包含它们。
+`memory.context_token_budget` 限制每个 episode prompt 中召回记忆段的估算 token 数，默认值为 `1200`；`memory.semantic_retrieval` 控制可选的 embedding 通道。每条向量都记录 model 与 dimension，切换 Provider 后由 Sleep 自动重建。被 rollup 覆盖的原始 journal 行仍以低权重归档源参与召回，不会变成“存着但想不起来”。
+
+World SQLite 中的 `memories` 聚合是唯一运行时长期记忆后端。`memory.storage_dir` 只用于迁移：启动时或执行 `daimon memory migrate-legacy` 会幂等导入旧 Markdown，逐文件报告失败，并保留原文件作为恢复副本。
 
 用户状态位于 `~/.daimon`，包括身份与价值文档、attention 规则、技能、Agent 定义、MCP 配置、feature 状态和 SQLite 数据库。密钥应通过 `${VAR}` 引用注入，不应直接提交到 YAML。详见 [数据层说明](docs/architecture/19-data-layer.md)与[安全模型](SECURITY.md)。
 

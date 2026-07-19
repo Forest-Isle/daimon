@@ -48,6 +48,14 @@ func TestRollupFoldsOlderEntries(t *testing.T) {
 	if strings.Contains(sum.gotInput, "did thing 4") {
 		t.Fatal("the recent window (keepRecent) must not be folded")
 	}
+	previous := -1
+	for i := 0; i < 4; i++ {
+		position := strings.Index(sum.gotInput, fmt.Sprintf("did thing %d", i))
+		if position <= previous {
+			t.Fatalf("rollup input is not oldest-first: %s", sum.gotInput)
+		}
+		previous = position
+	}
 
 	// A rollup entry now exists, and the 4 folded entries are tagged (so a second
 	// pass folds nothing new).

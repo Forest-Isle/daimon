@@ -15,6 +15,9 @@ const conceptDimensions = 3
 // shared concept dimensions.
 type ConceptEmbedder struct{}
 
+func (ConceptEmbedder) Model() string   { return "concept-v1" }
+func (ConceptEmbedder) Dimensions() int { return conceptDimensions }
+
 // Embed returns a sparse concept-count vector for recognized keywords.
 func (ConceptEmbedder) Embed(ctx context.Context, text string) ([]float32, error) {
 	_ = ctx

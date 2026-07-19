@@ -13,6 +13,7 @@ import (
 	"github.com/Forest-Isle/daimon/internal/channel"
 	"github.com/Forest-Isle/daimon/internal/config"
 	"github.com/Forest-Isle/daimon/internal/tool"
+	"github.com/Forest-Isle/daimon/internal/world"
 )
 
 // SubAgentManager is the central manager for sub-agent lifecycle.
@@ -113,7 +114,7 @@ func (m *SubAgentManager) Spawn(ctx context.Context, req SpawnRequest) (*SubAgen
 	msg := channel.InboundMessage{
 		Channel:   "subagent",
 		ChannelID: sessionID,
-		UserID:    "orchestrator",
+		UserID:    subagentUserID(ctx),
 		UserName:  "orchestrator",
 		Text:      userText,
 	}
@@ -163,6 +164,18 @@ func (m *SubAgentManager) Spawn(ctx context.Context, req SpawnRequest) (*SubAgen
 	}
 
 	return result, err
+}
+
+// subagentUserID preserves the parent's durable-memory owner while the
+// sub-agent receives its own isolated session. Internal episodes intentionally
+// carry an empty user id plus a non-empty session id; that empty user must not
+// be replaced with the synthetic "orchestrator" owner.
+func subagentUserID(ctx context.Context) string {
+	owner := world.MemoryOwnerFromContext(ctx)
+	if owner.UserID != "" || owner.SessionID != "" {
+		return owner.UserID
+	}
+	return "orchestrator"
 }
 
 // SpawnParallel runs multiple sub-agents concurrently with the given failure strategy.

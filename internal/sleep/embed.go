@@ -10,13 +10,18 @@ import (
 
 const embedBatchLimit = 64
 
-// EmbedJob backfills semantic embeddings for journal rows during sleep cycles.
+// EmbedJob backfills and reindexes semantic vectors for both canonical memories
+// and journal rows during sleep cycles.
 type EmbedJob struct {
 	world    *world.Store
 	embedder world.Embedder
 }
 
-// NewEmbedJob builds a journal embedding backfill job. A nil embedder is a
+type batchEmbedder interface {
+	EmbedBatch(context.Context, []string) ([][]float32, error)
+}
+
+// NewEmbedJob builds a journal-and-memory embedding backfill job. A nil embedder is a
 // supported disabled state and makes the job a no-op.
 func NewEmbedJob(w *world.Store, e world.Embedder) *EmbedJob {
 	return &EmbedJob{world: w, embedder: e}
@@ -28,22 +33,66 @@ func (j *EmbedJob) Run(ctx context.Context) (string, error) {
 	if j.embedder == nil {
 		return "semantic embedding disabled", nil
 	}
-	entries, err := j.world.ListJournalWithoutEmbedding(ctx, embedBatchLimit)
+	versioned, ok := j.embedder.(interface {
+		Model() string
+		Dimensions() int
+	})
+	if !ok || versioned.Model() == "" {
+		return "", fmt.Errorf("semantic embedder must expose a stable model id")
+	}
+	targets, err := j.world.ListPendingEmbeddings(ctx, versioned.Model(), versioned.Dimensions(), embedBatchLimit)
 	if err != nil {
 		return "", err
 	}
-	embedded := 0
-	for _, entry := range entries {
-		vec, err := j.embedder.Embed(ctx, entry.Summary+" "+entry.Detail)
-		if err != nil {
-			slog.Warn("sleep: embed journal entry failed", "id", entry.ID, "err", err)
+	vectors, batched := j.embedBatch(ctx, targets)
+	counts := map[world.EmbeddingTargetKind]int{}
+	for i, target := range targets {
+		var vec []float32
+		if batched {
+			vec = vectors[i]
+		} else {
+			vec, err = j.embedder.Embed(ctx, target.Text)
+			if err != nil {
+				slog.Warn("sleep: embedding generation failed", "kind", target.Kind, "id", target.ID, "err", err)
+				continue
+			}
+		}
+		if len(vec) == 0 {
 			continue
 		}
-		if err := j.world.SetJournalEmbedding(ctx, entry.ID, vec); err != nil {
-			slog.Warn("sleep: store journal embedding failed", "id", entry.ID, "err", err)
+		if expected := versioned.Dimensions(); expected > 0 && len(vec) != expected {
+			slog.Warn("sleep: embedding dimension mismatch", "kind", target.Kind,
+				"id", target.ID, "want", expected, "got", len(vec))
 			continue
 		}
-		embedded++
+		if err := j.world.SetEmbedding(ctx, target.Kind, target.ID, vec, versioned.Model()); err != nil {
+			slog.Warn("sleep: store embedding failed", "kind", target.Kind, "id", target.ID, "err", err)
+			continue
+		}
+		counts[target.Kind]++
 	}
-	return fmt.Sprintf("embedded %d journal entries", embedded), nil
+	return fmt.Sprintf("embedded %d journal and %d memory records",
+		counts[world.EmbeddingTargetJournal], counts[world.EmbeddingTargetMemory]), nil
+}
+
+func (j *EmbedJob) embedBatch(ctx context.Context, targets []world.EmbeddingTarget) ([][]float32, bool) {
+	provider, ok := j.embedder.(batchEmbedder)
+	if !ok || len(targets) == 0 {
+		return nil, false
+	}
+	texts := make([]string, len(targets))
+	for i, target := range targets {
+		texts[i] = target.Text
+	}
+	vectors, err := provider.EmbedBatch(ctx, texts)
+	if err != nil {
+		slog.Warn("sleep: batch embedding failed; retrying records individually", "count", len(targets), "err", err)
+		return nil, false
+	}
+	if len(vectors) != len(targets) {
+		slog.Warn("sleep: batch embedding count mismatch; retrying records individually",
+			"want", len(targets), "got", len(vectors))
+		return nil, false
+	}
+	return vectors, true
 }

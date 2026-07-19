@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 
-	"github.com/Forest-Isle/daimon/internal/memory"
 	"github.com/Forest-Isle/daimon/internal/session"
 	"github.com/Forest-Isle/daimon/internal/store"
 	"github.com/Forest-Isle/daimon/internal/tool"
@@ -36,9 +35,6 @@ type SubagentContext struct {
 
 	// SystemPrompt is the parent's system prompt string (for fork reuse).
 	SystemPrompt string
-
-	// Memory is the shared memory store (read-only queries by sub-agents).
-	Memory memory.Store
 
 	// Sessions is the shared session manager.
 	Sessions *session.Manager

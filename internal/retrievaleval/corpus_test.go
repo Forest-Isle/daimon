@@ -63,7 +63,7 @@ func TestSeedCorpusBoostedReport(t *testing.T) {
 		Precision:      0.4583333333333333,
 		F1:             0.625,
 		MRR:            1,
-		TokensPerQuery: 29.75,
+		TokensPerQuery: 30.25,
 		StoreSize:      13,
 	})
 }
@@ -80,8 +80,8 @@ func TestSeedParaphraseCorpusSemanticRecall(t *testing.T) {
 	if !reflect.DeepEqual(qs, semanticQs) {
 		t.Fatalf("SeedParaphraseCorpus queries differ:\n%#v\n%#v", qs, semanticQs)
 	}
-	embedJournalEntries(t, ctx, semanticStore, ConceptEmbedder{})
 	semanticStore.SetEmbedder(ConceptEmbedder{})
+	embedWorldEntries(t, ctx, semanticStore, ConceptEmbedder{})
 	semanticReport, err := Run(ctx, semanticStore.Retrieve, semanticQs, 6)
 	if err != nil {
 		t.Fatalf("Run semantic error = %v", err)
@@ -208,19 +208,19 @@ func seedParaphraseBenchStore(t *testing.T, ctx context.Context) (*world.Store, 
 	return ws, qs
 }
 
-func embedJournalEntries(t *testing.T, ctx context.Context, ws *world.Store, embedder ConceptEmbedder) {
+func embedWorldEntries(t *testing.T, ctx context.Context, ws *world.Store, embedder ConceptEmbedder) {
 	t.Helper()
-	entries, err := ws.ListJournal(ctx, "", 100)
+	targets, err := ws.ListPendingEmbeddings(ctx, embedder.Model(), embedder.Dimensions(), 100)
 	if err != nil {
-		t.Fatalf("ListJournal() error = %v", err)
+		t.Fatalf("ListPendingEmbeddings() error = %v", err)
 	}
-	for _, entry := range entries {
-		vec, err := embedder.Embed(ctx, entry.Summary+" "+entry.Detail)
+	for _, target := range targets {
+		vec, err := embedder.Embed(ctx, target.Text)
 		if err != nil {
-			t.Fatalf("Embed(%s) error = %v", entry.ID, err)
+			t.Fatalf("Embed(%s) error = %v", target.ID, err)
 		}
-		if err := ws.SetJournalEmbedding(ctx, entry.ID, vec); err != nil {
-			t.Fatalf("SetJournalEmbedding(%s) error = %v", entry.ID, err)
+		if err := ws.SetEmbedding(ctx, target.Kind, target.ID, vec, embedder.Model()); err != nil {
+			t.Fatalf("SetEmbedding(%s) error = %v", target.ID, err)
 		}
 	}
 }

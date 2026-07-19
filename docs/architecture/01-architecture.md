@@ -14,7 +14,7 @@ internal/
   mind/         模型层：Provider 抽象（Claude/OpenAI）·缓存协商·重试熔断·影子脑
   agent/        运行时集成：CognitiveKernel 接口·HandleMessage·子代理·工具调用装配
   ── 状态与行动 ──
-  world/        世界模型（唯一事实源）：identity 文件层 + commitments + journal + 混合检索
+  world/        世界模型（唯一事实源）：identity + memories + commitments + journal + 混合检索
   values/       价值模型：markdown 条目·ask-once·漂移
   action/       行动层：可逆性分类·信任账本·hold 队列·undo·AST·沙箱
   vcs/          git 门面：EnsureRepo/Commit/Log/RevertFileToPrevious
@@ -33,9 +33,9 @@ internal/
   mcp/          Model Context Protocol：client + server
   hook/         内置 + 用户 YAML 钩子·审计·安全门
   config/       分层配置合并·env 展开·热重载
+  embedding/    通用向量 Provider：OpenAI·Ollama·缓存·重试
   feature/      运行时特性开关
   session/      聊天 transcript 存储（已降格）
-  memory/       遗留检索引擎（绞杀中，被 world 吸收）
   store/        SQLite 打开 + 嵌入式迁移
   telemetry/    JSONL 录制导出（replay 的写端）
   taskruntime/  任务/情节账本
@@ -52,7 +52,7 @@ gateway（组合根，依赖所有人）
    │
    ├─→ agent ──→ mind            （agent 持 CognitiveKernel 接口，episode 实现它）
    │     │
-   │     └─→ tool, session, memory
+   │     └─→ tool, session, world
    │
    ├─→ episode ──→ world, mind, agent(EventBus/接口)
    ├─→ heart ──→ attention ──→ mind
@@ -83,8 +83,8 @@ gateway（组合根，依赖所有人）
 8. `DepsBuilder`：Core（tools/sessions/db）+ Security（拦截链/hook/permission）
 9. `InitAgentRuntime` → `mind.Provider`
 10. `episode.NewRunner(provider, worldStore, identity, eventBus)` + `SetValues` + `SetCostRecorder` → **认知内核**
-11. `sleep.NewRunner(...)` → 注册全部整固作业（digest/drift/rollup/reconcile/distill/promote/proposals/distillScreen/throttleEval）
-12. `InitMemorySystem` → 检索/cortex + 注册 memory 工具
+11. `sleep.NewRunner(...)` → 注册全部整固作业（embed/digest/drift/rollup/reconcile/distill/promote/proposals/distillScreen/throttleEval）
+12. `InitMemorySystem` → 注入 canonical World memory、幂等导入旧 Markdown、注册 memory 工具
 13. `InitSkills`、`InitMultiAgent`（`SubAgentMgr.SetEpisodeKernel`）、注册 workflow 工具
 14. `InitMCP`
 15. `agent.NewAgent(deps, LinearLoop{}, eventBus)` + `SetApprovalFunc` + **`SetKernel(EpisodeRunner, EpisodeEnabled)`**

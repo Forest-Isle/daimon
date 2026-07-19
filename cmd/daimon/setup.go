@@ -192,10 +192,13 @@ store:
   path: "${HOME}/.daimon/data/daimon.db"
 
 memory:
-  storage_type: file
+  enabled: true
+  # Migration input only; runtime memory lives in the World SQLite store.
   storage_dir: ~/.daimon/memory
   embedding_model: text-embedding-3-small
   openai_api_key: ${OPENAI_API_KEY}
+  semantic_retrieval: false
+  context_token_budget: 1200
 
 tools:
   bash:

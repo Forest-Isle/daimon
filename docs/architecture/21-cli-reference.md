@@ -16,7 +16,7 @@ daimon <command> [flags]
 | `version` | 版本 | `main.go` |
 | `tui` | 启动 TUI 控制台 | `tui.go` |
 | `skill` | 技能管理（list/install/remove/drafts/promote/demote/update）| `skill_promote.go` |
-| `memory` | 记忆查/重建索引 | `memory.go` |
+| `memory` | 旧 Markdown 迁移 / 召回基准 | `memory.go`/`bench.go` |
 | `mcp serve` | 作为 MCP server 暴露能力 | `mcp_serve.go` |
 | `replay` | 离线回放评测（重打分/回归/金丝雀）| `replay.go` |
 | `correct <session-id>` | 标记回放 session 为已纠正（回归门控）| `correct.go` |
@@ -101,10 +101,14 @@ daimon costs [...]   # 成本/ROI 月报：by-class $ + value_created + 节流�
 
 ### memory / proposals / correct
 ```bash
-daimon memory search <query> / reindex
+daimon memory migrate-legacy [-c <config>] [--source <dir>]
+daimon memory bench
 daimon proposals list
 daimon correct <session-id>      # 标记 session 已纠正 → 入回归 must-pass 集
 ```
+
+- `migrate-legacy`：幂等导入旧 Markdown 到 World `memories`；默认源为 `memory.storage_dir`，未配时用 `~/.daimon/memory`。损坏文件逐个报错，源文件保留。
+- `bench`：在临时 SQLite 中运行 lexical 与 semantic paraphrase 召回基准，输出 Recall/Precision/F1/MRR/Tokens-per-query/Store size，不修改用户数据。
 
 ## 全局约定
 

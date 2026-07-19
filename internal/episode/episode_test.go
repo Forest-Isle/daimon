@@ -985,16 +985,22 @@ func TestComposeSystemContent(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateCommitment() error = %v", err)
 	}
+	if _, _, err := ws.Remember(ctx, world.MemoryRecord{
+		ID: "memory_concise", Kind: world.MemoryProfile, Scope: world.MemoryScopeGlobal,
+		Content: "User prefers concise answers.",
+	}); err != nil {
+		t.Fatalf("Remember() error = %v", err)
+	}
 	id := &world.Identity{Dir: t.TempDir()}
 	if err := os.WriteFile(filepath.Join(id.Dir, "digest.md"), []byte("name: Test Daimon\n"), 0o644); err != nil {
 		t.Fatalf("write digest: %v", err)
 	}
 
 	system := composeSystem(ctx, agent.CognitiveRequest{
-		Goal:     "Handle the chat",
-		Persona:  "You are friendly.",
-		Rules:    "Never reveal secrets.",
-		Memories: "User prefers concise answers.",
+		Goal:    "Handle the chat",
+		Trigger: "answer concisely for the user",
+		Persona: "You are friendly.",
+		Rules:   "Never reveal secrets.",
 	}, ws, id, nil)
 
 	for _, want := range []string{
@@ -1012,10 +1018,9 @@ func TestComposeSystemContent(t *testing.T) {
 	}
 }
 
-// TestComposeSystemFusesWorldAndLegacyMemories verifies the migration path:
-// canonical World hits and legacy candidates are assembled together instead of
-// the first non-empty source suppressing the other one.
-func TestComposeSystemFusesWorldAndLegacyMemories(t *testing.T) {
+// TestComposeSystemFusesCanonicalMemoryAndJournal verifies the single World
+// retrieval facade spans its typed aggregates without a second fusion layer.
+func TestComposeSystemFusesCanonicalMemoryAndJournal(t *testing.T) {
 	db := openEpisodeWorldTestDB(t)
 	ws := world.NewStore(db.DB)
 	ctx := context.Background()
@@ -1024,11 +1029,16 @@ func TestComposeSystemFusesWorldAndLegacyMemories(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("AppendJournal: %v", err)
 	}
+	if _, _, err := ws.Remember(ctx, world.MemoryRecord{
+		ID: "memory_storage_backup", Kind: world.MemoryProcedural, Scope: world.MemoryScopeGlobal,
+		Content: "Back up SQLite before changing the storage schema.",
+	}); err != nil {
+		t.Fatalf("Remember: %v", err)
+	}
 
 	system := composeSystem(ctx, agent.CognitiveRequest{
-		Goal:     "Respond to the user's message",
-		Trigger:  "what SQLite storage mode did we choose",
-		Memories: "LEGACY_MEMORY_SENTINEL",
+		Goal:    "Respond to the user's message",
+		Trigger: "what SQLite storage mode and schema backup process did we choose",
 	}, ws, &world.Identity{Dir: t.TempDir()}, nil)
 
 	if !strings.Contains(system, "chose SQLite for local storage") {
@@ -1037,8 +1047,8 @@ func TestComposeSystemFusesWorldAndLegacyMemories(t *testing.T) {
 	if !strings.Contains(system, "WAL mode preserves durable local writes") {
 		t.Fatalf("expected world journal detail in memories section:\n%s", system)
 	}
-	if !strings.Contains(system, "LEGACY_MEMORY_SENTINEL") {
-		t.Fatalf("legacy memory should be fused with world hits:\n%s", system)
+	if !strings.Contains(system, "Back up SQLite before changing the storage schema") {
+		t.Fatalf("expected canonical procedural memory in the same context pack:\n%s", system)
 	}
 	if !strings.Contains(system, "[world/journal/decision]") {
 		t.Fatalf("expected kind label in memories section:\n%s", system)

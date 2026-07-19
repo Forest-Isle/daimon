@@ -3,8 +3,11 @@ package world
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -12,19 +15,40 @@ import (
 type Query struct {
 	Text            string   // free text; empty returns the most recent journal entries
 	Limit           int      // max hits to return; defaults to 8
-	Kinds           []string // optional journal-kind filter (outcome|decision|correction|fact)
+	Kinds           []string // optional cross-source kind filter (memory, journal, commitment kinds)
 	IncludeRolledUp bool     // include source rows already represented by a rollup
+	Scopes          []MemoryScope
+	UserID          string
+	SessionID       string
+	IncludeSecret   bool
 }
 
 // Hit is one retrieved world item, ranked across sources.
 type Hit struct {
-	Source     string  `json:"source"` // "journal" | "commitment"
+	Source     string  `json:"source"` // "memory" | "journal" | "journal_archive" | "commitment"
 	ID         string  `json:"id"`
 	Kind       string  `json:"kind,omitempty"`
 	Title      string  `json:"title"` // journal summary / commitment title
 	Text       string  `json:"text,omitempty"`
 	OccurredAt string  `json:"occurred_at,omitempty"`
+	Scope      string  `json:"scope,omitempty"`
+	UserID     string  `json:"user_id,omitempty"`
+	SessionID  string  `json:"session_id,omitempty"`
+	Importance int     `json:"importance,omitempty"`
+	Confidence float64 `json:"confidence,omitempty"`
 	Score      float64 `json:"score"`
+}
+
+type RetrievalSourceTrace struct {
+	Candidates int    `json:"candidates"`
+	LatencyMS  int64  `json:"latency_ms"`
+	Error      string `json:"error,omitempty"`
+}
+
+type RetrievalTrace struct {
+	Query           string                          `json:"query"`
+	Sources         map[string]RetrievalSourceTrace `json:"sources"`
+	TotalCandidates int                             `json:"total_candidates"`
 }
 
 const defaultRetrieveLimit = 8
@@ -42,34 +66,121 @@ const (
 	minBoostRelevance = 0.4
 )
 
-// Retrieve does a hybrid search across the journal and commitments and returns
-// the top hits fused by reciprocal-rank. It prefers FTS5 (BM25) and falls back
+// Retrieve does a hybrid search across memories, journal history, and
+// commitments and returns the top hits fused by reciprocal-rank. It prefers FTS5 (BM25) and falls back
 // to LIKE per source when FTS5 is unavailable or the query is malformed, so
 // retrieval degrades gracefully rather than failing. An empty query returns the
 // most recent journal entries (a useful default context).
 func (s *Store) Retrieve(ctx context.Context, q Query) ([]Hit, error) {
+	hits, _, err := s.RetrieveWithTrace(ctx, q)
+	return hits, err
+}
+
+// RetrieveWithTrace runs the canonical retrieval pipeline and exposes each
+// source's candidate count, latency, and degradation error. Successful source
+// results are preserved even when another source fails.
+func (s *Store) RetrieveWithTrace(ctx context.Context, q Query) ([]Hit, RetrievalTrace, error) {
+	trace := RetrievalTrace{Query: q.Text, Sources: make(map[string]RetrievalSourceTrace)}
 	if err := s.ensure(); err != nil {
-		return nil, err
+		return nil, trace, err
 	}
 	limit := q.Limit
 	if limit <= 0 {
 		limit = defaultRetrieveLimit
 	}
 
-	text := sanitizeFTSQuery(q.Text)
+	rawText := strings.TrimSpace(q.Text)
+	if rawText == "" {
+		hits, err := s.recentJournal(ctx, q, limit)
+		trace.Sources["journal_recent"] = RetrievalSourceTrace{Candidates: len(hits)}
+		trace.TotalCandidates = len(hits)
+		return hits, trace, err
+	}
+	text := sanitizeFTSQuery(rawText)
 	if text == "" {
-		return s.recentJournal(ctx, q.Kinds, limit, q.IncludeRolledUp)
+		// A non-empty query made only of stripped operators/punctuation is not an
+		// empty-query request for recent history. Returning no candidates avoids
+		// surprising disclosure and lets the caller ask a meaningful query.
+		trace.Query = ""
+		return nil, trace, nil
+	}
+	trace.Query = text
+
+	journalRanked, journalErr, latency := timedRetrieveSource(func() ([]rankedHit, error) {
+		return s.searchJournal(ctx, text, q, limit*3)
+	})
+	trace.addSource("journal_lexical", journalRanked, latency, journalErr)
+	var commitRanked []rankedHit
+	var commitErr error
+	if queryAllowsCommitments(q.Kinds) {
+		commitRanked, commitErr, latency = timedRetrieveSource(func() ([]rankedHit, error) {
+			return s.searchCommitments(ctx, text, limit*3)
+		})
+		trace.addSource("commitment_lexical", commitRanked, latency, commitErr)
+	}
+	memoryRanked, memoryErr, latency := timedRetrieveSource(func() ([]rankedHit, error) {
+		return s.searchMemories(ctx, text, q, limit*3)
+	})
+	trace.addSource("memory_lexical", memoryRanked, latency, memoryErr)
+
+	var archiveRanked []rankedHit
+	var archiveErr error
+	if !q.IncludeRolledUp {
+		archiveRanked, archiveErr, latency = timedRetrieveSource(func() ([]rankedHit, error) {
+			return s.searchRolledJournal(ctx, text, q, limit*2)
+		})
+		for i := range archiveRanked {
+			archiveRanked[i].rank += 120
+		}
+		trace.addSource("journal_archive", archiveRanked, latency, archiveErr)
 	}
 
-	journalRanked := s.searchJournal(ctx, text, q.Kinds, limit*3, q.IncludeRolledUp)
-	commitRanked := s.searchCommitments(ctx, text, limit*3)
-	semanticRanked := s.searchSemanticJournal(ctx, q.Text, q.Kinds, limit*3, q.IncludeRolledUp)
+	var (
+		queryVec []float32
+		embedErr error
+	)
+	if s.embedder != nil {
+		started := time.Now()
+		queryVec, embedErr = s.embedder.Embed(ctx, q.Text)
+		if embedErr != nil {
+			embedErr = fmt.Errorf("world semantic query: %w", embedErr)
+		}
+		trace.Sources["query_embedding"] = sourceTrace(0, time.Since(started), embedErr)
+	}
+	semanticRanked, journalSemanticErr, latency := timedRetrieveSource(func() ([]rankedHit, error) {
+		return s.searchSemanticJournal(ctx, queryVec, q, limit*3)
+	})
+	trace.addSource("journal_semantic", semanticRanked, latency, journalSemanticErr)
+	memorySemanticRanked, memorySemanticErr, latency := timedRetrieveSource(func() ([]rankedHit, error) {
+		return s.searchSemanticMemories(ctx, queryVec, q, limit*3)
+	})
+	trace.addSource("memory_semantic", memorySemanticRanked, latency, memorySemanticErr)
 
-	hits := rrfMerge(journalRanked, commitRanked, semanticRanked)
+	hits := rrfMerge(journalRanked, commitRanked, memoryRanked, archiveRanked, semanticRanked, memorySemanticRanked)
 	if len(hits) > limit {
 		hits = hits[:limit]
 	}
-	return hits, nil
+	return hits, trace, errors.Join(journalErr, commitErr, memoryErr, archiveErr,
+		embedErr, journalSemanticErr, memorySemanticErr)
+}
+
+func timedRetrieveSource(fn func() ([]rankedHit, error)) ([]rankedHit, error, time.Duration) {
+	started := time.Now()
+	hits, err := fn()
+	return hits, err, time.Since(started)
+}
+
+func sourceTrace(candidates int, latency time.Duration, err error) RetrievalSourceTrace {
+	result := RetrievalSourceTrace{Candidates: candidates, LatencyMS: latency.Milliseconds()}
+	if err != nil {
+		result.Error = err.Error()
+	}
+	return result
+}
+
+func (t *RetrievalTrace) addSource(name string, hits []rankedHit, latency time.Duration, err error) {
+	t.Sources[name] = sourceTrace(len(hits), latency, err)
+	t.TotalCandidates += len(hits)
 }
 
 // rankedHit pairs a hit with its within-source rank (0-based) and query
@@ -80,8 +191,8 @@ type rankedHit struct {
 	relevance float64
 }
 
-// rrfMerge fuses per-source ranked lists into one ordering by reciprocal-rank
-// fusion (k=60, matching the memory retriever), then sorts by the fused score.
+// rrfMerge fuses every canonical source list into one ordering by
+// reciprocal-rank fusion (k=60), then sorts by the fused score.
 func rrfMerge(lists ...[]rankedHit) []Hit {
 	const k = 60.0
 	type acc struct {
@@ -119,7 +230,12 @@ func rrfMerge(lists ...[]rankedHit) []Hit {
 		if a.relevance >= minBoostRelevance {
 			boost = rankBoost(a.hit, recencyRank, recencyTotal)
 		}
-		a.hit.Score = a.score * boost
+		// RRF normalizes each source's top result to the same base score. Preserve
+		// query coverage as a cross-source signal so a one-term recent distractor
+		// cannot outrank a memory matching the complete query merely because each
+		// is rank 0 in its own source.
+		relevanceWeight := 0.5 + clampRelevance(a.relevance)
+		a.hit.Score = a.score * boost * relevanceWeight
 		out = append(out, a.hit)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -152,6 +268,24 @@ func rankBoost(h Hit, recencyRank, recencyTotal int) float64 {
 		kindWeight = outcomeRankWeight
 	case h.Kind == "fact":
 		kindWeight = factRankWeight
+	case h.Source == "memory" && h.Kind == string(MemoryProfile):
+		kindWeight = 1.10
+	case h.Source == "memory" && h.Kind == string(MemoryProcedural):
+		kindWeight = 1.08
+	case h.Source == "memory" && h.Kind == string(MemoryAutobiographical):
+		kindWeight = 1.05
+	}
+	if h.Source == "memory" {
+		importance := h.Importance
+		if importance <= 0 {
+			importance = 5
+		}
+		kindWeight *= 0.85 + 0.03*float64(importance)
+		confidence := h.Confidence
+		if confidence <= 0 {
+			confidence = 1
+		}
+		kindWeight *= 0.75 + 0.25*confidence
 	}
 
 	recencyWeight := neutralRankWeight
@@ -186,61 +320,139 @@ func recencyRankByHits(hits []Hit) (map[string]int, int) {
 	return ranks, len(candidates)
 }
 
-func (s *Store) searchJournal(ctx context.Context, ftsText string, kinds []string, limit int, includeRolledUp bool) []rankedHit {
+func (s *Store) searchJournal(ctx context.Context, ftsText string, q Query, limit int) ([]rankedHit, error) {
 	// FTS5 first. OR the terms so any one can match (recall-oriented for memory
 	// retrieval); RRF + bm25 rank handle relevance ordering. The kind filter is
 	// pushed into SQL so it applies before LIMIT (filtering after LIMIT could
 	// drop all of a small result page and return too few).
-	kindSQL, kindArgs := kindClause(kinds, "j.kind")
+	journalKinds := queryJournalKinds(q.Kinds)
+	if len(q.Kinds) > 0 && len(journalKinds) == 0 {
+		return nil, nil
+	}
+	kindSQL, kindArgs := kindClause(journalKinds, "j.kind")
+	visibilitySQL, visibilityArgs := journalVisibilityClause(q, "j.")
 	args := append([]any{ftsOrExpr(ftsText)}, kindArgs...)
+	args = append(args, visibilityArgs...)
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
-			SELECT j.id, j.kind, j.summary, j.detail, j.occurred_at
+			SELECT j.id, j.kind, j.summary, j.detail, j.occurred_at,
+			       j.scope, j.user_id, j.session_id
 			FROM journal_fts f
 			JOIN journal j ON j.id = f.journal_id
-			WHERE journal_fts MATCH ?`+rolledUpClause(includeRolledUp, "j.rollup_id")+kindSQL+`
+				WHERE journal_fts MATCH ?`+rolledUpClause(q.IncludeRolledUp, "j.rollup_id")+kindSQL+` AND `+visibilitySQL+`
 			ORDER BY f.rank
 			LIMIT ?`, args...)
 	if err != nil {
-		return s.likeJournal(ctx, ftsText, kinds, limit, includeRolledUp)
+		fallback, fallbackErr := s.likeJournal(ctx, ftsText, q, limit)
+		return fallback, errors.Join(fmt.Errorf("journal FTS: %w", err), fallbackErr)
 	}
 	defer func() { _ = rows.Close() }()
-	hits := scanJournalHits(rows, limit, queryTerms(ftsText))
-	if err := rows.Err(); err != nil {
-		return s.likeJournal(ctx, ftsText, kinds, limit, includeRolledUp)
+	hits, scanErr := scanJournalHits(rows, limit, queryTerms(ftsText), "journal")
+	if scanErr != nil {
+		fallback, fallbackErr := s.likeJournal(ctx, ftsText, q, limit)
+		return fallback, errors.Join(fmt.Errorf("scan journal FTS: %w", scanErr), fallbackErr)
 	}
-	return hits
+	if len(hits) == 0 {
+		return s.likeJournal(ctx, ftsText, q, limit)
+	}
+	return hits, nil
 }
 
-func (s *Store) likeJournal(ctx context.Context, text string, kinds []string, limit int, includeRolledUp bool) []rankedHit {
+func (s *Store) likeJournal(ctx context.Context, text string, q Query, limit int) ([]rankedHit, error) {
 	like := "%" + strings.ReplaceAll(text, " ", "%") + "%"
-	kindSQL, kindArgs := kindClause(kinds, "kind")
+	journalKinds := queryJournalKinds(q.Kinds)
+	if len(q.Kinds) > 0 && len(journalKinds) == 0 {
+		return nil, nil
+	}
+	kindSQL, kindArgs := kindClause(journalKinds, "kind")
+	visibilitySQL, visibilityArgs := journalVisibilityClause(q, "")
 	args := append([]any{like, like}, kindArgs...)
+	args = append(args, visibilityArgs...)
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
-			SELECT id, kind, summary, detail, occurred_at
+			SELECT id, kind, summary, detail, occurred_at, scope, user_id, session_id
 			FROM journal
-			WHERE (summary LIKE ? OR detail LIKE ?)`+rolledUpClause(includeRolledUp, "rollup_id")+kindSQL+`
+				WHERE (summary LIKE ? OR detail LIKE ?)`+rolledUpClause(q.IncludeRolledUp, "rollup_id")+kindSQL+` AND `+visibilitySQL+`
 		ORDER BY occurred_at DESC
 		LIMIT ?`, args...)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("journal LIKE: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
-	return scanJournalHits(rows, limit, queryTerms(text))
+	return scanJournalHits(rows, limit, queryTerms(text), "journal")
 }
 
-func scanJournalHits(rows *sql.Rows, limit int, terms []string) []rankedHit {
+// searchRolledJournal keeps raw rolled-up history reachable as a low-weight
+// archive source. It is separate from the primary journal list so lossy rollup
+// summaries cannot make a stored detail permanently unrecoverable.
+func (s *Store) searchRolledJournal(ctx context.Context, text string, q Query, limit int) ([]rankedHit, error) {
+	journalKinds := queryJournalKinds(q.Kinds)
+	if len(q.Kinds) > 0 && len(journalKinds) == 0 {
+		return nil, nil
+	}
+	kindSQL, kindArgs := kindClause(journalKinds, "j.kind")
+	visibilitySQL, visibilityArgs := journalVisibilityClause(q, "j.")
+	args := append([]any{ftsOrExpr(text)}, kindArgs...)
+	args = append(args, visibilityArgs...)
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT j.id, j.kind, j.summary, j.detail, j.occurred_at,
+		       j.scope, j.user_id, j.session_id
+		FROM journal_fts f
+		JOIN journal j ON j.id = f.journal_id
+		WHERE journal_fts MATCH ? AND COALESCE(j.rollup_id, '') != ''`+kindSQL+` AND `+visibilitySQL+`
+		ORDER BY f.rank LIMIT ?`, args...)
+	if err != nil {
+		fallback, fallbackErr := s.likeRolledJournal(ctx, text, q, limit)
+		return fallback, errors.Join(fmt.Errorf("journal archive FTS: %w", err), fallbackErr)
+	}
+	defer rows.Close()
+	hits, scanErr := scanJournalHits(rows, limit, queryTerms(text), "journal_archive")
+	if scanErr != nil {
+		fallback, fallbackErr := s.likeRolledJournal(ctx, text, q, limit)
+		return fallback, errors.Join(fmt.Errorf("scan journal archive FTS: %w", scanErr), fallbackErr)
+	}
+	if len(hits) == 0 {
+		return s.likeRolledJournal(ctx, text, q, limit)
+	}
+	return hits, nil
+}
+
+func (s *Store) likeRolledJournal(ctx context.Context, text string, q Query, limit int) ([]rankedHit, error) {
+	journalKinds := queryJournalKinds(q.Kinds)
+	if len(q.Kinds) > 0 && len(journalKinds) == 0 {
+		return nil, nil
+	}
+	like := "%" + strings.ReplaceAll(text, " ", "%") + "%"
+	kindSQL, kindArgs := kindClause(journalKinds, "kind")
+	visibilitySQL, visibilityArgs := journalVisibilityClause(q, "")
+	args := append([]any{like, like}, kindArgs...)
+	args = append(args, visibilityArgs...)
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, kind, summary, detail, occurred_at, scope, user_id, session_id
+		FROM journal
+		WHERE (summary LIKE ? OR detail LIKE ?) AND COALESCE(rollup_id, '') != ''`+kindSQL+` AND `+visibilitySQL+`
+		ORDER BY occurred_at DESC, id DESC LIMIT ?`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("journal archive LIKE: %w", err)
+	}
+	defer rows.Close()
+	return scanJournalHits(rows, limit, queryTerms(text), "journal_archive")
+}
+
+func scanJournalHits(rows *sql.Rows, limit int, terms []string, source string) ([]rankedHit, error) {
 	var out []rankedHit
 	for rows.Next() {
-		var id, kind, summary, detail, occurred string
-		if err := rows.Scan(&id, &kind, &summary, &detail, &occurred); err != nil {
-			continue
+		var id, kind, summary, detail, occurred, scope, userID, sessionID string
+		if err := rows.Scan(&id, &kind, &summary, &detail, &occurred, &scope, &userID, &sessionID); err != nil {
+			return nil, err
 		}
 		out = append(out, rankedHit{
 			hit: Hit{
-				Source: "journal", ID: id, Kind: kind,
+				Source: source, ID: id, Kind: kind,
 				Title: summary, Text: detail, OccurredAt: occurred,
+				Scope: scope, UserID: userID, SessionID: sessionID,
 			},
 			rank:      len(out),
 			relevance: matchFraction(terms, summary+" "+detail),
@@ -249,7 +461,7 @@ func scanJournalHits(rows *sql.Rows, limit int, terms []string) []rankedHit {
 			break
 		}
 	}
-	return out
+	return out, rows.Err()
 }
 
 // kindClause builds an " AND <col> IN (?,?...)" SQL fragment and its args for an
@@ -274,7 +486,78 @@ func rolledUpClause(includeRolledUp bool, col string) string {
 	return " AND COALESCE(" + col + ", '') = ''"
 }
 
-func (s *Store) searchCommitments(ctx context.Context, ftsText string, limit int) []rankedHit {
+func queryJournalKinds(kinds []string) []string {
+	allowed := map[string]bool{
+		"outcome": true, "decision": true, "correction": true, "rollup": true, "fact": true,
+	}
+	seen := make(map[string]bool)
+	var result []string
+	for _, raw := range kinds {
+		kind := strings.ToLower(strings.TrimSpace(raw))
+		if !allowed[kind] || seen[kind] {
+			continue
+		}
+		seen[kind] = true
+		result = append(result, kind)
+	}
+	return result
+}
+
+func queryAllowsCommitments(kinds []string) bool {
+	if len(kinds) == 0 {
+		return true
+	}
+	for _, kind := range kinds {
+		if strings.EqualFold(strings.TrimSpace(kind), "commitment") {
+			return true
+		}
+	}
+	return false
+}
+
+func journalVisibilityClause(q Query, prefix string) (string, []any) {
+	scopes := q.Scopes
+	if len(scopes) == 0 {
+		scopes = []MemoryScope{MemoryScopeSession, MemoryScopeUser, MemoryScopeGlobal}
+	}
+	col := func(name string) string { return prefix + name }
+	seen := make(map[MemoryScope]bool)
+	var clauses []string
+	var args []any
+	for _, scope := range scopes {
+		if seen[scope] {
+			continue
+		}
+		seen[scope] = true
+		switch scope {
+		case MemoryScopeSession:
+			if q.SessionID != "" {
+				if q.UserID == "" {
+					clauses = append(clauses, "("+col("scope")+" = 'session' AND "+col("session_id")+" = ? AND "+col("user_id")+" = '')")
+					args = append(args, q.SessionID)
+				} else {
+					clauses = append(clauses, "("+col("scope")+" = 'session' AND "+col("session_id")+" = ? AND ("+col("user_id")+" = ? OR "+col("user_id")+" = ''))")
+					args = append(args, q.SessionID, q.UserID)
+				}
+			}
+		case MemoryScopeUser:
+			if q.UserID == "" {
+				clauses = append(clauses, "("+col("scope")+" = 'user' AND "+col("user_id")+" = '')")
+			} else {
+				clauses = append(clauses, "("+col("scope")+" = 'user' AND ("+col("user_id")+" = ? OR "+col("user_id")+" = ''))")
+				args = append(args, q.UserID)
+			}
+		case MemoryScopeGlobal:
+			clauses = append(clauses, "("+col("scope")+" = 'global')")
+		}
+	}
+	if len(clauses) == 0 {
+		return "0=1", nil
+	}
+	return "(" + strings.Join(clauses, " OR ") + ")", args
+}
+
+func (s *Store) searchCommitments(ctx context.Context, ftsText string, limit int) ([]rankedHit, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT c.id, c.kind, c.title, c.body
 		FROM commitments_fts f
@@ -283,17 +566,22 @@ func (s *Store) searchCommitments(ctx context.Context, ftsText string, limit int
 		ORDER BY f.rank
 		LIMIT ?`, ftsOrExpr(ftsText), limit)
 	if err != nil {
-		return s.likeCommitments(ctx, ftsText, limit)
+		fallback, fallbackErr := s.likeCommitments(ctx, ftsText, limit)
+		return fallback, errors.Join(fmt.Errorf("commitment FTS: %w", err), fallbackErr)
 	}
 	defer func() { _ = rows.Close() }()
-	hits := scanCommitmentHits(rows, limit, queryTerms(ftsText))
-	if err := rows.Err(); err != nil {
+	hits, scanErr := scanCommitmentHits(rows, limit, queryTerms(ftsText))
+	if scanErr != nil {
+		fallback, fallbackErr := s.likeCommitments(ctx, ftsText, limit)
+		return fallback, errors.Join(fmt.Errorf("scan commitment FTS: %w", scanErr), fallbackErr)
+	}
+	if len(hits) == 0 {
 		return s.likeCommitments(ctx, ftsText, limit)
 	}
-	return hits
+	return hits, nil
 }
 
-func (s *Store) likeCommitments(ctx context.Context, text string, limit int) []rankedHit {
+func (s *Store) likeCommitments(ctx context.Context, text string, limit int) ([]rankedHit, error) {
 	like := "%" + strings.ReplaceAll(text, " ", "%") + "%"
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, kind, title, body
@@ -302,18 +590,18 @@ func (s *Store) likeCommitments(ctx context.Context, text string, limit int) []r
 		ORDER BY updated_at DESC
 		LIMIT ?`, like, like, limit)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("commitment LIKE: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 	return scanCommitmentHits(rows, limit, queryTerms(text))
 }
 
-func scanCommitmentHits(rows *sql.Rows, limit int, terms []string) []rankedHit {
+func scanCommitmentHits(rows *sql.Rows, limit int, terms []string) ([]rankedHit, error) {
 	var out []rankedHit
 	for rows.Next() {
 		var id, kind, title, body string
 		if err := rows.Scan(&id, &kind, &title, &body); err != nil {
-			continue
+			return nil, err
 		}
 		out = append(out, rankedHit{
 			hit: Hit{
@@ -327,26 +615,33 @@ func scanCommitmentHits(rows *sql.Rows, limit int, terms []string) []rankedHit {
 			break
 		}
 	}
-	return out
+	return out, rows.Err()
 }
 
 // recentJournal returns the newest journal entries when there is no query text.
-func (s *Store) recentJournal(ctx context.Context, kinds []string, limit int, includeRolledUp bool) ([]Hit, error) {
-	kindSQL, kindArgs := kindClause(kinds, "kind")
+func (s *Store) recentJournal(ctx context.Context, q Query, limit int) ([]Hit, error) {
+	journalKinds := queryJournalKinds(q.Kinds)
+	if len(q.Kinds) > 0 && len(journalKinds) == 0 {
+		return nil, nil
+	}
+	kindSQL, kindArgs := kindClause(journalKinds, "kind")
 	var whereParts []string
-	if !includeRolledUp {
+	if !q.IncludeRolledUp {
 		whereParts = append(whereParts, "COALESCE(rollup_id, '') = ''")
 	}
 	if kindSQL != "" {
 		whereParts = append(whereParts, strings.TrimPrefix(kindSQL, " AND "))
 	}
+	visibilitySQL, visibilityArgs := journalVisibilityClause(q, "")
+	whereParts = append(whereParts, visibilitySQL)
 	where := ""
 	if len(whereParts) > 0 {
 		where = " WHERE " + strings.Join(whereParts, " AND ")
 	}
-	args := append(append([]any{}, kindArgs...), limit)
+	args := append(append([]any{}, kindArgs...), visibilityArgs...)
+	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, kind, summary, detail, occurred_at
+		SELECT id, kind, summary, detail, occurred_at, scope, user_id, session_id
 		FROM journal`+where+`
 		ORDER BY occurred_at DESC
 		LIMIT ?`, args...)
@@ -354,7 +649,10 @@ func (s *Store) recentJournal(ctx context.Context, kinds []string, limit int, in
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	ranked := scanJournalHits(rows, limit, nil)
+	ranked, err := scanJournalHits(rows, limit, nil, "journal")
+	if err != nil {
+		return nil, err
+	}
 	out := make([]Hit, 0, len(ranked))
 	for i, rh := range ranked {
 		// Recency-ordered: score by position so callers can treat it uniformly.
@@ -381,8 +679,10 @@ func ftsOrExpr(sanitized string) string {
 	return strings.Join(quoted, " OR ")
 }
 
-// sanitizeFTSQuery strips FTS5 operators and punctuation, dropping bare boolean
-// keywords and single characters, so arbitrary user text is a safe MATCH query.
+// sanitizeFTSQuery strips FTS5 operators and punctuation and drops bare boolean
+// keywords, so arbitrary user text is a safe MATCH query. Quoting in ftsOrExpr
+// makes single-character terms safe; retaining them is important for legitimate
+// queries such as C, R, or a one-character CJK keyword.
 func sanitizeFTSQuery(text string) string {
 	if text == "" {
 		return ""
@@ -402,9 +702,7 @@ func sanitizeFTSQuery(text string) string {
 		case "AND", "OR", "NOT", "NEAR":
 			continue
 		}
-		if len([]rune(w)) >= 2 {
-			clean = append(clean, w)
-		}
+		clean = append(clean, w)
 	}
 	return strings.Join(clean, " ")
 }
@@ -412,7 +710,9 @@ func sanitizeFTSQuery(text string) string {
 func queryTerms(sanitized string) []string {
 	seen := make(map[string]bool)
 	var terms []string
-	for _, field := range strings.Fields(strings.ToLower(sanitized)) {
+	for _, field := range strings.FieldsFunc(strings.ToLower(sanitized), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}) {
 		if !seen[field] {
 			seen[field] = true
 			terms = append(terms, field)

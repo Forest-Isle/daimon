@@ -10,8 +10,8 @@ import (
 
 func seedFact(t *testing.T, ws *world.Store, id, summary string) {
 	t.Helper()
-	if err := ws.AppendJournal(context.Background(), world.JournalEntry{
-		ID: id, Kind: "fact", Summary: summary,
+	if _, _, err := ws.Remember(context.Background(), world.MemoryRecord{
+		ID: id, Kind: world.MemorySemantic, Scope: world.MemoryScopeGlobal, Content: summary,
 	}); err != nil {
 		t.Fatalf("seed fact %s: %v", id, err)
 	}
@@ -19,7 +19,9 @@ func seedFact(t *testing.T, ws *world.Store, id, summary string) {
 
 func factIDSet(t *testing.T, ws *world.Store) map[string]bool {
 	t.Helper()
-	facts, err := ws.ListFacts(context.Background(), 100)
+	facts, err := ws.ListMemories(context.Background(), world.MemoryQuery{
+		Kinds: []world.MemoryKind{world.MemorySemantic}, AllOwners: true, Limit: 100,
+	})
 	if err != nil {
 		t.Fatalf("ListFacts: %v", err)
 	}
@@ -57,7 +59,7 @@ func TestReconcileSupersedesContradictingFact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if msg != "superseded 1 stale fact(s)" {
+	if msg != "superseded 1 stale memory record(s)" {
 		t.Fatalf("unexpected summary: %q", msg)
 	}
 
@@ -73,7 +75,7 @@ func TestReconcileSupersedesContradictingFact(t *testing.T) {
 		t.Fatalf("reconcile input missing facts:\n%s", sum.gotInput)
 	}
 	// A correction note must record the supersession for the audit trail.
-	if !hasCorrectionNote(t, ws, "Fact f-old superseded by f-new") {
+	if !hasCorrectionNote(t, ws, "Memory f-old superseded by f-new") {
 		t.Fatal("expected a correction journal note")
 	}
 	// SoftInvalidate: the superseded fact's content must survive in the append-only
@@ -117,7 +119,7 @@ func TestReconcileIgnoresHallucinatedCanonicalAndKeptIDs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if msg != "superseded 1 stale fact(s)" {
+	if msg != "superseded 1 stale memory record(s)" {
 		t.Fatalf("expected exactly 1 supersession, got %q", msg)
 	}
 	ids := factIDSet(t, ws)
@@ -201,5 +203,23 @@ func TestReconcileEmptyReconcileIsNoOp(t *testing.T) {
 func TestReconcileRequiresWorldAndSummarizer(t *testing.T) {
 	if _, err := (&ReconcileJob{}).Run(context.Background()); err == nil {
 		t.Fatal("expected error when world and summarizer are nil")
+	}
+}
+
+func TestReconcileDoesNotCompareDifferentOwners(t *testing.T) {
+	ws := openWorldStore(t)
+	ctx := context.Background()
+	for _, record := range []world.MemoryRecord{
+		{ID: "u1-place", Scope: world.MemoryScopeUser, UserID: "u1", Content: "user lives in Boston"},
+		{ID: "u2-place", Scope: world.MemoryScopeUser, UserID: "u2", Content: "user lives in Seattle"},
+	} {
+		if _, _, err := ws.Remember(ctx, record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	summarizer := &stubSummarizer{out: `{"reconcile":[{"canonical_id":"u2-place","superseded_ids":["u1-place"]}]}`}
+	message, err := NewReconcileJob(ws, summarizer).Run(ctx)
+	if err != nil || message != "nothing to reconcile" || summarizer.gotInput != "" {
+		t.Fatalf("message=%q input=%q err=%v", message, summarizer.gotInput, err)
 	}
 }

@@ -57,7 +57,13 @@ func newInspectTestGateway(t *testing.T) (*Gateway, *store.DB, *action.Store, *w
 			occurred_at DATETIME NOT NULL DEFAULT (datetime('now')),
 			rollup_id TEXT DEFAULT '',
 			parent_episode_id TEXT DEFAULT '',
-			value_created_usd REAL NOT NULL DEFAULT 0
+			value_created_usd REAL NOT NULL DEFAULT 0,
+			scope TEXT NOT NULL DEFAULT 'global',
+			user_id TEXT NOT NULL DEFAULT '',
+			session_id TEXT NOT NULL DEFAULT '',
+			embedding BLOB,
+			embedding_model TEXT NOT NULL DEFAULT '',
+			embedding_dimension INTEGER NOT NULL DEFAULT 0
 		);
 		CREATE TABLE proposals (
 			id                TEXT PRIMARY KEY,

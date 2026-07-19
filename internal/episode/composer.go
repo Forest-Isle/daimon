@@ -64,34 +64,14 @@ func identityDigest(id *world.Identity) string {
 	return "Not yet configured."
 }
 
-// relevantMemories delegates retrieval, cross-source fusion, deduplication, and
-// token packing to the World ContextAssembler. Structured legacy candidates
-// remain a migration input; preformatted req.Memories is retained only for
-// direct callers that have not moved to RecalledMemories yet.
+// relevantMemories delegates canonical retrieval, cross-aggregate deduplication,
+// and token packing to the World ContextAssembler.
 func relevantMemories(ctx context.Context, ws *world.Store, req agent.CognitiveRequest) string {
-	legacy := make([]world.RecallCandidate, 0, len(req.RecalledMemories)+1)
-	for _, candidate := range req.RecalledMemories {
-		legacy = append(legacy, world.RecallCandidate{
-			Source: candidate.Source,
-			ID:     candidate.ID,
-			Kind:   candidate.Kind,
-			Title:  candidate.Title,
-			Text:   candidate.Text,
-			Score:  candidate.Score,
-		})
-	}
-	if fallback := strings.TrimSpace(req.Memories); fallback != "" {
-		legacy = append(legacy, world.RecallCandidate{
-			Source: "legacy/formatted",
-			Kind:   "memory",
-			Text:   fallback,
-		})
-	}
-
 	pack, err := world.NewContextAssembler(ws).AssembleContext(ctx, world.RecallRequest{
 		QueryText:   req.Trigger,
 		Goal:        req.Goal,
-		Legacy:      legacy,
+		UserID:      req.UserID,
+		SessionID:   req.SessionID,
 		Limit:       8,
 		TokenBudget: req.MemoryTokenBudget,
 	})
@@ -101,7 +81,7 @@ func relevantMemories(ctx context.Context, ws *world.Store, req agent.CognitiveR
 	slog.Debug("episode: memory context assembled",
 		"query_bytes", len(pack.Query),
 		"world_candidates", pack.Trace.WorldCandidates,
-		"legacy_candidates", pack.Trace.LegacyCandidates,
+		"sources", pack.Trace.Sources,
 		"selected", pack.Trace.Selected,
 		"dropped", pack.Trace.Dropped,
 		"estimated_tokens", pack.EstimatedTokens)

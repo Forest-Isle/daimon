@@ -37,7 +37,7 @@ func TestWorkflowToolExecutesAgentWorkflow(t *testing.T) {
 		},
 	}.WithDefaults()
 	subMgr := NewSubAgentManager(deps)
-	agentMgr := NewAgentManager(provider, sessions, db, nil, tools, cfg, llmCfg)
+	agentMgr := NewAgentManager(provider, sessions, db, tools, cfg, llmCfg)
 	if err := agentMgr.Add(&AgentSpec{Name: "researcher", Description: "researches", MaxIterations: 2}); err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestWorkflowUnknownAgentListsAvailable(t *testing.T) {
 	llmCfg := config.LLMConfig{Model: "test-model", MaxTokens: 100}
 	deps := AgentDeps{Core: CoreDeps{Provider: provider, Sessions: sessions, DB: db, Tools: tools, Cfg: cfg, LLMCfg: llmCfg}}.WithDefaults()
 	subMgr := NewSubAgentManager(deps)
-	agentMgr := NewAgentManager(provider, sessions, db, nil, tools, cfg, llmCfg)
+	agentMgr := NewAgentManager(provider, sessions, db, tools, cfg, llmCfg)
 	if err := agentMgr.Add(&AgentSpec{Name: "researcher", Description: "researches", MaxIterations: 2}); err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestWorkflowToolWithParentSession(t *testing.T) {
 	llmCfg := config.LLMConfig{Model: "test-model", MaxTokens: 100}
 	deps := AgentDeps{Core: CoreDeps{Provider: provider, Sessions: sessions, DB: db, Tools: tools, Cfg: cfg, LLMCfg: llmCfg}}.WithDefaults()
 	subMgr := NewSubAgentManager(deps)
-	agentMgr := NewAgentManager(provider, sessions, db, nil, tools, cfg, llmCfg)
+	agentMgr := NewAgentManager(provider, sessions, db, tools, cfg, llmCfg)
 	if err := agentMgr.Add(&AgentSpec{Name: "researcher", Description: "researches", MaxIterations: 2}); err != nil {
 		t.Fatal(err)
 	}

@@ -14,7 +14,22 @@ import (
 	"github.com/Forest-Isle/daimon/internal/session"
 	"github.com/Forest-Isle/daimon/internal/store"
 	"github.com/Forest-Isle/daimon/internal/tool"
+	"github.com/Forest-Isle/daimon/internal/world"
 )
+
+func TestSubagentUserIDInheritsMemoryOwner(t *testing.T) {
+	if got := subagentUserID(context.Background()); got != "orchestrator" {
+		t.Fatalf("ownerless user id=%q", got)
+	}
+	ctx := world.WithMemoryOwner(context.Background(), world.MemoryOwner{UserID: "user-1", SessionID: "parent-session"})
+	if got := subagentUserID(ctx); got != "user-1" {
+		t.Fatalf("inherited user id=%q", got)
+	}
+	internal := world.WithMemoryOwner(context.Background(), world.MemoryOwner{SessionID: "internal-session"})
+	if got := subagentUserID(internal); got != "" {
+		t.Fatalf("internal user id=%q", got)
+	}
+}
 
 // fixedStreamIterator yields a single text response then signals done.
 type fixedStreamIterator struct {

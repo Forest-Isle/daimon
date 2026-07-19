@@ -54,15 +54,13 @@ func (r *Runner) Execute(ctx, req agent.CognitiveRequest) (agent.CognitiveOutcom
 | 人格 + 宪法摘要 | 静态 `constitutionSummary` | 必有 |
 | Persona | `req.Persona`（Soul.md） | 跳过 |
 | Rules | `req.Rules`（Memory.md） | 跳过 |
-| Identity Digest | `world.Identity.Digest()`（sleep 维护的 digest.md） | "Not yet configured." |
+| Identity Digest | `world.Identity.Digest()`（读可 Git 回滚的 identity/digest.md） | "Not yet configured." |
 | Active Commitments | `world.CommitmentsDigest(ctx, "")` | "None." |
 | Values | `valueDigester.Digest()`（高置信条目） | 跳过 |
-| Relevant Memories | `world.ContextAssembler`：以 `req.Trigger` 为主查询，融合 World + 结构化 legacy 候选 | 无候选则跳过；检索错误可观测并降级 |
+| Relevant Memories | `world.ContextAssembler`：以 `req.Trigger` 为主查询 canonical memories / journal / commitments / archive | 无候选则跳过；单源故障保留其它候选并记录 trace |
 | Goal | `req.Goal` + **必须调 episode_close** 指令 | "Respond to the trigger event." |
 
-`relevantMemories` 把 `req.RecalledMemories` 转成 storage-neutral 候选后交给 `world.ContextAssembler`。查询以真实 trigger/用户消息为主；自治 episode 的 goal 只作补充，chat 的固定 goal 不会把用户输入抬升成 system 指令。Assembler 对 World 与 legacy/Cortex 两条排名流做加权 RRF、按内容跨源去重，并同时注入 title 与 detail/body；最终按 `req.MemoryTokenBudget` 估算打包（零值默认 1200 token）。`RecallTrace` 记录查询、两侧候选数、选中数和丢弃数，检索错误通过日志暴露；仍有 legacy 候选时可降级继续。
-
-`req.Memories` 仅保留给尚未迁移的直接内核调用方，并作为一个预格式化候选参与同一套融合，不再是“World 非空就完全忽略 legacy”的 first-nonempty 回退。生产 Agent 路径使用结构化 `req.RecalledMemories`。
+查询以真实 trigger/用户消息为主；自治 episode 的 goal 只作补充，chat 的固定 goal 不会把用户输入抬升成 system 指令。Assembler 只调用一次 World 召回管线：各候选源先在 SQL 中按 scope/owner 过滤，再由 World 做一次 RRF；Assembler 只负责跨聚合内容去重与 token packing，并同时注入 title 与 detail/body。最终预算来自 `req.MemoryTokenBudget`（零值默认 1200 token）。`RecallTrace` 记录每个源的候选数、耗时、错误、选中数、重复丢弃和预算丢弃；某一通道失败时，已成功的候选仍会进入 prompt。
 
 消息列表（transcript）由调用方单独提供，不进 system prompt——保持缓存边界在静态段后。
 
@@ -114,9 +112,9 @@ Execute(req):
 
 `close`（`episode.go:281`）：
 
-1. **合并 episode 内工具写入**：`commitment create/update` 与 `world_edit` 在工具执行时只进入 `WorldMutationBuffer`；`close` 将缓冲区 mutation 放在模型 `WorldWrites` 前并按 op/target/body 去重。`commitment list` 会投影缓冲区，提供 read-your-writes。
+1. **合并 episode 内工具写入**：`memory save/forget`、`commitment create/update` 与 `world_edit` 在工具执行时只进入 `WorldMutationBuffer`；`close` 将缓冲区 mutation 放在模型 `WorldWrites` 前并按 op/target/body 去重。memory search/list 与 commitment list 都会投影缓冲区，提供 read-your-writes。
 2. **展开 FollowUps**：`watch`/`check` → `commitment.create` mutation（与 outcome 事务性同落）；`timer` → 收集后经 `planter.Plant` 写 heart followup 队列（best-effort，独立 store 不能并入 world 事务）。未知 kind 丢弃并告警。
-3. **world.ApplyOutcome**：同一 SQLite 事务写 commitments/facts/journal、identity outbox intent 与 journal outcome 条目，附 `OutcomeMeta{Salvaged, ToolFailures, UnverifiedActions, ParentEpisodeID, ValueCreatedUSD}`，按 episodeID 幂等（`journal_outcome_<episodeID>` claim）。写失败时工具暂存写与 Outcome 一起回滚，再由 `failEpisode` 重应用无写 outcome。
+3. **world.ApplyOutcome**：同一 SQLite 事务写 canonical memories、commitments、journal、identity outbox intent 与 journal outcome 条目，附带可信的 user/session owner 和 `OutcomeMeta{Salvaged, ToolFailures, UnverifiedActions, ParentEpisodeID, ValueCreatedUSD}`，按 episodeID 幂等（`journal_outcome_<episodeID>` claim）。写失败时工具暂存写与 Outcome 一起回滚，再由 `failEpisode` 重应用无写 outcome。
 4. **应用 identity outbox**：事务提交后以原子 rename 替换 identity 文件；SHA-256 `expected_hash` 防止覆盖 staging 后的外部修改，`content_hash` 识别“文件已写、状态未更新”的崩溃窗口。成功路径限定提交到 identity Git 仓库；pending/failed 行在后续 episode 重试，冲突行保留用户文件并标成 `conflict`。
 5. **发布事件**：Salvaged 则发 `EpisodeSalvaged`；总是发 `TurnClosed`（reply 优先用 lastReply，空则用 summary）。identity 文件属于提交后的 outbox 副作用，失败会显式记录/告警，但不会篡改已提交的 Outcome。
 
@@ -134,7 +132,7 @@ Execute(req):
 
 ## 数据
 
-写入 `world` 的 `journal`（kind=outcome）与 `commitments` 表（迁移 027/035/038），identity intent 写 `world_identity_outbox`（迁移 044）；cost 写 `costs` 表（迁移 034）。详见 [06-world.md](06-world.md) 与 [19-data-layer.md](19-data-layer.md)。
+写入 `world` 的 `memories`（迁移 045）、`journal`（kind=outcome）与 `commitments` 表（迁移 027/035/038/045），identity intent 写 `world_identity_outbox`（迁移 044）；cost 写 `costs` 表（迁移 034）。详见 [06-world.md](06-world.md) 与 [19-data-layer.md](19-data-layer.md)。
 
 ## 跨包接缝
 

@@ -1085,7 +1085,7 @@
             <button class="node" data-module="sleep" style="left:58%;top:82%;border-top-color:#158f6a"><h3>Sleep</h3><p>整固、蒸馏、规则合成</p><code>sleep.Runner</code></button>
             <button class="node" data-module="proposals" style="left:78%;top:82%;border-top-color:#b7791f"><h3>Proposals</h3><p>预期提案与 typed accept</p><code>wireProposals</code></button>
             <button class="node" data-module="skills" style="left:42%;top:82%;border-top-color:#3778c2"><h3>Skills / Workflow</h3><p>蒸馏输出与 DAG 执行</p><code>read_skill</code></button>
-            <button class="node" data-module="memory" style="left:22%;top:82%;border-top-color:#1b8ba8"><h3>Memory</h3><p>遗留检索，world 迁移中</p><code>Cortex.Search</code></button>
+            <button class="node" data-module="memory" style="left:22%;top:82%;border-top-color:#1b8ba8"><h3>Memory</h3><p>World 内 canonical 长期记忆</p><code>World.Retrieve</code></button>
             <button class="node support" data-module="values" style="left:66%;top:64%;border-top-color:#7760b8"><h3>Values</h3><p>自主许可源</p><code>values.Store</code></button>
             <button class="node support" data-module="economy" style="left:4%;top:66%;border-top-color:#1b8ba8"><h3>Economy</h3><p>成本与节流</p><code>costs</code></button>
             <button class="node support" data-module="selfops" style="left:42%;top:64%;border-top-color:#d85c4a"><h3>SelfOps</h3><p>健康巡检</p><code>Evaluate</code></button>
@@ -1333,12 +1333,12 @@
       },
       memory: {
         name: "Memory",
-        pkg: "internal/memory",
+        pkg: "internal/world + internal/embedding",
         color: "#1b8ba8",
-        summary: "遗留检索引擎，包含文件记忆、embedding、事实抽取、混合检索。目标态逐步被 world.Retrieve 吸收。",
-        entries: ["internal/gateway/subsystem_memory.go", "internal/memory/retriever.go", "internal/memory/store.go", "internal/memory/local_embedding.go", "internal/tool/memory.go"],
-        works: ["InitMemorySystem 建立 Store、Lifecycle、Cortex 并注册 memory 工具。", "Agent prompt frame 仍可能使用 legacy Cortex.Search。", "World.Retrieve 是新主源，memory 是绞杀中的兼容路径。"],
-        data: ["memory_index", "memory_fts", "memory_embeddings", "memory_audit_log", "fact_access_stats"]
+        summary: "World 拥有唯一运行时长期记忆后端：可变 memories 与 append-only journal、commitments 在一次 RRF 中融合。",
+        entries: ["internal/gateway/subsystem_memory.go", "internal/world/memory.go", "internal/world/retrieve.go", "internal/world/context.go", "internal/embedding/provider.go", "internal/tool/memory.go"],
+        works: ["InitMemorySystem 注入 World store，幂等导入旧 Markdown，并注册 canonical memory 工具。", "Composer 只调用一次 ContextAssembler，Agent 不再预取或二次融合。", "Sleep 维护 owner 隔离的 digest/reconcile/embedding，软失效历史保留。"],
+        data: ["memories", "memories_fts", "journal embeddings", "memory_legacy_imports", "scope / owner / status"]
       },
       mcp: {
         name: "MCP",
@@ -1402,8 +1402,8 @@
         boundaries: ["分类和信任是治理信号，不替代 permission gate。", "ValueGate 对自治非低风险行动 fail-closed。"]
       },
       world: {
-        reads: ["journal", "commitments", "identity digest", "embeddings"],
-        writes: ["journal_outcome_<episodeID>", "commitments", "facts/journal mutations"],
+        reads: ["memories", "journal", "commitments", "identity digest", "embeddings"],
+        writes: ["journal_outcome_<episodeID>", "memories", "commitments", "journal mutations"],
         boundaries: ["ApplyOutcome 先 claim deterministic outcome row，再应用 mutations。", "状态长期化在 world；episode prompt 每次 fresh compose。"]
       },
       values: {
@@ -1457,9 +1457,9 @@
         boundaries: ["技能正文惰性 read_skill；staging 草稿 inert，只有 promote 后加载。"]
       },
       memory: {
-        reads: ["memory_index", "memory_fts", "memory_embeddings"],
-        writes: ["memory audit/access stats", "legacy snippets"],
-        boundaries: ["兼容路径；长期事实主源正在收敛到 world.Retrieve。"]
+        reads: ["memories", "memories_fts", "journal", "commitments", "versioned embeddings"],
+        writes: ["memory.remember/supersede/forget", "memory_legacy_imports", "correction journal"],
+        boundaries: ["World 是唯一运行时后端；legacy 只能经幂等 Markdown 导入边界进入。"]
       },
       mcp: {
         reads: ["mcp server config", "external tool schemas"],
@@ -1491,7 +1491,7 @@
     const dataStores = [
       ["sessions / messages", "SQLite", "session.Manager + Agent.HandleMessage", "Agent / scheduler / replay", "会话定位、聊天 transcript、assistant reply。", "internal/store/migrations/001_init.sql"],
       ["events", "SQLite", "Heart.Persist / PersistRouted / MarkRouted", "Heart recovery / attention correction / selfops", "所有观察事件的去重、路由和崩溃恢复。", "internal/store/migrations/029_events.sql"],
-      ["journal", "SQLite", "world.ApplyOutcome / world.Apply", "episode compose / sleep / selfops / replay", "Outcome、decision、fact、correction、rollup 的长期账本。", "internal/store/migrations/027_world_model.sql"],
+      ["journal", "SQLite", "world.ApplyOutcome / world.Apply", "episode compose / sleep / selfops / replay", "Outcome、decision、correction、rollup 的 append-only 长期账本。", "internal/store/migrations/027_world_model.sql"],
       ["commitments", "SQLite", "episode follow_up watch/check / world tools", "sleep proposals / heart followup / world.Retrieve", "用户承诺、例行检查、待办和预期提案来源。", "internal/store/migrations/027_world_model.sql"],
       ["journal_fts / commitments_fts", "SQLite FTS5", "world triggers / migration", "world.Retrieve", "BM25 检索主通道；FTS 不可用时降级 LIKE。", "internal/store/migrations/032_world_fts.sql"],
       ["trust_ledger", "SQLite", "action.Interceptor", "Action.ValueGate / trust notification", "按 action class 和 context key 记录 verified 战绩。", "internal/store/migrations/028_action_ledger.sql"],
@@ -1501,7 +1501,8 @@
       ["costs", "SQLite", "EpisodeCost recorder / attention route sink", "costs CLI / throttle gate", "模型成本、activity_class、ROI 节流依据。", "internal/store/migrations/034_costs.sql"],
       ["attention_feedback", "SQLite", "proposal dismiss / attention commands", "SynthesizeRulesJob", "路由纠正样本，驱动 rules.yaml 合成。", "internal/store/migrations/030_attention_feedback.sql"],
       ["workflow_step_cache", "SQLite", "workflow executor", "Workflow replay cache", "确定性 DAG step 复用和预算控制。", "internal/store/migrations/026_workflow_step_cache.sql"],
-      ["memory_index / memory_fts", "SQLite", "legacy memory store", "Agent prompt snippets / memory tool", "遗留记忆检索，逐步被 world.Retrieve 吸收。", "internal/store/migrations/006_file_memory_index.sql"],
+      ["memories / memories_fts", "SQLite + FTS5", "World memory writes / legacy importer / Sleep", "ContextAssembler / memory tool / MCP", "带 owner、scope、生命周期、敏感度与向量版本的 canonical 长期记忆。", "internal/store/migrations/045_memory_v2.sql"],
+      ["memory_legacy_imports", "SQLite", "World legacy importer", "启动迁移 / daimon memory migrate-legacy", "以 source_path + content_hash 保证旧 Markdown 导入幂等，不删源文件。", "internal/store/migrations/045_memory_v2.sql"],
       ["~/.daimon/world", "Files", "world.Identity / values.Store / sleep jobs", "episode composer / ValueGate", "人可读身份摘要、价值条目、规则和世界文件根。", "internal/appdir/appdir.go"],
       ["~/.daimon/replays/*.jsonl", "Files", "telemetry.JSONLWriter", "daimon replay / canary / rescore", "Provider/Tool/Turn 录制语料。", "internal/telemetry/jsonl.go"]
     ];
@@ -1601,8 +1602,8 @@
           step("skills", "扩展能力", "InitMemorySystem、InitSkills、InitMultiAgent、InitMCP 后，workflow/dispatch 工具回填到 Tool Registry。", "internal/gateway/gateway.go:207-234", {
             edges: ["memory-agent", "skills-tool", "mcp-tool"],
             input: "memory 配置、active skills、subagent 配置、MCP server 配置。",
-            output: "Cortex、Skill Manager、SubAgentManager、MCP Manager 与新增工具。",
-            persist: "~/.daimon/skills、memory_index、mcp 配置目录。",
+            output: "World MemorySubsystem、Skill Manager、SubAgentManager、MCP Manager 与新增工具。",
+            persist: "memories / memory_legacy_imports、~/.daimon/skills 与 mcp 配置目录。",
             failure: "可选能力受 feature flag 门控；失败路径按子系统返回错误或降级。"
           }),
           step("agent", "Agent 接线", "agent.NewAgent 后 SetApprovalFunc 与 SetKernel；agent 只持 CognitiveKernel 接口，不 import episode 包。", "internal/agent/cognitive.go", {
@@ -1670,7 +1671,7 @@
           }),
           step("agent", "组装 CognitiveRequest", "runKernel 注入 persona、rules、memory、tool defs、transcript 和 Invoke 闭包。", "internal/agent/agent.go:189", {
             edges: ["agent-episode", "memory-agent"],
-            input: "Session transcript、prompt frame、memory/world snippets、Tool definitions。",
+            input: "Session transcript、owner/query intent、memory token budget、Tool definitions。",
             output: "CognitiveRequest{Goal, Messages, Tools, Invoke}。",
             persist: "此对象是一次性请求，不持久化；持久状态由 session/world 维护。",
             failure: "kernel 未启用或失败时，聊天路径可回退 legacy LinearLoop。"
@@ -1692,7 +1693,7 @@
           step("world", "交账与回复", "Outcome.WorldWrites + journal outcome 事务写入 world；reply/summary 发回 channel，session 持久化。", "internal/world/world.go:124", {
             edges: ["episode-world", "world-store", "episode-telemetry"],
             input: "Outcome、WorldWrites、receipts、follow_ups、reply/summary。",
-            output: "持久 journal/commitments/facts 与用户可见回复。",
+            output: "持久 memories/journal/commitments 与用户可见回复。",
             persist: "world.ApplyOutcome 事务写入 journal 与相关表，session 追加 assistant 回复。",
             failure: "world 写失败会走 failEpisode 兜底，保证有 durable outcome trace。"
           })
@@ -1875,7 +1876,7 @@
           step("world", "应用 Outcome", "watch/check followup 展开为 commitment；timer followup 写 heart 队列；world.ApplyOutcome 事务落账。", "internal/world/world.go:124", {
             edges: ["episode-world", "world-store", "heart-store"],
             input: "Outcome.WorldWrites、FollowUps、OutcomeMeta。",
-            output: "journal、facts、commitments、follow_ups 更新。",
+            output: "memories、journal、commitments、follow_ups 更新。",
             persist: "ApplyOutcome 事务性应用 mutation，并按 episodeID 防双写。",
             failure: "world 写失败触发 failEpisode 二次兜底，summary 保留失败标记。"
           }),
@@ -1914,11 +1915,11 @@
             persist: "cycle 结果按 job 分别落 world/proposals/skills/rules。",
             failure: "job panic 被隔离并记录，后续 job 仍可继续。"
           }),
-          step("world", "世界维护", "Digest、Drift、Rollup、Reconcile 维护 identity digest、values drift、journal rollup、事实和解。", "internal/sleep/digest.go", {
+          step("world", "世界维护", "Embed、Digest、Drift、Rollup、Reconcile 维护向量、owner 自摘要、values drift、journal rollup 与记忆和解。", "internal/sleep/digest.go", {
             edges: ["sleep-world", "world-store", "values-action"],
-            input: "world journal、facts、commitments、values markdown。",
-            output: "更新后的 digest、rollup、drifting values、和解结果。",
-            persist: "~/.daimon/world 与 SQLite journal/commitments。",
+            input: "world memories、journal、commitments、values markdown。",
+            output: "更新后的 autobiographical digest、embeddings、rollup、drifting values 与和解结果。",
+            persist: "~/.daimon/world 与 SQLite memories/journal/commitments。",
             failure: "维护失败应留下错误信号，不应产生半可信事实。"
           }),
           step("skills", "蒸馏候选", "Distill 扫重复且干净的 outcome 模式，Promote 生成 inert SKILL.md 草稿。", "internal/sleep/distill.go", {

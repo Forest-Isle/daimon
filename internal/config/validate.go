@@ -21,10 +21,14 @@ var knownProviders = map[string]bool{
 // knownTopLevelKeys is the set of valid top-level YAML keys in the Config struct.
 // Built from Config struct yaml tags at init time.
 var knownTopLevelKeys = buildKnownKeys()
+var knownMemoryKeys = buildYAMLKeys(reflect.TypeOf(MemoryConfig{}))
 
 func buildKnownKeys() map[string]bool {
+	return buildYAMLKeys(reflect.TypeOf(Config{}))
+}
+
+func buildYAMLKeys(t reflect.Type) map[string]bool {
 	keys := make(map[string]bool)
-	t := reflect.TypeOf(Config{})
 	for i := 0; i < t.NumField(); i++ {
 		tag := t.Field(i).Tag.Get("yaml")
 		if tag == "" || tag == "-" {
@@ -56,6 +60,15 @@ func CheckUnknownKeys(rawYAML []byte) {
 			slog.Warn("config: unknown top-level key — has no effect",
 				"key", key,
 				"hint", "check for typos or keys from removed features (e.g., rl:)")
+		}
+	}
+	if memory, ok := raw["memory"].(map[string]any); ok {
+		for key := range memory {
+			if !knownMemoryKeys[key] {
+				slog.Warn("config: unknown memory key — has no effect",
+					"key", key,
+					"hint", "legacy file/Cortex memory options were removed in Memory V2")
+			}
 		}
 	}
 }
@@ -94,6 +107,9 @@ func validate(cfg *Config) error {
 	}
 	if cfg.Store.Path == "" {
 		cfg.Store.Path = filepath.Join(appdir.BaseDir(), "data", appdir.DBName)
+	}
+	if cfg.Memory.ContextTokenBudget < 0 {
+		return fmt.Errorf("memory.context_token_budget must be >= 0")
 	}
 	if cfg.Server.Enabled && (strings.TrimSpace(cfg.Server.Token) == "" || HasUnresolvedEnvPlaceholder(cfg.Server.Token)) {
 		return fmt.Errorf("server.token must be set and contain no unresolved environment placeholders when server is enabled")

@@ -9,7 +9,6 @@ import (
 	"sync"
 
 	"github.com/Forest-Isle/daimon/internal/config"
-	"github.com/Forest-Isle/daimon/internal/memory"
 	"github.com/Forest-Isle/daimon/internal/mind"
 	"github.com/Forest-Isle/daimon/internal/session"
 	"github.com/Forest-Isle/daimon/internal/store"
@@ -24,7 +23,6 @@ type AgentManager struct {
 	provider    mind.Provider
 	sessions    *session.Manager
 	db          *store.DB
-	memStore    memory.Store
 	tools       *tool.Registry
 	cfg         config.AgentConfig
 	llmCfg      config.LLMConfig
@@ -38,7 +36,6 @@ func NewAgentManager(
 	provider mind.Provider,
 	sessions *session.Manager,
 	db *store.DB,
-	memStore memory.Store,
 	tools *tool.Registry,
 	cfg config.AgentConfig,
 	llmCfg config.LLMConfig,
@@ -47,7 +44,6 @@ func NewAgentManager(
 		provider: provider,
 		sessions: sessions,
 		db:       db,
-		memStore: memStore,
 		tools:    tools,
 		cfg:      cfg,
 		llmCfg:   llmCfg,

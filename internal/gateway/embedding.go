@@ -5,7 +5,7 @@ import (
 	"strings"
 
 	"github.com/Forest-Isle/daimon/internal/config"
-	"github.com/Forest-Isle/daimon/internal/memory"
+	"github.com/Forest-Isle/daimon/internal/embedding"
 )
 
 // embedderHandle bundles an embedding provider with an optional readiness gate.
@@ -13,7 +13,7 @@ import (
 // for the local lazy engine it blocks until background warmup finishes, then
 // reports whether the engine became usable.
 type embedderHandle struct {
-	provider  memory.EmbeddingProvider
+	provider  embedding.Provider
 	waitReady func(context.Context) bool
 	real      bool
 }
@@ -29,13 +29,13 @@ type embedderHandle struct {
 func buildEmbedder(cfg *config.Config) embedderHandle {
 	if k := cfg.Memory.OpenAIAPIKey; k != "" && !strings.HasPrefix(k, "${") {
 		return embedderHandle{
-			provider: memory.NewCachedEmbedder(
-				memory.NewOpenAIEmbeddingWithURL(k, cfg.Memory.EmbeddingModel, cfg.Memory.EmbeddingBaseURL)),
+			provider: embedding.NewCachedProvider(
+				embedding.NewOpenAIProviderWithURL(k, cfg.Memory.EmbeddingModel, cfg.Memory.EmbeddingBaseURL)),
 			real: true,
 		}
 	}
 	if cfg.Memory.LocalEmbedding.Enabled {
-		provider, waitReady := memory.StartLocalEmbedding(memory.LocalEmbeddingOptions{
+		provider, waitReady := embedding.StartLocal(embedding.LocalOptions{
 			Engine:   cfg.Memory.LocalEmbedding.Engine,
 			Model:    cfg.Memory.LocalEmbedding.Model,
 			Host:     cfg.Memory.LocalEmbedding.Host,
@@ -43,5 +43,5 @@ func buildEmbedder(cfg *config.Config) embedderHandle {
 		})
 		return embedderHandle{provider: provider, waitReady: waitReady, real: true}
 	}
-	return embedderHandle{provider: &memory.NoopEmbedding{}, real: false}
+	return embedderHandle{provider: &embedding.Noop{}, real: false}
 }

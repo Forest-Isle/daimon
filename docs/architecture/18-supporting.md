@@ -1,6 +1,6 @@
-# 18 · 支撑包 — config / hook / mcp / session / memory / vcs / 等
+# 18 · 支撑包 — config / embedding / hook / mcp / session / vcs / 等
 
-> 包路径 `internal/{config,feature,hook,mcp,session,memory,appdir,userdir,vcs,store,telemetry,taskruntime,errors,netdial,util}`
+> 包路径 `internal/{config,embedding,feature,hook,mcp,session,appdir,userdir,vcs,store,telemetry,taskruntime,errors,netdial,util}`
 
 本篇汇总不属于认知主路径、但被 gateway 装配依赖的叶子/支撑包。每个只给职责 + 关键签名 + 接缝。
 
@@ -19,7 +19,20 @@ func ExpandEnv(data []byte) []byte  // ${VAR} → os.LookupEnv，缺失保留原
 - `${VAR}` 环境展开（`envVarPattern`）——凭据（DeepSeek/Telegram/OpenAI key）从环境注入，不硬编码；启用 admin 时，未解析的 `server.token` 占位符会校验失败。
 - `validate.go`：加载时校验。`watcher.go`：文件变更热重载 → `OnReload` 回调路由（gateway 注册）。
 - `EconomyConfig.Prices`：per-MTok 费率 map；`ThrottleConfig.Enforce` 默认 false（[12-economy.md](12-economy.md)）。
-- `MemoryConfig.ContextTokenBudget`：单个 episode 的 Relevant Memories 估算 token 上限，默认 1200；legacy 检索融合权重 `BM25Weight`/`VectorWeight` 默认 0.4/0.6。
+- `MemoryConfig`：`ContextTokenBudget` 是单个 episode 的 Relevant Memories 估算 token 上限（默认 1200）；`SemanticRetrieval` 与 OpenAI/本地 embedding 字段控制 World 语义通道；`StorageDir` 仅供旧 Markdown 迁移，不是运行时存储。已删除的 Memory V1 键会在加载时告警。
+
+## embedding — 通用向量 Provider
+
+```go
+// internal/embedding
+type Provider interface {
+    Embed(ctx context.Context, text string) ([]float32, error)
+    Model() string
+    Dimensions() int
+}
+```
+
+OpenAI provider 支持自定义 base URL、重试和 batch index 完整性校验；`CachedProvider` 使用 512 项有界 LRU 缓存查询向量并合并 batch 中的重复输入，避免常驻 daemon 随查询数无限增存；本地 Ollama provider 以 lazy warm-up 形式探测/可选拉取模型。World 在 `memories` 和 `journal` 上持久化 model + dimension，sleep `EmbedJob` 按最旧记录优先补齐并优先走 provider batch API；模型或维度变化会自动触发重建。`secret` memory 不进入 pending 队列，写回也再次 fail-closed。
 
 ## feature — 特性开关
 
@@ -64,11 +77,11 @@ type Manager  // sessions/messages 持久化
 
 `InitDatabase` 内构造。父链（session_chain）+ 增量摘要（previous_summary）支撑长对话压缩（[16-channels-agent.md](16-channels-agent.md)）。
 
-## memory — 绞杀中遗留检索
+## legacy memory — 仅剩迁移边界
 
-mem0 式事实抽取 + FTS5/向量混合检索（旧 IronClaw 残留）。**绞杀者改造中**：Agent 不再把 `Cortex.Search`/Store 结果直接格式化进 prompt，而是保留 id/source/type/score，交给 world `ContextAssembler` 与 canonical World 候选做加权 RRF、跨源去重和有界打包（[06-world.md](06-world.md)）。因此 legacy memory 当前是迁移期的并列召回源，不再是 World 为空时才启用的 fallback；生产浸泡确认后才能拆。
+`internal/memory`、Cortex、`FileMemoryStore`、事实抽取/lifecycle 和 Agent 侧第二条融合链已全部删除。运行时长期记忆只由 `internal/world` 管理，一次 RRF 融合 memories/journal/commitments 与低权重 archive；`memory` 工具和 MCP search 也都读写该存储。
 
-`FileMemoryStore.Search` 在提供 `Scopes` 时使用 union 可见性：session 记忆限定当前 session，user 记忆在给定 userID 时限定该用户并兼容空 userID 的本地单用户旧数据，避免过去把 sessionID 与 userID 误 AND 后漏召回。BM25/向量 RRF 现在实际读取配置权重，负值归零、两者都为零时回落默认 0.4/0.6。`memory` 工具仍注册供查/更新。
+唯一兼容面是启动时幂等扫描 `memory.storage_dir` 下的旧 Markdown，导入 `memories` 并用 `memory_legacy_imports` 记录 content hash。共享去重行按 import marker 引用计数保护，文件 A→B→A 用派生版本 ID 保留完整历史；importer 不会 supersede native memory。单文件损坏只告警不阻断其余文件，源文件保留；也可手动执行 `daimon memory migrate-legacy [--source DIR]`。历史 `memory_index` 仅用于迁移时恢复 kind/sensitivity/validity，不参与日常写入或召回。
 
 ## appdir / userdir — 磁盘布局
 
@@ -132,6 +145,7 @@ type Ledger  // 任务运行账本（checkpoint/状态转移）
 - **config → 全子系统**：装配读配置；`OnReload` 热重载路由。
 - **hook → tool**：拦截链 hook 段。
 - **mcp → tool**：外部工具 adapter 注入。
+- **embedding → world / sleep**：查询向量与后台 memories/journal backfill。
 - **vcs → world/skill/attention**：自我修改可逆性。
 - **telemetry ← EventBus → replay**：录制语料。
 
@@ -142,6 +156,6 @@ type Ledger  // 任务运行账本（checkpoint/状态转移）
 | config 多文件拆分 | 体量红线 | 单文件不超 500 行 |
 | 凭据走 ${VAR} 环境 | 宪法 6 本地主权 | 密钥不进代码/配置仓 |
 | vcs leaf + LC_ALL=C | 确定性 | git 输出 locale 无关，path `--` 防注入 |
-| memory 绞杀残留 | 绞杀者纪律 | 旧路径跑通才拆，world 渐进取代 |
+| legacy 只保留幂等导入 | 绞杀者收口 | 运行时单一后端，升级不丢历史数据 |
 
 下一篇：[19-data-layer.md](19-data-layer.md) — 数据层与迁移。

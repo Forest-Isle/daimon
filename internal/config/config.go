@@ -191,8 +191,6 @@ func defaultConfig() Config {
 		Memory: MemoryConfig{
 			Enabled:            true,
 			ContextTokenBudget: 1200,
-			BM25Weight:         0.4,
-			VectorWeight:       0.6,
 		},
 		Store: StoreConfig{
 			Path: filepath.Join(appdir.BaseDir(), "data", appdir.DBName),

@@ -34,6 +34,9 @@ type JournalEntry struct {
 	Detail     string `json:"detail,omitempty"`
 	OccurredAt string `json:"occurred_at,omitempty"`
 	RollupID   string `json:"rollup_id,omitempty"`
+	Scope      string `json:"scope,omitempty"`
+	UserID     string `json:"user_id,omitempty"`
+	SessionID  string `json:"session_id,omitempty"`
 }
 
 // Mutation is one element of an episode Outcome's WorldWrites.
@@ -58,18 +61,6 @@ func (s *Store) SetEmbedder(e Embedder) {
 	s.embedder = e
 }
 
-// SetJournalEmbedding stores a serialized embedding for one journal row.
-func (s *Store) SetJournalEmbedding(ctx context.Context, id string, vec []float32) error {
-	if err := s.ensure(); err != nil {
-		return err
-	}
-	if _, err := s.db.ExecContext(ctx,
-		`UPDATE journal SET embedding = ? WHERE id = ?`, serializeEmbedding(vec), id); err != nil {
-		return fmt.Errorf("set journal embedding: %w", err)
-	}
-	return nil
-}
-
 func (s *Store) Apply(ctx context.Context, episodeID string, muts []Mutation) error {
 	if err := s.ensure(); err != nil {
 		return err
@@ -85,7 +76,7 @@ func (s *Store) Apply(ctx context.Context, episodeID string, muts []Mutation) er
 		}
 	}()
 
-	if err := applyMutations(ctx, tx, episodeID, muts); err != nil {
+	if err := applyMutations(ctx, tx, episodeID, muts, OutcomeMeta{Scope: MemoryScopeGlobal}); err != nil {
 		return err
 	}
 
@@ -115,6 +106,9 @@ type OutcomeMeta struct {
 	ParentEpisodeID string
 	// ValueCreatedUSD is the episode's self-reported USD value; 0 means unreported.
 	ValueCreatedUSD float64
+	Scope           MemoryScope
+	UserID          string
+	SessionID       string
 }
 
 // ApplyOutcome applies world writes from an episode outcome, stamps episodeID,
@@ -149,7 +143,7 @@ func (s *Store) ApplyOutcome(ctx context.Context, episodeID string, muts []Mutat
 	if !claimed {
 		return nil // outcome already applied by the original run; do not re-apply mutations
 	}
-	if err := applyMutations(ctx, tx, episodeID, muts); err != nil {
+	if err := applyMutations(ctx, tx, episodeID, muts, meta); err != nil {
 		return err
 	}
 
@@ -252,7 +246,7 @@ func (s *Store) ListJournal(ctx context.Context, sinceOccurredAt string, limit i
 		limit = 20
 	}
 	query := `
-		SELECT id, episode_id, kind, summary, detail, occurred_at, rollup_id
+		SELECT id, episode_id, kind, summary, detail, occurred_at, rollup_id, scope, user_id, session_id
 		FROM journal`
 	var args []any
 	if sinceOccurredAt != "" {
@@ -282,40 +276,6 @@ func (s *Store) ListJournal(ctx context.Context, sinceOccurredAt string, limit i
 	return out, nil
 }
 
-// ListJournalWithoutEmbedding returns recent journal rows that still need a
-// stored semantic embedding. Newer rows are returned first so the embed sleep job
-// prioritizes recent memory when catching up.
-func (s *Store) ListJournalWithoutEmbedding(ctx context.Context, limit int) ([]JournalEntry, error) {
-	if err := s.ensure(); err != nil {
-		return nil, err
-	}
-	if limit <= 0 {
-		limit = 20
-	}
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, kind, summary, detail, occurred_at
-		FROM journal
-		WHERE embedding IS NULL
-		ORDER BY occurred_at DESC LIMIT ?`, limit)
-	if err != nil {
-		return nil, fmt.Errorf("list journal without embedding: %w", err)
-	}
-	defer rows.Close()
-
-	var out []JournalEntry
-	for rows.Next() {
-		var entry JournalEntry
-		if err := rows.Scan(&entry.ID, &entry.Kind, &entry.Summary, &entry.Detail, &entry.OccurredAt); err != nil {
-			return nil, fmt.Errorf("scan journal without embedding: %w", err)
-		}
-		out = append(out, entry)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate journal without embedding: %w", err)
-	}
-	return out, nil
-}
-
 // ListOutcomes returns up to limit episode-outcome journal entries (kind="outcome"),
 // newest first. Unlike ListJournal it is window-independent over outcomes: the
 // distill detection job needs to see recurring patterns across many episodes, and a
@@ -331,7 +291,7 @@ func (s *Store) ListOutcomes(ctx context.Context, limit int) ([]JournalEntry, er
 		limit = 200
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, episode_id, kind, summary, detail, occurred_at, rollup_id
+		SELECT id, episode_id, kind, summary, detail, occurred_at, rollup_id, scope, user_id, session_id
 		FROM journal
 		WHERE kind = 'outcome'
 		ORDER BY occurred_at DESC, id DESC LIMIT ?`, limit)
@@ -372,7 +332,8 @@ func (s *Store) ListDistillCandidatesWithoutDraft(ctx context.Context, limit int
 		limit = 20
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT c.id, c.episode_id, c.kind, c.summary, c.detail, c.occurred_at, c.rollup_id
+		SELECT c.id, c.episode_id, c.kind, c.summary, c.detail, c.occurred_at, c.rollup_id,
+		       c.scope, c.user_id, c.session_id
 		FROM journal c
 		WHERE c.kind = 'decision'
 		  AND c.summary LIKE 'distill candidate: %'
@@ -399,10 +360,10 @@ func (s *Store) ListDistillCandidatesWithoutDraft(ctx context.Context, limit int
 }
 
 // UnrolledBeyond returns journal entries eligible to be folded into a rollup:
-// regular (non-fact, non-rollup) entries not yet rolled up, EXCEPT the most
+// regular (non-rollup) entries not yet rolled up, EXCEPT the most
 // recent keepRecent of them, which stay raw so the recent window keeps full
-// detail. Facts (upserted singletons like the self-digest) and prior rollups are
-// never folded. Results are oldest-first (a natural reading order for a summary);
+// detail. Compatibility kind=fact rows and prior rollups are never folded.
+// Results are oldest-first (a natural reading order for a summary);
 // limit caps how many are folded in one pass.
 func (s *Store) UnrolledBeyond(ctx context.Context, keepRecent, limit int) ([]JournalEntry, error) {
 	if err := s.ensure(); err != nil {
@@ -415,11 +376,30 @@ func (s *Store) UnrolledBeyond(ctx context.Context, keepRecent, limit int) ([]Jo
 		limit = 500
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, episode_id, kind, summary, detail, occurred_at, rollup_id
-		FROM journal
-		WHERE rollup_id = '' AND kind NOT IN ('fact', 'rollup')
-		ORDER BY occurred_at DESC, id DESC
-		LIMIT ? OFFSET ?`, limit, keepRecent)
+		WITH ranked AS (
+			SELECT id, episode_id, kind, summary, detail, occurred_at, rollup_id,
+			       scope, user_id, session_id,
+			       ROW_NUMBER() OVER (
+			           PARTITION BY scope, user_id, session_id
+			           ORDER BY occurred_at DESC, id DESC
+			       ) AS owner_rank
+			FROM journal
+			WHERE rollup_id = '' AND kind NOT IN ('fact', 'rollup')
+		), eligible AS (
+			SELECT * FROM ranked WHERE owner_rank > ?
+		), selected_owner AS (
+			SELECT scope, user_id, session_id, MIN(occurred_at) AS oldest
+			FROM eligible
+			GROUP BY scope, user_id, session_id
+			ORDER BY oldest ASC, scope ASC, user_id ASC, session_id ASC
+			LIMIT 1
+		)
+		SELECT e.id, e.episode_id, e.kind, e.summary, e.detail, e.occurred_at,
+		       e.rollup_id, e.scope, e.user_id, e.session_id
+		FROM eligible e
+		JOIN selected_owner o USING (scope, user_id, session_id)
+		ORDER BY e.occurred_at ASC, e.id ASC
+		LIMIT ?`, keepRecent, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list unrolled journal: %w", err)
 	}
@@ -435,45 +415,6 @@ func (s *Store) UnrolledBeyond(ctx context.Context, keepRecent, limit int) ([]Jo
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate journal: %w", err)
-	}
-	// Reverse to oldest-first so a summary reads chronologically.
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
-	}
-	return out, nil
-}
-
-// ListFacts returns durable facts (journal entries of kind=fact), most recent
-// first, capped at limit (default 200). Reconcile uses these to detect
-// contradictions and near-duplicates among the agent's accumulated facts.
-func (s *Store) ListFacts(ctx context.Context, limit int) ([]JournalEntry, error) {
-	if err := s.ensure(); err != nil {
-		return nil, err
-	}
-	if limit <= 0 {
-		limit = 200
-	}
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, episode_id, kind, summary, detail, occurred_at, rollup_id
-		FROM journal
-		WHERE kind = 'fact'
-		ORDER BY occurred_at DESC, id DESC
-		LIMIT ?`, limit)
-	if err != nil {
-		return nil, fmt.Errorf("list facts: %w", err)
-	}
-	defer rows.Close()
-
-	var out []JournalEntry
-	for rows.Next() {
-		entry, err := scanJournalEntry(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan fact: %w", err)
-		}
-		out = append(out, entry)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate facts: %w", err)
 	}
 	return out, nil
 }
@@ -506,7 +447,14 @@ func (s *Store) Rollup(ctx context.Context, summary string, foldedIDs []string) 
 		}
 	}()
 
-	if err := appendJournal(ctx, tx, JournalEntry{ID: rollupID, Kind: "rollup", Summary: "Journal rollup", Detail: summary}); err != nil {
+	owner, err := rollupOwner(ctx, tx, foldedIDs)
+	if err != nil {
+		return "", err
+	}
+	if err := appendJournal(ctx, tx, JournalEntry{
+		ID: rollupID, Kind: "rollup", Summary: "Journal rollup", Detail: summary,
+		Scope: string(owner.Scope), UserID: owner.UserID, SessionID: owner.SessionID,
+	}); err != nil {
 		return "", err
 	}
 	args := make([]any, 0, len(foldedIDs)+1)
@@ -515,8 +463,8 @@ func (s *Store) Rollup(ctx context.Context, summary string, foldedIDs []string) 
 		args = append(args, id)
 	}
 	// Re-assert eligibility in the UPDATE itself: only fold rows still untagged and
-	// still regular (not a fact/rollup), so a stale id can never overwrite an
-	// existing tag or fold an upserted singleton. The whole rollup is rolled back
+	// still regular (not a compatibility fact/rollup), so a stale id can never
+	// overwrite an existing tag. The whole rollup is rolled back
 	// if the eligible set changed since selection, so the summary never claims to
 	// cover entries it did not tag.
 	res, err := tx.ExecContext(ctx,
@@ -592,7 +540,7 @@ func (s *Store) ensure() error {
 	return nil
 }
 
-func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts []Mutation) error {
+func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts []Mutation, owner OutcomeMeta) error {
 	for ordinal, mut := range muts {
 		switch mut.Op {
 		case "commitment.create":
@@ -624,7 +572,58 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 				return fmt.Errorf("decode journal.append: %w", err)
 			}
 			entry.EpisodeID = episodeID
+			stampJournalOwner(&entry, owner)
 			if err := appendJournal(ctx, exec, entry); err != nil {
+				return err
+			}
+		case "memory.remember":
+			var record MemoryRecord
+			if err := json.Unmarshal(mut.Body, &record); err != nil {
+				return fmt.Errorf("decode memory.remember: %w", err)
+			}
+			if record.SourceEpisode == "" {
+				record.SourceEpisode = episodeID
+			}
+			if record.Source == "" {
+				record.Source = "episode"
+			}
+			stampMemoryOwner(&record, owner)
+			if _, _, err := rememberMemory(ctx, exec, record); err != nil {
+				return err
+			}
+		case "memory.supersede":
+			var replacement MemoryRecord
+			if err := json.Unmarshal(mut.Body, &replacement); err != nil {
+				return fmt.Errorf("decode memory.supersede: %w", err)
+			}
+			if replacement.SourceEpisode == "" {
+				replacement.SourceEpisode = episodeID
+			}
+			if replacement.Source == "" {
+				replacement.Source = "episode"
+			}
+			oldID := strings.TrimSpace(mut.Target)
+			if err := memoryVisibleToOwner(ctx, exec, oldID, owner); err != nil {
+				return err
+			}
+			if _, _, err := supersedeMemory(ctx, exec, oldID, replacement); err != nil {
+				return err
+			}
+		case "memory.forget":
+			id := strings.TrimSpace(mut.Target)
+			if err := memoryVisibleToOwner(ctx, exec, id, owner); err != nil {
+				return err
+			}
+			if err := forgetMemory(ctx, exec, id, MemoryForgotten); err != nil {
+				return err
+			}
+			correction := JournalEntry{
+				EpisodeID: episodeID,
+				Kind:      "correction",
+				Summary:   "Memory forgotten: " + id,
+			}
+			stampJournalOwner(&correction, owner)
+			if err := appendJournal(ctx, exec, correction); err != nil {
 				return err
 			}
 		case "fact.upsert":
@@ -632,13 +631,44 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 			if err := json.Unmarshal(mut.Body, &entry); err != nil {
 				return fmt.Errorf("decode fact.upsert: %w", err)
 			}
-			entry.EpisodeID = episodeID
-			if err := upsertFact(ctx, exec, entry); err != nil {
+			content := entry.Detail
+			if strings.TrimSpace(content) == "" {
+				content = entry.Summary
+			}
+			record := MemoryRecord{
+				ID: entry.ID, Kind: MemorySemantic,
+				Title: entry.Summary, Content: content, Source: "fact_compat",
+				SourceEpisode: episodeID,
+			}
+			stampMemoryOwner(&record, owner)
+			if entry.ID != "" {
+				var auditRows int
+				if err := queryRowContext(ctx, exec, `SELECT COUNT(1) FROM journal WHERE id = ?`, entry.ID).Scan(&auditRows); err != nil {
+					return fmt.Errorf("check fact id against journal: %w", err)
+				}
+				if auditRows > 0 {
+					return fmt.Errorf("fact.upsert id %q belongs to an append-only journal row", entry.ID)
+				}
+			}
+			if err := upsertMemoryByID(ctx, exec, record); err != nil {
 				return err
 			}
 		case "fact.delete":
-			if err := deleteFact(ctx, exec, strings.TrimSpace(mut.Target)); err != nil {
-				return err
+			id := strings.TrimSpace(mut.Target)
+			if id == "" {
+				return fmt.Errorf("fact.delete requires a non-empty target id")
+			}
+			var n int
+			if err := queryRowContext(ctx, exec, `SELECT COUNT(1) FROM memories WHERE id = ?`, id).Scan(&n); err != nil {
+				return fmt.Errorf("check fact.delete target: %w", err)
+			}
+			if n > 0 {
+				if err := memoryVisibleToOwner(ctx, exec, id, owner); err != nil {
+					return err
+				}
+				if err := forgetMemory(ctx, exec, id, MemoryForgotten); err != nil {
+					return err
+				}
 			}
 		case "identity.write":
 			if err := enqueueIdentityWrite(ctx, exec, episodeID, ordinal, mut); err != nil {
@@ -649,6 +679,59 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 		}
 	}
 	return nil
+}
+
+func stampMemoryOwner(record *MemoryRecord, owner OutcomeMeta) {
+	if record == nil {
+		return
+	}
+	if record.Scope == "" {
+		switch {
+		case owner.Scope != "":
+			record.Scope = owner.Scope
+		case owner.UserID != "":
+			record.Scope = MemoryScopeUser
+		default:
+			record.Scope = MemoryScopeGlobal
+		}
+	}
+	switch record.Scope {
+	case MemoryScopeSession:
+		record.UserID = owner.UserID
+		record.SessionID = owner.SessionID
+	case MemoryScopeUser:
+		record.UserID = owner.UserID
+		record.SessionID = ""
+	case MemoryScopeGlobal:
+		record.UserID = ""
+		record.SessionID = ""
+	}
+}
+
+func stampJournalOwner(entry *JournalEntry, owner OutcomeMeta) {
+	if entry == nil {
+		return
+	}
+	if entry.Scope == "" {
+		if owner.Scope != "" {
+			entry.Scope = string(owner.Scope)
+		} else if owner.UserID != "" {
+			entry.Scope = string(MemoryScopeUser)
+		} else {
+			entry.Scope = string(MemoryScopeGlobal)
+		}
+	}
+	switch MemoryScope(entry.Scope) {
+	case MemoryScopeSession:
+		entry.UserID = owner.UserID
+		entry.SessionID = owner.SessionID
+	case MemoryScopeUser:
+		entry.UserID = owner.UserID
+		entry.SessionID = ""
+	case MemoryScopeGlobal:
+		entry.UserID = ""
+		entry.SessionID = ""
+	}
 }
 
 func createCommitment(ctx context.Context, exec sqlExecer, c Commitment) error {
@@ -737,11 +820,14 @@ func claimOutcomeJournal(ctx context.Context, exec sqlExecer, episodeID string, 
 	case meta.UnverifiedActions > 0:
 		detail = fmt.Sprintf("unverified_actions=%d", meta.UnverifiedActions)
 	}
+	scope, userID, sessionID := normalizedOutcomeOwner(meta)
 	res, err := exec.ExecContext(ctx, `
-		INSERT OR IGNORE INTO journal
-			(id, episode_id, kind, summary, detail, parent_episode_id, value_created_usd)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		"journal_outcome_"+episodeID, episodeID, "outcome", summary, detail, meta.ParentEpisodeID, meta.ValueCreatedUSD)
+			INSERT OR IGNORE INTO journal
+				(id, episode_id, kind, summary, detail, parent_episode_id, value_created_usd,
+				 scope, user_id, session_id)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"journal_outcome_"+episodeID, episodeID, "outcome", summary, detail,
+		meta.ParentEpisodeID, meta.ValueCreatedUSD, scope, userID, sessionID)
 	if err != nil {
 		return false, fmt.Errorf("append outcome journal: %w", err)
 	}
@@ -752,72 +838,88 @@ func claimOutcomeJournal(ctx context.Context, exec sqlExecer, episodeID string, 
 	return affected > 0, nil
 }
 
-// upsertFact records a durable fact as a journal entry of kind=fact, indexed for
-// retrieval by the journal_fts trigger. When the caller supplies an id, an
-// existing fact with that id is replaced (delete-then-insert, so the FTS delete
-// trigger fires — INSERT OR REPLACE would not with recursive_triggers off,
-// leaving a stale index row). Without an id it is appended.
-func upsertFact(ctx context.Context, exec sqlExecer, entry JournalEntry) error {
-	entry.Kind = "fact"
-	if strings.TrimSpace(entry.Summary) == "" {
-		return fmt.Errorf("fact.upsert requires a summary")
-	}
-	if entry.ID != "" {
-		// Guard the replacement delete with kind='fact', symmetric with deleteFact:
-		// fact.upsert must only ever replace a fact, never an append-only audit row
-		// (outcome/decision/correction). A caller-supplied id is untrusted — a model
-		// can put any id in an episode_close fact.upsert WorldWrite. If that id points
-		// at a non-fact row, this delete matches nothing and the insert below collides
-		// on the primary key, failing the whole transaction. Fail-closed: the audit
-		// row is never destroyed (invariants #1/#4).
-		if _, err := exec.ExecContext(ctx, `DELETE FROM journal WHERE id = ? AND kind = 'fact'`, entry.ID); err != nil {
-			return fmt.Errorf("upsert fact (delete prior): %w", err)
-		}
-	}
-	return appendJournal(ctx, exec, entry)
-}
-
-// deleteFact removes a fact (kind=fact) by id, firing the journal_fts delete
-// trigger so the retrieval index drops it too. The kind='fact' guard is a
-// safety floor: outcomes, decisions, and corrections are append-only audit and
-// must never be removed even if a stray target id points at one. A missing id is
-// a no-op (no error): reconcile may supersede the same stale fact across
-// overlapping passes, and a re-delivered sleep cycle must not fail because the
-// fact is already gone. id must be non-empty so a blank target cannot match.
-func deleteFact(ctx context.Context, exec sqlExecer, id string) error {
-	if id == "" {
-		return fmt.Errorf("fact.delete requires a non-empty target id")
-	}
-	if _, err := exec.ExecContext(ctx, `DELETE FROM journal WHERE id = ? AND kind = 'fact'`, id); err != nil {
-		return fmt.Errorf("delete fact %q: %w", id, err)
-	}
-	return nil
-}
-
 func appendJournal(ctx context.Context, exec sqlExecer, entry JournalEntry) error {
+	entry.Scope = defaultJournalScope(entry.Scope)
+	switch MemoryScope(entry.Scope) {
+	case MemoryScopeSession:
+		if strings.TrimSpace(entry.SessionID) == "" {
+			return fmt.Errorf("session-scoped journal entry requires session_id")
+		}
+	case MemoryScopeUser:
+		entry.SessionID = ""
+	case MemoryScopeGlobal:
+		entry.UserID = ""
+		entry.SessionID = ""
+	default:
+		return fmt.Errorf("invalid journal scope %q", entry.Scope)
+	}
+	if entry.Kind == "fact" {
+		content := entry.Detail
+		if strings.TrimSpace(content) == "" {
+			content = entry.Summary
+		}
+		return upsertMemoryByID(ctx, exec, MemoryRecord{
+			ID: entry.ID, Kind: MemorySemantic, Scope: MemoryScope(defaultJournalScope(entry.Scope)),
+			UserID: entry.UserID, SessionID: entry.SessionID,
+			Title: entry.Summary, Content: content, Source: "fact_compat",
+			SourceEpisode: entry.EpisodeID, ValidFrom: entry.OccurredAt,
+			CreatedAt: entry.OccurredAt, UpdatedAt: entry.OccurredAt,
+		})
+	}
 	if entry.ID == "" {
 		entry.ID = "journal_" + uuid.NewString()
 	}
 	if entry.OccurredAt == "" {
 		_, err := exec.ExecContext(ctx, `
-			INSERT INTO journal
-				(id, episode_id, kind, summary, detail, rollup_id)
-			VALUES (?, ?, ?, ?, ?, ?)`,
-			entry.ID, entry.EpisodeID, entry.Kind, entry.Summary, entry.Detail, entry.RollupID)
+				INSERT INTO journal
+					(id, episode_id, kind, summary, detail, rollup_id, scope, user_id, session_id)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			entry.ID, entry.EpisodeID, entry.Kind, entry.Summary, entry.Detail,
+			entry.RollupID, entry.Scope, entry.UserID, entry.SessionID)
 		if err != nil {
 			return fmt.Errorf("append journal: %w", err)
 		}
 		return nil
 	}
 	_, err := exec.ExecContext(ctx, `
-		INSERT INTO journal
-			(id, episode_id, kind, summary, detail, occurred_at, rollup_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		entry.ID, entry.EpisodeID, entry.Kind, entry.Summary, entry.Detail, entry.OccurredAt, entry.RollupID)
+			INSERT INTO journal
+				(id, episode_id, kind, summary, detail, occurred_at, rollup_id, scope, user_id, session_id)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		entry.ID, entry.EpisodeID, entry.Kind, entry.Summary, entry.Detail,
+		entry.OccurredAt, entry.RollupID, entry.Scope, entry.UserID, entry.SessionID)
 	if err != nil {
 		return fmt.Errorf("append journal: %w", err)
 	}
 	return nil
+}
+
+func outcomeScope(meta OutcomeMeta) string {
+	if meta.Scope != "" {
+		return string(meta.Scope)
+	}
+	if meta.UserID != "" {
+		return string(MemoryScopeUser)
+	}
+	return string(MemoryScopeGlobal)
+}
+
+func normalizedOutcomeOwner(meta OutcomeMeta) (scope, userID, sessionID string) {
+	scope = outcomeScope(meta)
+	switch MemoryScope(scope) {
+	case MemoryScopeSession:
+		return scope, meta.UserID, meta.SessionID
+	case MemoryScopeUser:
+		return scope, meta.UserID, ""
+	default:
+		return string(MemoryScopeGlobal), "", ""
+	}
+}
+
+func defaultJournalScope(scope string) string {
+	if scope == "" {
+		return string(MemoryScopeGlobal)
+	}
+	return scope
 }
 
 func (s *Store) listCommitments(ctx context.Context, states []string, dueBefore string, limit int) ([]Commitment, error) {
@@ -893,8 +995,49 @@ func scanJournalEntry(row rowScanner) (JournalEntry, error) {
 		&entry.Detail,
 		&entry.OccurredAt,
 		&entry.RollupID,
+		&entry.Scope,
+		&entry.UserID,
+		&entry.SessionID,
 	)
 	return entry, err
+}
+
+func rollupOwner(ctx context.Context, tx *sql.Tx, ids []string) (MemoryRecord, error) {
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, scope, user_id, session_id, kind, rollup_id
+		FROM journal WHERE id IN (`+placeholders(len(ids))+`)`, args...)
+	if err != nil {
+		return MemoryRecord{}, fmt.Errorf("read rollup entries: %w", err)
+	}
+	defer rows.Close()
+	var owner MemoryRecord
+	count := 0
+	for rows.Next() {
+		var id, scope, userID, sessionID, kind, rollupID string
+		if err := rows.Scan(&id, &scope, &userID, &sessionID, &kind, &rollupID); err != nil {
+			return MemoryRecord{}, fmt.Errorf("scan rollup entry: %w", err)
+		}
+		if kind == "fact" || kind == "rollup" || rollupID != "" {
+			return MemoryRecord{}, fmt.Errorf("journal entry %q is not rollup-eligible", id)
+		}
+		candidate := MemoryRecord{Scope: MemoryScope(scope), UserID: userID, SessionID: sessionID}
+		if count > 0 && !sameMemoryOwner(owner, candidate) {
+			return MemoryRecord{}, fmt.Errorf("cannot roll up journal entries across owner scopes")
+		}
+		owner = candidate
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return MemoryRecord{}, fmt.Errorf("iterate rollup entries: %w", err)
+	}
+	if count != len(ids) {
+		return MemoryRecord{}, fmt.Errorf("rollup entries changed: found %d of %d", count, len(ids))
+	}
+	return owner, nil
 }
 
 func decodeUpdate(body json.RawMessage) (map[string]any, error) {

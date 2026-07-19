@@ -25,24 +25,12 @@ type ToolInvokeFunc func(ctx context.Context, iteration int, call mind.ToolUseBl
 // caller does not configure the Relevant Memories prompt section explicitly.
 const DefaultMemoryContextTokenBudget = 1200
 
-// RecalledMemory is the storage-neutral candidate passed from the legacy
-// memory subsystem into the episode kernel during the World strangler
-// migration. The episode ContextAssembler fuses these with canonical World
-// hits; it does not treat either source as a first-nonempty fallback.
-type RecalledMemory struct {
-	ID     string
-	Source string
-	Kind   string
-	Title  string
-	Text   string
-	Score  float64
-}
-
 // CognitiveRequest carries everything the kernel needs for one turn. The
-// runtime-owned context (persona, rules, retrieved memories, transcript) is
+// runtime-owned context (persona, rules, owner identity, transcript) is
 // pre-assembled by the agent so the kernel stays free of subsystem wiring.
 type CognitiveRequest struct {
 	SessionID string
+	UserID    string
 	// EpisodeID, when set, is a deterministic idempotency key for the episode
 	// (e.g. the triggering heart event id). The kernel uses it as the episode id
 	// and skips execution if an outcome already exists for it, so a re-delivered
@@ -58,10 +46,6 @@ type CognitiveRequest struct {
 	Trigger         string
 	Persona         string
 	Rules           string
-	// Memories is the legacy preformatted fallback retained for direct kernel
-	// callers. Runtime agents pass structured RecalledMemories instead.
-	Memories         string
-	RecalledMemories []RecalledMemory
 	// MemoryTokenBudget caps the estimated tokens used by the Relevant Memories
 	// prompt section. Zero uses DefaultMemoryContextTokenBudget.
 	MemoryTokenBudget int

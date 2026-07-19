@@ -15,13 +15,10 @@ const (
 	// charged to this budget.
 	DefaultContextTokenBudget = 1200
 	defaultContextLimit       = 8
-	recallRRFConstant         = 60.0
 )
 
-// RecallCandidate is a normalized memory supplied by a transitional external
-// source. The canonical World store and the legacy Cortex both become ranked
-// candidates inside ContextAssembler; callers no longer choose one source by
-// checking which returned a non-empty result first.
+// RecallCandidate is one normalized item returned by the canonical World
+// retrieval pipeline.
 type RecallCandidate struct {
 	Source string
 	ID     string
@@ -35,12 +32,15 @@ type RecallCandidate struct {
 // QueryText should be the actual trigger/user text; Goal supplements it for
 // autonomous episodes whose trigger is only an event name.
 type RecallRequest struct {
-	QueryText   string
-	Goal        string
-	Kinds       []string
-	Legacy      []RecallCandidate
-	Limit       int
-	TokenBudget int
+	QueryText     string
+	Goal          string
+	Kinds         []string
+	Scopes        []MemoryScope
+	UserID        string
+	SessionID     string
+	IncludeSecret bool
+	Limit         int
+	TokenBudget   int
 }
 
 // RecallTrace exposes the decisions needed to diagnose retrieval quality
@@ -48,9 +48,12 @@ type RecallRequest struct {
 type RecallTrace struct {
 	Query            string
 	WorldCandidates  int
-	LegacyCandidates int
+	Sources          map[string]int
 	Selected         int
 	Dropped          int
+	DroppedDuplicate int
+	DroppedBudget    int
+	Retrieval        RetrievalTrace
 }
 
 // ContextPack is the token-bounded memory section and its structured trace.
@@ -74,11 +77,9 @@ func NewContextAssembler(store *Store) *ContextAssembler {
 	return &ContextAssembler{store: store}
 }
 
-// AssembleContext retrieves canonical World candidates, fuses transitional
-// legacy candidates by reciprocal rank, removes content duplicates, and packs
-// the result under an estimated token budget. A World retrieval error is
-// returned together with any usable legacy ContextPack so callers can degrade
-// gracefully while still making the failure observable.
+// AssembleContext retrieves canonical World candidates, removes cross-aggregate
+// content duplicates, and packs the result under an estimated token budget.
+// Partial retrieval results are returned with any degraded-source error.
 func (a *ContextAssembler) AssembleContext(ctx context.Context, req RecallRequest) (ContextPack, error) {
 	limit := req.Limit
 	if limit <= 0 {
@@ -89,7 +90,7 @@ func (a *ContextAssembler) AssembleContext(ctx context.Context, req RecallReques
 		budget = DefaultContextTokenBudget
 	}
 	query := buildRecallQuery(req.QueryText, req.Goal)
-	trace := RecallTrace{Query: query, LegacyCandidates: len(req.Legacy)}
+	trace := RecallTrace{Query: query, Sources: make(map[string]int)}
 
 	var (
 		worldCandidates []RecallCandidate
@@ -98,29 +99,36 @@ func (a *ContextAssembler) AssembleContext(ctx context.Context, req RecallReques
 	if a == nil || a.store == nil {
 		retrieveErr = fmt.Errorf("world context retrieval: store unavailable")
 	} else {
-		hits, err := a.store.Retrieve(ctx, Query{Text: query, Kinds: req.Kinds, Limit: limit * 3})
+		hits, retrievalTrace, err := a.store.RetrieveWithTrace(ctx, Query{
+			Text: query, Kinds: req.Kinds, Scopes: req.Scopes,
+			UserID: req.UserID, SessionID: req.SessionID,
+			IncludeSecret: req.IncludeSecret, Limit: limit * 3,
+		})
+		trace.Retrieval = retrievalTrace
 		if err != nil {
 			retrieveErr = fmt.Errorf("world context retrieval: %w", err)
-		} else {
-			worldCandidates = make([]RecallCandidate, 0, len(hits))
-			for _, hit := range hits {
-				worldCandidates = append(worldCandidates, RecallCandidate{
-					Source: "world/" + hit.Source,
-					ID:     hit.ID,
-					Kind:   hit.Kind,
-					Title:  hit.Title,
-					Text:   hit.Text,
-					Score:  hit.Score,
-				})
-			}
+		}
+		worldCandidates = make([]RecallCandidate, 0, len(hits))
+		for _, hit := range hits {
+			worldCandidates = append(worldCandidates, RecallCandidate{
+				Source: "world/" + hit.Source,
+				ID:     hit.ID,
+				Kind:   hit.Kind,
+				Title:  hit.Title,
+				Text:   hit.Text,
+				Score:  hit.Score,
+			})
+			trace.Sources[hit.Source]++
 		}
 	}
 	trace.WorldCandidates = len(worldCandidates)
 
-	ranked := fuseRecallCandidates(worldCandidates, req.Legacy)
+	ranked := dedupeRecallCandidates(worldCandidates)
 	text, selected, estimated := packRecallCandidates(ranked, limit, budget)
 	trace.Selected = len(selected)
-	trace.Dropped = trace.WorldCandidates + trace.LegacyCandidates - trace.Selected
+	trace.DroppedDuplicate = len(worldCandidates) - len(ranked)
+	trace.DroppedBudget = len(ranked) - len(selected)
+	trace.Dropped = trace.DroppedDuplicate + trace.DroppedBudget
 	return ContextPack{
 		Text:            text,
 		Query:           query,
@@ -142,52 +150,33 @@ func buildRecallQuery(queryText, goal string) string {
 	return queryText + "\n" + goal
 }
 
-type scoredRecallCandidate struct {
-	RecallCandidate
-	fusedScore float64
-}
-
-func fuseRecallCandidates(worldCandidates, legacyCandidates []RecallCandidate) []RecallCandidate {
-	all := make([]scoredRecallCandidate, 0, len(worldCandidates)+len(legacyCandidates))
-	appendRanked := func(candidates []RecallCandidate, sourceWeight float64, defaultSource string) {
-		candidates = append([]RecallCandidate(nil), candidates...)
-		sort.SliceStable(candidates, func(i, j int) bool {
-			return candidates[i].Score > candidates[j].Score
-		})
-		for rank, candidate := range candidates {
-			candidate.Source = compactLine(candidate.Source)
-			if candidate.Source == "" {
-				candidate.Source = defaultSource
-			}
-			candidate.Title = compactLine(candidate.Title)
-			candidate.Text = compactLine(candidate.Text)
-			if candidate.Title == "" && candidate.Text == "" {
-				continue
-			}
-			all = append(all, scoredRecallCandidate{
-				RecallCandidate: candidate,
-				fusedScore:      sourceWeight / (recallRRFConstant + float64(rank+1)),
-			})
+func dedupeRecallCandidates(candidates []RecallCandidate) []RecallCandidate {
+	all := append([]RecallCandidate(nil), candidates...)
+	for i := range all {
+		all[i].Source = compactLine(all[i].Source)
+		if all[i].Source == "" {
+			all[i].Source = "world"
 		}
+		all[i].Title = compactLine(all[i].Title)
+		all[i].Text = compactLine(all[i].Text)
 	}
-	appendRanked(worldCandidates, 1, "world")
-	appendRanked(legacyCandidates, 0.95, "legacy")
-
 	sort.SliceStable(all, func(i, j int) bool {
-		if all[i].fusedScore != all[j].fusedScore {
-			return all[i].fusedScore > all[j].fusedScore
+		if all[i].Score != all[j].Score {
+			return all[i].Score > all[j].Score
 		}
 		if all[i].Source != all[j].Source {
 			return all[i].Source < all[j].Source
 		}
 		return all[i].ID < all[j].ID
 	})
-
-	deduped := make([]scoredRecallCandidate, 0, len(all))
+	deduped := make([]RecallCandidate, 0, len(all))
 	for _, candidate := range all {
+		if candidate.Title == "" && candidate.Text == "" {
+			continue
+		}
 		duplicate := -1
 		for i := range deduped {
-			if recallContentSimilarity(candidate.RecallCandidate, deduped[i].RecallCandidate) >= 0.82 {
+			if recallContentSimilarity(candidate, deduped[i]) >= 0.82 {
 				duplicate = i
 				break
 			}
@@ -197,17 +186,18 @@ func fuseRecallCandidates(worldCandidates, legacyCandidates []RecallCandidate) [
 			continue
 		}
 		existing := &deduped[duplicate]
-		existing.fusedScore += candidate.fusedScore
-		if recallContentLength(candidate.RecallCandidate) > recallContentLength(existing.RecallCandidate) {
-			score := existing.fusedScore
+		if recallContentLength(candidate) > recallContentLength(*existing) {
+			score := existing.Score
 			*existing = candidate
-			existing.fusedScore = score
+			if score > existing.Score {
+				existing.Score = score
+			}
 		}
 	}
 
 	sort.SliceStable(deduped, func(i, j int) bool {
-		if deduped[i].fusedScore != deduped[j].fusedScore {
-			return deduped[i].fusedScore > deduped[j].fusedScore
+		if deduped[i].Score != deduped[j].Score {
+			return deduped[i].Score > deduped[j].Score
 		}
 		if deduped[i].Source != deduped[j].Source {
 			return deduped[i].Source < deduped[j].Source
@@ -215,12 +205,7 @@ func fuseRecallCandidates(worldCandidates, legacyCandidates []RecallCandidate) [
 		return deduped[i].ID < deduped[j].ID
 	})
 
-	result := make([]RecallCandidate, len(deduped))
-	for i, candidate := range deduped {
-		candidate.Score = candidate.fusedScore
-		result[i] = candidate.RecallCandidate
-	}
-	return result
+	return deduped
 }
 
 func recallContentSimilarity(a, b RecallCandidate) float64 {

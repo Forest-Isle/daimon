@@ -15,7 +15,7 @@ type Job interface {
     Run(ctx context.Context) (string, error)  // 返回人读摘要；error 隔离不传播
 }
 
-type Summarizer interface {  // = memory.Completer 形状，gateway provider adapter 直接满足
+type Summarizer interface {  // gateway provider adapter 直接满足
     Complete(ctx, systemPrompt, userMessage string) (string, error)
 }
 
@@ -35,10 +35,11 @@ gateway 在 `New()` 里按序注册（`gateway.go:145-180`，+ heart 启用时�
 
 | 作业 | 做什么 | 依赖 |
 |---|---|---|
-| `DigestJob` | 重算代理自摘要（`fact.upsert`，稳定 id `fact_sleep_digest`，每 cycle 替换）→ identity digest | world + summarizer |
+| `EmbedJob` | 按最旧优先批量补齐 memories + journal 向量；model/dimension 变化自动重建 | world + embedding provider |
+| `DigestJob` | 按精确 owner partition 重算 autobiographical 自摘要（稳定 id，原位更新），通过 canonical memory 召回 | world + summarizer |
 | `DriftJob` | 检测 active 价值被近期活动矛盾 → `MarkDrifting` 撤销自治（[07-values.md](07-values.md)）| values + world + summarizer |
 | `RollupJob` | 折叠旧 journal（保留近期窗口 raw，折叠 ≥3 更老批次）→ 非破坏性 `rollup` 条目 | world + summarizer |
-| `ReconcileJob` | 记忆和解：检测矛盾/重复 fact，supersede 陈旧者（保留规范事实，从检索移除 + correction 审计）| world + summarizer |
+| `ReconcileJob` | 按 owner partition 和解 semantic memories：检测矛盾/重复，软 supersede 陈旧者并追加 correction 审计 | world + summarizer |
 | `DistillJob` | 扫 journal 重复 ≥3 次且全 verified 的情节模式 → append-only `"distill candidate: "` decision（**仅检测，不生成/转正技能**）| world + summarizer |
 | `PromoteJob` | 候选 → 生成惰性 `SKILL.md` 草稿入 `skills-staging`（窗口无关 SQL）| world + summarizer + fileDraftSink |
 | `ProposalsJob` | 扫 72h 内 commitments → 生成预期提案队列（[10-proposals.md](10-proposals.md)）| commitmentSource + proposalsSink + summarizer + now |
@@ -73,7 +74,7 @@ sleep 原仅 `/sleep` 按需同步。自治调度（镜像 daily-brief/selfops t
 
 ## 数据
 
-读写 world（journal/commitments/facts）；写 proposals（迁移 033）；写 `rules.yaml`（文件）；写 `skills-staging`（文件）。
+读写 world（memories/journal/commitments）；写 proposals（迁移 033）；写 `rules.yaml`（文件）；写 `skills-staging`（文件）。
 
 ## 跨包接缝
 
@@ -93,6 +94,6 @@ sleep 原仅 `/sleep` 按需同步。自治调度（镜像 daily-brief/selfops t
 | 蒸馏不自动转正 | 宪法 4 + §706 墙 | 自治执行技能需行为 canary，懒加载无法行为验证 → 人签 |
 | 确定性（时钟外注入）| 可回放 | jobs 可测、可金丝雀回放 |
 
-蓝图验收：和解后矛盾事实检索只返回新条目；连续 4 周蒸馏出 ≥1 转正技能且其后该模式零认知调用；sleep 作业全程不阻塞事件处理（独立 goroutine + 低优先级）。
+蓝图验收：和解后矛盾记忆的 active 检索只返回 canonical 条目，历史仍可审计；连续 4 周蒸馏出 ≥1 转正技能且其后该模式零认知调用；sleep 作业全程不阻塞事件处理（独立 goroutine + 低优先级）。
 
 下一篇：[10-proposals.md](10-proposals.md) — 预期引擎。

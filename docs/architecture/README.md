@@ -7,7 +7,7 @@
 
 Daimon 是一个 **主权个人代理（sovereign personal agent）**：一个常驻后台、事件驱动、跑得越久越便宜、问得越来越少、被托付得越来越多的 daemon。它由一个 coding-agent runtime 重铸而来，核心命题是 **「铁打的爪，流水的脑」**——传记 / 信任 / 技能 / 价值观是不死的部分（the agent），模型是会换的认知引擎（the mind）。
 
-规模：33 个 `internal` 包，约 72k 行 Go，41 个数据库迁移。主二进制 `cmd/daimon`。
+规模：38 个 `internal` 包，约 82k 行 Go，39 个数据库迁移（最新编号 045）。主二进制 `cmd/daimon`。
 
 ## 文档地图
 
@@ -35,9 +35,9 @@ Daimon 是一个 **主权个人代理（sovereign personal agent）**：一个�
 | [15-tools.md](15-tools.md) | `tool` 工具层：注册表、拦截链、内置工具、沙箱后端 |
 | [16-channels-agent.md](16-channels-agent.md) | `channel` + `agent` 运行时：渠道、认知内核集成、子代理 |
 | [17-skills-workflow.md](17-skills-workflow.md) | `skill` + `workflow` 反射执行底座、蒸馏输出端 |
-| [18-supporting.md](18-supporting.md) | 支撑包：config / feature / hook / mcp / session / memory / vcs / 等 |
+| [18-supporting.md](18-supporting.md) | 支撑包：config / embedding / feature / hook / mcp / session / vcs / 等 |
 | **参考** | |
-| [19-data-layer.md](19-data-layer.md) | 数据层：SQLite 全表 schema、41 迁移逐条、`~/.daimon` 磁盘布局 |
+| [19-data-layer.md](19-data-layer.md) | 数据层：SQLite 全表 schema、39 个迁移文件、`~/.daimon` 磁盘布局 |
 | [20-security-governance.md](20-security-governance.md) | 安全与治理（横切）：可逆性分域、路径围栏、信任、审批、审计 |
 | [21-cli-reference.md](21-cli-reference.md) | CLI 参考：`daimon` 全部子命令 |
 | [22-glossary.md](22-glossary.md) | 术语表、北极星指标、设计不变量速查 |

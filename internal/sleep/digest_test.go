@@ -19,6 +19,13 @@ type stubSummarizer struct {
 	gotInput string
 }
 
+type recordingDigestSummarizer struct{ inputs []string }
+
+func (s *recordingDigestSummarizer) Complete(_ context.Context, _, input string) (string, error) {
+	s.inputs = append(s.inputs, input)
+	return "partition digest", nil
+}
+
 func (s *stubSummarizer) Complete(_ context.Context, _, userMessage string) (string, error) {
 	s.gotInput = userMessage
 	return s.out, s.err
@@ -34,7 +41,7 @@ func openWorldStore(t *testing.T) *world.Store {
 	return world.NewStore(db.DB)
 }
 
-func TestDigestJobWritesRetrievableFact(t *testing.T) {
+func TestDigestJobWritesRetrievableCanonicalMemory(t *testing.T) {
 	ws := openWorldStore(t)
 	ctx := context.Background()
 	if err := ws.AppendJournal(ctx, world.JournalEntry{ID: "j1", Kind: "decision", Summary: "chose SQLite for storage"}); err != nil {
@@ -55,19 +62,19 @@ func TestDigestJobWritesRetrievableFact(t *testing.T) {
 		t.Fatalf("journal entry not fed to summarizer:\n%s", sum.gotInput)
 	}
 
-	// The digest must be persisted as a retrievable fact.
+	// The digest must be persisted as a retrievable canonical memory.
 	hits, err := ws.Retrieve(ctx, world.Query{Text: "storage"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	found := false
 	for _, h := range hits {
-		if h.ID == digestFactID && h.Kind == "fact" {
+		if h.ID == digestMemoryID && h.Source == "memory" && h.Kind == string(world.MemoryAutobiographical) {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("self-digest fact not retrievable: %+v", hits)
+		t.Fatalf("self-digest memory not retrievable: %+v", hits)
 	}
 }
 
@@ -86,21 +93,20 @@ func TestDigestJobReplacesPriorDigest(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Only one digest fact should exist (fact.upsert replaces by id).
-	entries, err := ws.ListJournal(ctx, "", 100)
+	entries, err := ws.ListMemories(ctx, world.MemoryQuery{AllOwners: true, IncludeHistorical: true, Limit: 100})
 	if err != nil {
 		t.Fatal(err)
 	}
 	count := 0
 	var detail string
 	for _, e := range entries {
-		if e.ID == digestFactID {
+		if e.ID == digestMemoryID {
 			count++
-			detail = e.Detail
+			detail = e.Content
 		}
 	}
 	if count != 1 {
-		t.Fatalf("expected 1 digest fact after replace, got %d", count)
+		t.Fatalf("expected 1 digest memory after replace, got %d", count)
 	}
 	if detail != "second digest" {
 		t.Fatalf("digest not replaced with latest, got %q", detail)
@@ -123,6 +129,22 @@ func TestDigestJobEmptyWorldSkips(t *testing.T) {
 	}
 }
 
+func TestDigestJobWithOnlyPriorDigestSkipsWithoutBlamingSummarizer(t *testing.T) {
+	ws := openWorldStore(t)
+	ctx := context.Background()
+	if err := ws.PutSystemMemory(ctx, world.MemoryRecord{
+		ID: digestMemoryID, Kind: world.MemoryAutobiographical,
+		Scope: world.MemoryScopeGlobal, Content: "prior digest", Source: "sleep_digest",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sum := &stubSummarizer{out: "should not be called"}
+	msg, err := NewDigestJob(ws, sum).Run(ctx)
+	if err != nil || msg != "nothing new to digest" || sum.gotInput != "" {
+		t.Fatalf("msg=%q input=%q err=%v", msg, sum.gotInput, err)
+	}
+}
+
 func TestDigestJobSummarizerErrorPropagates(t *testing.T) {
 	ws := openWorldStore(t)
 	ctx := context.Background()
@@ -132,5 +154,43 @@ func TestDigestJobSummarizerErrorPropagates(t *testing.T) {
 	job := NewDigestJob(ws, &stubSummarizer{err: errors.New("llm down")})
 	if _, err := job.Run(ctx); err == nil {
 		t.Fatal("summarizer error should propagate")
+	}
+}
+
+func TestDigestJobNeverCombinesOwnerPartitions(t *testing.T) {
+	ws := openWorldStore(t)
+	ctx := context.Background()
+	for _, record := range []world.MemoryRecord{
+		{ID: "u1-fact", Scope: world.MemoryScopeUser, UserID: "u1", Content: "ALPHA_OWNER_ONLY"},
+		{ID: "u2-fact", Scope: world.MemoryScopeUser, UserID: "u2", Content: "BETA_OWNER_ONLY"},
+	} {
+		if _, _, err := ws.Remember(ctx, record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	summarizer := &recordingDigestSummarizer{}
+	if _, err := NewDigestJob(ws, summarizer).Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(summarizer.inputs) != 2 {
+		t.Fatalf("digest calls=%d inputs=%v", len(summarizer.inputs), summarizer.inputs)
+	}
+	for _, input := range summarizer.inputs {
+		if strings.Contains(input, "ALPHA_OWNER_ONLY") && strings.Contains(input, "BETA_OWNER_ONLY") {
+			t.Fatalf("owners combined in one digest prompt: %s", input)
+		}
+	}
+	records, err := ws.ListMemories(ctx, world.MemoryQuery{AllOwners: true, Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digestOwners := map[string]bool{}
+	for _, record := range records {
+		if record.Source == "sleep_digest" {
+			digestOwners[record.UserID] = true
+		}
+	}
+	if !digestOwners["u1"] || !digestOwners["u2"] || len(digestOwners) != 2 {
+		t.Fatalf("digest owners=%v records=%+v", digestOwners, records)
 	}
 }

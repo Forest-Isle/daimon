@@ -22,6 +22,31 @@ func (s *stubEmbedder) Embed(_ context.Context, text string) ([]float32, error) 
 	return []float32{1, float32(len(text))}, nil
 }
 
+func (*stubEmbedder) Model() string   { return "stub-v1" }
+func (*stubEmbedder) Dimensions() int { return 2 }
+
+type batchStubEmbedder struct {
+	individualCalls int
+	batchCalls      int
+}
+
+func (s *batchStubEmbedder) Embed(context.Context, string) ([]float32, error) {
+	s.individualCalls++
+	return []float32{1, 1}, nil
+}
+
+func (s *batchStubEmbedder) EmbedBatch(_ context.Context, texts []string) ([][]float32, error) {
+	s.batchCalls++
+	vectors := make([][]float32, len(texts))
+	for i := range vectors {
+		vectors[i] = []float32{1, float32(i + 1)}
+	}
+	return vectors, nil
+}
+
+func (*batchStubEmbedder) Model() string   { return "batch-v1" }
+func (*batchStubEmbedder) Dimensions() int { return 2 }
+
 func TestEmbedJobRun(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {
@@ -34,13 +59,13 @@ func TestEmbedJobRun(t *testing.T) {
 		{
 			name:         "embeds pending rows",
 			embedder:     &stubEmbedder{},
-			wantSummary:  "embedded 3 journal entries",
+			wantSummary:  "embedded 2 journal and 1 memory records",
 			wantEmbedded: []string{"j1", "j2", "j3"},
 		},
 		{
 			name:         "skips failed rows and continues",
 			embedder:     &stubEmbedder{errFor: "bad"},
-			wantSummary:  "embedded 2 journal entries",
+			wantSummary:  "embedded 1 journal and 1 memory records",
 			wantMissing:  []string{"j2"},
 			wantEmbedded: []string{"j1", "j3"},
 		},
@@ -67,8 +92,8 @@ func TestEmbedJobRun(t *testing.T) {
 				t.Fatalf("summary = %q, want %q", summary, tc.wantSummary)
 			}
 
-			assertEmbeddingState(t, ws, tc.wantEmbedded, true)
-			assertEmbeddingState(t, ws, tc.wantMissing, false)
+			assertEmbeddingState(t, ws, tc.embedder, tc.wantEmbedded, true)
+			assertEmbeddingState(t, ws, tc.embedder, tc.wantMissing, false)
 		})
 	}
 }
@@ -87,18 +112,38 @@ func TestEmbedJobNilEmbedderNoop(t *testing.T) {
 	if summary != "semantic embedding disabled" {
 		t.Fatalf("summary = %q", summary)
 	}
-	assertEmbeddingState(t, ws, []string{"j1"}, false)
+	assertEmbeddingState(t, ws, &stubEmbedder{}, []string{"j1"}, false)
 }
 
-func assertEmbeddingState(t *testing.T, ws *world.Store, ids []string, wantPresent bool) {
+func TestEmbedJobUsesProviderBatchCapability(t *testing.T) {
+	ws := openWorldStore(t)
+	ctx := context.Background()
+	for _, entry := range []world.JournalEntry{
+		{ID: "j1", Kind: "decision", Summary: "first"},
+		{ID: "j2", Kind: "outcome", Summary: "second"},
+	} {
+		if err := ws.AppendJournal(ctx, entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	embedder := &batchStubEmbedder{}
+	if _, err := NewEmbedJob(ws, embedder).Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if embedder.batchCalls != 1 || embedder.individualCalls != 0 {
+		t.Fatalf("batch=%d individual=%d", embedder.batchCalls, embedder.individualCalls)
+	}
+}
+
+func assertEmbeddingState(t *testing.T, ws *world.Store, embedder *stubEmbedder, ids []string, wantPresent bool) {
 	t.Helper()
-	pending, err := ws.ListJournalWithoutEmbedding(context.Background(), 100)
+	pending, err := ws.ListPendingEmbeddings(context.Background(), embedder.Model(), embedder.Dimensions(), 100)
 	if err != nil {
-		t.Fatalf("ListJournalWithoutEmbedding() error = %v", err)
+		t.Fatalf("ListPendingEmbeddings() error = %v", err)
 	}
 	pendingByID := make(map[string]bool, len(pending))
-	for _, entry := range pending {
-		pendingByID[entry.ID] = true
+	for _, target := range pending {
+		pendingByID[target.ID] = true
 	}
 	for _, id := range ids {
 		gotPresent := !pendingByID[id]

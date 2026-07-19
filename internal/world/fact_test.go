@@ -5,8 +5,8 @@ import (
 	"testing"
 )
 
-// TestFactUpsert_AppendAndRetrieve verifies a fact.upsert mutation lands a
-// kind=fact journal row that is immediately retrievable via FTS (trigger sync).
+// TestFactUpsert_AppendAndRetrieve verifies the compatibility mutation lands in
+// canonical memory while retaining the external kind=fact retrieval contract.
 func TestFactUpsert_AppendAndRetrieve(t *testing.T) {
 	db := openWorldTestDB(t)
 	s := NewStore(db.DB)
@@ -45,13 +45,13 @@ func TestFactUpsert_ReplaceByID(t *testing.T) {
 		}
 	}
 
-	// Only one journal row should exist for the id.
+	// Only one canonical memory row should exist for the id; journal is audit-only.
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM journal WHERE id = 'fact_indent'`).Scan(&count); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memories WHERE id = 'fact_indent'`).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
 	if count != 1 {
-		t.Fatalf("expected 1 journal row after replace, got %d", count)
+		t.Fatalf("expected 1 canonical memory after replace, got %d", count)
 	}
 
 	// The stale value must not be in FTS; the new value must be.
@@ -89,11 +89,11 @@ func TestFactUpsert_ForcesFactKind(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	var kind string
-	if err := s.db.QueryRowContext(ctx, `SELECT kind FROM journal WHERE id = 'f1'`).Scan(&kind); err != nil {
+	var kind, source string
+	if err := s.db.QueryRowContext(ctx, `SELECT kind, source FROM memories WHERE id = 'f1'`).Scan(&kind, &source); err != nil {
 		t.Fatal(err)
 	}
-	if kind != "fact" {
-		t.Fatalf("fact.upsert kind = %q, want fact", kind)
+	if kind != string(MemorySemantic) || source != "fact_compat" {
+		t.Fatalf("fact.upsert canonical kind/source = %q/%q", kind, source)
 	}
 }

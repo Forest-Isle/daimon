@@ -6,16 +6,15 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/Forest-Isle/daimon/internal/channel"
 	"github.com/Forest-Isle/daimon/internal/hook"
-	"github.com/Forest-Isle/daimon/internal/memory"
 	"github.com/Forest-Isle/daimon/internal/mind"
 	"github.com/Forest-Isle/daimon/internal/session"
 	"github.com/Forest-Isle/daimon/internal/tool"
+	"github.com/Forest-Isle/daimon/internal/world"
 )
 
 // ApprovalFunc is called when a tool requires user approval.
@@ -40,7 +39,7 @@ func AgentFromContext(ctx context.Context) *Agent {
 // are implemented as LoopStrategy implementations.
 //
 // deps is a pointer so the gateway can wire subsystems (ContextManager,
-// MemoryStore) after agent construction — the agent
+// canonical World memory) after agent construction — the agent
 // reads from the pointer on every access, so late-bound dependencies are
 // immediately visible without a by-value copy staleness problem.
 type Agent struct {
@@ -118,6 +117,7 @@ func (a *Agent) HandleMessage(ctx context.Context, ch channel.Channel, msg chann
 	if err != nil {
 		return fmt.Errorf("get session: %w", err)
 	}
+	ctx = world.WithMemoryOwner(ctx, world.MemoryOwner{UserID: msg.UserID, SessionID: sess.ID})
 
 	start := time.Now()
 	a.eventBus.Publish(SessionStarted{SessionID: sess.ID, Channel: msg.Channel})
@@ -153,24 +153,6 @@ func (a *Agent) HandleMessage(ctx context.Context, ch channel.Channel, msg chann
 		err = a.strategy.Execute(ctx, a, ch, msg, sess, frame)
 	}
 
-	// Save user message to memory
-	if a.deps.Memory.Store != nil {
-		if saveErr := a.deps.Memory.Store.Save(ctx, memory.Entry{
-			ID:        fmt.Sprintf("conv_%d", time.Now().UnixNano()),
-			Scope:     memory.ScopeSession,
-			SessionID: sess.ID,
-			Content:   msg.Text,
-			Metadata:  map[string]string{"role": "user", "channel": msg.Channel},
-			CreatedAt: time.Now(),
-		}); saveErr != nil {
-			slog.Warn("failed to save memory", "err", saveErr)
-		}
-	}
-
-	if err == nil {
-		a.recordVerifiedStrategy(ctx, sess, msg)
-	}
-
 	// Persist
 	if err := a.deps.Core.Sessions.Persist(ctx, sess); err != nil {
 		slog.Error("failed to persist session", "err", err)
@@ -181,7 +163,8 @@ func (a *Agent) HandleMessage(ctx context.Context, ch channel.Channel, msg chann
 }
 
 // runKernel routes one turn through the cognitive kernel, reusing the agent's
-// tool pipeline, memory retrieval, and session. Chat falls back to the legacy
+// tool pipeline and session. The kernel assembles canonical World memory once
+// while composing its prompt. Chat falls back to the legacy
 // loop only when agent.kernel_fallback_enabled is explicitly true; otherwise a
 // kernel failure is surfaced without re-running outside episode governance.
 func (a *Agent) runKernel(ctx context.Context, ch channel.Channel, sess *session.Session, msg channel.InboundMessage, priorTranscript []mind.CompletionMessage) (bool, error) {
@@ -191,13 +174,9 @@ func (a *Agent) runKernel(ctx context.Context, ch channel.Channel, sess *session
 	if SubagentContextFromCtx(ctx) != nil {
 		activityClass = "subagent"
 	}
-	recalled, recallErr := a.recallEpisodeMemories(ctx, msg.Text, sess.ID, msg.UserID)
-	if recallErr != nil {
-		slog.Warn("agent: legacy memory recall failed", "session", sess.ID, "err", recallErr)
-	}
-
 	req := CognitiveRequest{
 		SessionID: sess.ID,
+		UserID:    msg.UserID,
 		// A sub-agent episode runs inside its spawning episode's tool dispatch, which
 		// installed that parent's id in ctx (EpisodeIDToCtx). Recording it links the
 		// child episode to its parent (§4.3); top-level chat/heart episodes read "".
@@ -206,7 +185,6 @@ func (a *Agent) runKernel(ctx context.Context, ch channel.Channel, sess *session
 		Trigger:           msg.Text,
 		Persona:           a.deps.Core.Cfg.Personality,
 		Rules:             a.deps.Core.Cfg.PersistentRules,
-		RecalledMemories:  recalled,
 		MemoryTokenBudget: a.deps.Memory.ContextTokenBudget,
 		Model:             a.deps.Core.LLMCfg.Model,
 		Provider:          a.deps.Core.LLMCfg.Provider,
@@ -308,12 +286,8 @@ func (a *Agent) RunInternalEpisode(ctx context.Context, idempotencyKey, goal, tr
 	if err != nil {
 		return CognitiveOutcome{}, fmt.Errorf("get internal session: %w", err)
 	}
+	ctx = world.WithMemoryOwner(ctx, world.MemoryOwner{SessionID: sess.ID})
 	target := channel.MessageTarget{Channel: "internal", ChannelID: channelID}
-	recalled, recallErr := a.recallEpisodeMemories(ctx, trigger+"\n"+goal, sess.ID, "")
-	if recallErr != nil {
-		slog.Warn("agent: legacy memory recall failed", "session", sess.ID, "err", recallErr)
-	}
-
 	start := time.Now()
 	a.eventBus.Publish(SessionStarted{SessionID: sess.ID, Channel: "internal"})
 
@@ -324,7 +298,6 @@ func (a *Agent) RunInternalEpisode(ctx context.Context, idempotencyKey, goal, tr
 		Trigger:           trigger,
 		Persona:           a.deps.Core.Cfg.Personality,
 		Rules:             a.deps.Core.Cfg.PersistentRules,
-		RecalledMemories:  recalled,
 		MemoryTokenBudget: a.deps.Memory.ContextTokenBudget,
 		Model:             a.deps.Core.LLMCfg.Model,
 		Provider:          a.deps.Core.LLMCfg.Provider,
@@ -543,37 +516,4 @@ func replayToolResultJSON(result *tool.ToolResult, err error) json.RawMessage {
 		return replayMarshalJSON(tool.ToolResult{})
 	}
 	return replayMarshalJSON(result)
-}
-
-func (a *Agent) recordVerifiedStrategy(ctx context.Context, sess *session.Session, msg channel.InboundMessage) {
-	if a == nil || sess == nil || sess.GetMetadata("verified_tool_success") != "true" {
-		return
-	}
-	if a.deps.Memory.Cortex == nil || a.deps.Memory.Cortex.GetProcedural() == nil {
-		return
-	}
-	tools := toolSequenceFromHistory(sess.History())
-	if len(tools) == 0 {
-		return
-	}
-	hints := []string{
-		"channel=" + msg.Channel,
-	}
-	if plan := strings.TrimSpace(sess.GetMetadata("plan")); plan != "" {
-		hints = append(hints, "active_plan="+plan)
-	}
-	if err := a.deps.Memory.Cortex.GetProcedural().RecordStrategy(ctx, msg.Text, tools, hints, true, sess.ID, msg.UserID); err != nil {
-		slog.Warn("agent: record procedural strategy failed", "err", err)
-	}
-}
-
-func toolSequenceFromHistory(history []session.Message) []string {
-	tools := make([]string, 0)
-	for _, m := range history {
-		if m.Role != "tool_use" || m.ToolName == "" {
-			continue
-		}
-		tools = append(tools, m.ToolName)
-	}
-	return tools
 }

@@ -195,6 +195,7 @@ func (r *Runner) Execute(ctx context.Context, req agent.CognitiveRequest) (resul
 	actions := &tool.ActionVerification{}
 	ctx = tool.WithActionCollector(ctx, actions)
 	ctx = tool.WithWorldMutationBuffer(ctx, &tool.WorldMutationBuffer{})
+	ctx = world.WithMemoryOwner(ctx, world.MemoryOwner{UserID: req.UserID, SessionID: req.SessionID})
 
 	// Expose this episode's id to the work it dispatches: a sub-agent Spawn made
 	// from a tool call reads it (agent.EpisodeIDFromCtx) to link the child episode
@@ -332,7 +333,13 @@ func (r *Runner) close(ctx context.Context, req agent.CognitiveRequest, episodeI
 	}
 
 	if r.world != nil {
-		if err := r.world.ApplyOutcome(ctx, episodeID, out.WorldWrites, out.Summary, world.OutcomeMeta{Salvaged: out.Salvaged, AutoClosed: out.AutoClosed, ToolFailures: toolFailures, UnverifiedActions: unverifiedActions, ParentEpisodeID: req.ParentEpisodeID, ValueCreatedUSD: out.ValueCreatedUSD}); err != nil {
+		meta := episodeOutcomeMeta(req)
+		meta.Salvaged = out.Salvaged
+		meta.AutoClosed = out.AutoClosed
+		meta.ToolFailures = toolFailures
+		meta.UnverifiedActions = unverifiedActions
+		meta.ValueCreatedUSD = out.ValueCreatedUSD
+		if err := r.world.ApplyOutcome(ctx, episodeID, out.WorldWrites, out.Summary, meta); err != nil {
 			// Invariant #3 (交账强制): a malformed WorldWrite must not roll back the
 			// episode's journal trace along with it. failEpisode re-applies the
 			// outcome with no writes (idempotent), so the summary still lands and the
@@ -468,12 +475,23 @@ func (r *Runner) failEpisode(ctx context.Context, req agent.CognitiveRequest, ep
 		// marker (world.ClassifyOutcome → OutcomeFailed); leave meta empty rather than
 		// ascribe tool failures, since it failed for a framework reason
 		// (stream/panic/world write).
-		if err := r.world.ApplyOutcome(ctx, episodeID, nil, summary, world.OutcomeMeta{ParentEpisodeID: req.ParentEpisodeID}); err != nil {
+		if err := r.world.ApplyOutcome(ctx, episodeID, nil, summary, episodeOutcomeMeta(req)); err != nil {
 			slog.Error("episode: record blocked outcome failed", "episode", episodeID, "err", err)
 		}
 	}
 	r.publishTurnClosed(req.SessionID, "")
 	return agent.CognitiveOutcome{Status: "failed", Summary: summary}
+}
+
+func episodeOutcomeMeta(req agent.CognitiveRequest) world.OutcomeMeta {
+	scope := world.MemoryScopeGlobal
+	if strings.TrimSpace(req.UserID) != "" {
+		scope = world.MemoryScopeUser
+	}
+	return world.OutcomeMeta{
+		ParentEpisodeID: req.ParentEpisodeID,
+		Scope:           scope, UserID: req.UserID, SessionID: req.SessionID,
+	}
 }
 
 func streamCompletion(ctx context.Context, p mind.Provider, req mind.CompletionRequest) (string, []mind.ToolUseBlock, string, mind.Usage, error) {
@@ -718,9 +736,16 @@ func episodeCloseToolDefinition() mind.ToolDefinition {
 					"items": map[string]any{
 						"type": "object",
 						"properties": map[string]any{
-							"op":     map[string]any{"type": "string", "enum": []string{"commitment.create", "commitment.update", "journal.append", "fact.upsert"}, "description": "Mutation op. Use fact.upsert to record a durable, retrievable fact (provide body.summary; optional body.id replaces a prior fact)."},
-							"target": map[string]any{"type": "string", "description": "Optional mutation target ID."},
-							"body":   map[string]any{"type": "object", "description": "Mutation body."},
+							"op": map[string]any{
+								"type":        "string",
+								"enum":        []string{"commitment.create", "commitment.update", "journal.append", "memory.remember", "memory.supersede", "memory.forget"},
+								"description": "Mutation op. Use memory.remember for durable knowledge, memory.supersede when replacing a known memory id, and memory.forget for explicit soft invalidation.",
+							},
+							"target": map[string]any{"type": "string", "description": "Target id for update, supersede, or forget."},
+							"body": map[string]any{
+								"type":        "object",
+								"description": "Mutation payload. Memory payloads use kind/scope/title/content/sensitivity/importance/confidence; owner ids are stamped by the runtime.",
+							},
 						},
 					},
 				},

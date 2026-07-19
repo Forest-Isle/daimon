@@ -4,36 +4,37 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/Forest-Isle/daimon/internal/world"
 )
 
 const (
-	reconcileFactLimit  = 200
-	reconcileMaxReason  = 500
-	reconcileMinToJudge = 2
+	reconcileMemoryLimit = 200
+	reconcileMaxReason   = 500
+	reconcileMinToJudge  = 2
 )
 
-const reconcileSystemPrompt = `You are the memory-reconciliation phase of a personal agent's sleep cycle. You are given the agent's durable FACTS (each with a stable id). Find groups of facts that DIRECTLY CONTRADICT each other or that are NEAR-DUPLICATES stating the same thing. For each such group choose ONE fact to KEEP as canonical (prefer the most recent and most specific/correct) and list the OTHER ids as superseded. Be conservative: only group facts that clearly conflict or duplicate — never facts that merely relate to the same topic or could both be true. A superseded fact is permanently removed from retrieval, so a false positive destroys real knowledge; when in doubt, leave facts alone. Respond with ONLY a JSON object of the form {"reconcile":[{"canonical_id":"<id to keep>","superseded_ids":["<id>","<id>"],"reason":"<one sentence>"}]} and nothing else. Return {"reconcile":[]} when nothing should be reconciled.`
+const reconcileSystemPrompt = `You are the memory-reconciliation phase of a personal agent's sleep cycle. You are given the agent's durable semantic memories (each with a stable id). Find groups that DIRECTLY CONTRADICT each other or are NEAR-DUPLICATES stating the same thing. For each such group choose ONE memory to KEEP as canonical (prefer the most recent and most specific/correct) and list the OTHER ids as superseded. Be conservative: only group memories that clearly conflict or duplicate — never memories that merely relate to the same topic or could both be true. A superseded memory disappears from active recall but remains in history; false positives still hide valid knowledge, so when in doubt leave memories alone. Respond with ONLY a JSON object of the form {"reconcile":[{"canonical_id":"<id to keep>","superseded_ids":["<id>","<id>"],"reason":"<one sentence>"}]} and nothing else. Return {"reconcile":[]} when nothing should be reconciled.`
 
-// ReconcileJob detects contradicting and duplicate durable facts and supersedes
-// the stale ones: the canonical fact stays, each superseded fact is deleted from
-// the world (and dropped from the retrieval index) and a correction journal entry
-// records the supersession for the audit trail. It only ever removes kind=fact
-// rows — outcomes/decisions/corrections are append-only audit and untouched.
+// ReconcileJob detects contradicting and duplicate semantic memories and
+// supersedes stale records. The canonical memory remains active; superseded
+// records leave active recall but remain queryable as history, while a correction
+// journal entry records the decision. Outcomes/decisions/corrections remain
+// append-only audit and are never reconciliation targets.
 //
-// This absorbs the contradiction half of the legacy memory/lifecycle reconciliation
-// (blueprint §4.8 reconcile) onto the world model, advancing invariant #1 (the
-// world is the single source of truth and stays internally consistent). It is
+// This implements the contradiction half of blueprint §4.8 reconciliation in
+// the canonical World model, advancing invariant #1 (the world is the single
+// source of truth and stays internally consistent). It is
 // fail-safe: an unparseable verdict or a hallucinated id is ignored rather than
-// destroying facts, and the job degrades to a no-op instead of aborting the cycle.
+// hiding valid memories, and the job degrades to a no-op instead of aborting the cycle.
 type ReconcileJob struct {
 	world      *world.Store
 	summarizer Summarizer
 }
 
-// NewReconcileJob builds the reconcile job over a world store (the fact source and
+// NewReconcileJob builds the reconcile job over a world store (the memory source and
 // supersession target) and an LLM summarizer (the contradiction/duplicate judge).
 func NewReconcileJob(w *world.Store, s Summarizer) *ReconcileJob {
 	return &ReconcileJob{world: w, summarizer: s}
@@ -46,93 +47,82 @@ func (j *ReconcileJob) Run(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("reconcile: world store and summarizer are required")
 	}
 
-	facts, err := j.world.ListFacts(ctx, reconcileFactLimit)
+	facts, err := j.world.ListMemories(ctx, world.MemoryQuery{
+		Kinds: []world.MemoryKind{world.MemorySemantic}, AllOwners: true,
+		Limit: reconcileMemoryLimit,
+	})
 	if err != nil {
 		return "", fmt.Errorf("reconcile: list facts: %w", err)
 	}
-	if len(facts) < reconcileMinToJudge {
+	partitions := partitionReconcileMemories(facts)
+	if len(partitions) == 0 {
 		return "nothing to reconcile", nil
 	}
-
-	content := buildReconcileInput(facts)
-	raw, err := j.summarizer.Complete(ctx, reconcileSystemPrompt, content)
-	if err != nil {
-		return "", fmt.Errorf("reconcile: judge: %w", err)
-	}
-	groups := parseReconcileVerdict(raw)
-	if len(groups) == 0 {
-		return "no contradictions found", nil
-	}
-
-	byID := factsByID(facts)
-	// Never delete a fact that any group chose as canonical: if the judge lists the
-	// same id as canonical in one group and superseded in another, keeping it wins
-	// (conservative — we do not destroy a fact we were told to keep).
-	keep := make(map[string]bool)
-	for _, g := range groups {
-		if cid := strings.TrimSpace(g.CanonicalID); cid != "" {
-			keep[cid] = true
-		}
-	}
-
-	done := make(map[string]bool)
 	superseded := 0
-	for _, g := range groups {
-		cid := strings.TrimSpace(g.CanonicalID)
-		if _, ok := byID[cid]; cid == "" || !ok {
-			continue // canonical must be a real fact, else the group is meaningless
+	for _, partition := range partitions {
+		raw, err := j.summarizer.Complete(ctx, reconcileSystemPrompt, buildReconcileInput(partition))
+		if err != nil {
+			return "", fmt.Errorf("reconcile: judge: %w", err)
 		}
-		reason := truncateReason(g.Reason)
-		for _, sid := range g.SupersededIDs {
-			sid = strings.TrimSpace(sid)
-			stale, known := byID[sid]
-			switch {
-			case sid == "" || !known: // hallucinated or unknown id
-				continue
-			case sid == cid: // cannot supersede itself
-				continue
-			case keep[sid]: // some group keeps this fact; do not delete it
-				continue
-			case done[sid]: // already superseded in an earlier group
+		groups := parseReconcileVerdict(raw)
+		byID := memoriesByID(partition)
+		// A record selected as canonical anywhere in this owner partition always
+		// wins over a contradictory supersede instruction.
+		keep := make(map[string]bool)
+		for _, group := range groups {
+			if id := strings.TrimSpace(group.CanonicalID); id != "" {
+				keep[id] = true
+			}
+		}
+		done := make(map[string]bool)
+		for _, group := range groups {
+			canonicalID := strings.TrimSpace(group.CanonicalID)
+			if _, ok := byID[canonicalID]; canonicalID == "" || !ok {
 				continue
 			}
-
-			note, mErr := json.Marshal(world.JournalEntry{
-				Kind:    "correction",
-				Summary: fmt.Sprintf("Fact %s superseded by %s", sid, cid),
-				// Preserve the superseded fact's full content in the append-only
-				// correction trace. This is the "SoftInvalidate" (blueprint §4.8):
-				// the fact leaves the active retrieval set so the contradiction is
-				// resolved, but nothing is truly lost — the journal is append-only and
-				// the content stays recoverable, honoring invariant #4 (reversibility).
-				Detail: supersededDetail(stale, reason),
-			})
-			if mErr != nil {
-				return "", fmt.Errorf("reconcile: marshal correction: %w", mErr)
+			for _, rawID := range group.SupersededIDs {
+				staleID := strings.TrimSpace(rawID)
+				_, known := byID[staleID]
+				if staleID == "" || !known || staleID == canonicalID || keep[staleID] || done[staleID] {
+					continue
+				}
+				if err := j.world.ReconcileMemories(ctx, staleID, canonicalID, truncateReason(group.Reason)); err != nil {
+					return "", fmt.Errorf("reconcile: supersede %s: %w", staleID, err)
+				}
+				done[staleID] = true
+				superseded++
 			}
-			// Delete the stale fact and record the correction in one transaction, so a
-			// fact is never removed without its audit trace landing (parallels the
-			// episode交账 invariant).
-			muts := []world.Mutation{
-				{Op: "fact.delete", Target: sid},
-				{Op: "journal.append", Body: note},
-			}
-			if err := j.world.Apply(ctx, "sleep", muts); err != nil {
-				return "", fmt.Errorf("reconcile: supersede %s: %w", sid, err)
-			}
-			done[sid] = true
-			superseded++
 		}
 	}
 
 	if superseded == 0 {
 		return "no contradictions found", nil
 	}
-	return fmt.Sprintf("superseded %d stale fact(s)", superseded), nil
+	return fmt.Sprintf("superseded %d stale memory record(s)", superseded), nil
 }
 
-func factsByID(facts []world.JournalEntry) map[string]world.JournalEntry {
-	m := make(map[string]world.JournalEntry, len(facts))
+func partitionReconcileMemories(records []world.MemoryRecord) [][]world.MemoryRecord {
+	byOwner := make(map[string][]world.MemoryRecord)
+	for _, record := range records {
+		key := string(record.Scope) + "\x00" + record.UserID + "\x00" + record.SessionID
+		byOwner[key] = append(byOwner[key], record)
+	}
+	keys := make([]string, 0, len(byOwner))
+	for key, records := range byOwner {
+		if len(records) >= reconcileMinToJudge {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	result := make([][]world.MemoryRecord, 0, len(keys))
+	for _, key := range keys {
+		result = append(result, byOwner[key])
+	}
+	return result
+}
+
+func memoriesByID(facts []world.MemoryRecord) map[string]world.MemoryRecord {
+	m := make(map[string]world.MemoryRecord, len(facts))
 	for _, f := range facts {
 		if f.ID != "" {
 			m[f.ID] = f
@@ -141,34 +131,13 @@ func factsByID(facts []world.JournalEntry) map[string]world.JournalEntry {
 	return m
 }
 
-// supersededDetail renders the superseded fact's content plus the judge's reason
-// into the correction note, so the append-only journal retains what was removed.
-func supersededDetail(stale world.JournalEntry, reason string) string {
-	content := oneLine(stale.Summary)
-	if d := oneLine(stale.Detail); d != "" {
-		if content != "" {
-			content += " — " + d
-		} else {
-			content = d
-		}
-	}
-	switch {
-	case content != "" && reason != "":
-		return "superseded content: " + content + " | reason: " + reason
-	case content != "":
-		return "superseded content: " + content
-	default:
-		return reason
-	}
-}
-
-// buildReconcileInput renders the facts (id + summary + detail) for the judge.
-func buildReconcileInput(facts []world.JournalEntry) string {
+// buildReconcileInput renders semantic memories (id + title + content) for the judge.
+func buildReconcileInput(facts []world.MemoryRecord) string {
 	var b strings.Builder
-	b.WriteString("## Facts\n")
+	b.WriteString("## Semantic memories\n")
 	for _, f := range facts {
-		summary := oneLine(f.Summary)
-		detail := oneLine(f.Detail)
+		summary := oneLine(f.Title)
+		detail := oneLine(f.Content)
 		switch {
 		case summary != "" && detail != "":
 			fmt.Fprintf(&b, "- id=%s %s — %s\n", f.ID, summary, detail)

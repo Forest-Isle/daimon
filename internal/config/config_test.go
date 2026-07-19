@@ -19,9 +19,6 @@ func TestMemoryRecallDefaults(t *testing.T) {
 	if cfg.Memory.ContextTokenBudget != 1200 {
 		t.Fatalf("memory.context_token_budget = %d, want 1200", cfg.Memory.ContextTokenBudget)
 	}
-	if cfg.Memory.BM25Weight != 0.4 || cfg.Memory.VectorWeight != 0.6 {
-		t.Fatalf("memory fusion weights = %v/%v, want 0.4/0.6", cfg.Memory.BM25Weight, cfg.Memory.VectorWeight)
-	}
 }
 
 func TestServerTokenExpandsFromEnvironment(t *testing.T) {

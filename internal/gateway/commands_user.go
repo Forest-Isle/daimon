@@ -9,29 +9,39 @@ import (
 
 	"github.com/Forest-Isle/daimon/internal/agent"
 	"github.com/Forest-Isle/daimon/internal/channel"
-	"github.com/Forest-Isle/daimon/internal/memory"
+	"github.com/Forest-Isle/daimon/internal/world"
 )
 
 func (gw *Gateway) handleMemory(ctx context.Context, _ channel.Channel, msg channel.InboundMessage) (string, error) {
 	if gw.memory == nil || gw.memory.Store() == nil {
 		return "Memory is not available.", nil
 	}
+	owner := world.MemoryOwner{UserID: msg.UserID}
+	if gw.sessions != nil {
+		if sess, err := gw.sessions.Get(ctx, msg.Channel, msg.ChannelID); err == nil && sess != nil {
+			owner.SessionID = sess.ID
+		}
+	}
 	args := strings.Fields(strings.TrimSpace(strings.TrimPrefix(msg.Text, "/memory")))
 	if len(args) == 0 || args[0] == "list" {
-		entries, err := gw.memory.Store().ListByScope(ctx, memory.ScopeUser, "")
+		entries, err := gw.memory.Store().ListMemories(ctx, world.MemoryQuery{
+			Scopes: []world.MemoryScope{world.MemoryScopeUser}, UserID: owner.UserID,
+			SessionID: owner.SessionID, Limit: 20,
+		})
 		if err != nil {
 			return "", fmt.Errorf("list memories: %w", err)
 		}
 		if len(entries) == 0 {
 			return "No user memories found.", nil
 		}
-		if len(entries) > 20 {
-			entries = entries[:20]
-		}
 		var b strings.Builder
 		fmt.Fprintf(&b, "**User Memories** — showing %d\n\n", len(entries))
 		for i, e := range entries {
-			fmt.Fprintf(&b, "%d. `%s` %s\n", i+1, truncateID(e.ID), compactLine(e.Content, 140))
+			content := e.Title
+			if content == "" {
+				content = e.Content
+			}
+			fmt.Fprintf(&b, "%d. `%s` [%s] %s\n", i+1, truncateID(e.ID), e.Kind, compactLine(content, 140))
 		}
 		return b.String(), nil
 	}
@@ -42,8 +52,11 @@ func (gw *Gateway) handleMemory(ctx context.Context, _ channel.Channel, msg chan
 		if query == "" {
 			return "Usage: /memory search <query>", nil
 		}
-		results, err := gw.memory.Store().Search(ctx, memory.SearchQuery{Text: query, Limit: 10})
-		if err != nil {
+		results, err := gw.memory.Store().Retrieve(ctx, world.Query{
+			Text: query, Kinds: canonicalMemoryKinds(), Limit: 10,
+			UserID: owner.UserID, SessionID: owner.SessionID,
+		})
+		if err != nil && len(results) == 0 {
 			return "", fmt.Errorf("search memories: %w", err)
 		}
 		if len(results) == 0 {
@@ -52,17 +65,24 @@ func (gw *Gateway) handleMemory(ctx context.Context, _ channel.Channel, msg chan
 		var b strings.Builder
 		fmt.Fprintf(&b, "**Memory Search** — %d result(s)\n\n", len(results))
 		for i, r := range results {
-			fmt.Fprintf(&b, "%d. `%s` %s (%.2f)\n", i+1, truncateID(r.Entry.ID), compactLine(r.Entry.Content, 140), r.Score)
+			content := r.Title
+			if r.Text != "" && !strings.EqualFold(r.Title, r.Text) {
+				content = strings.TrimSpace(content + " — " + r.Text)
+			}
+			fmt.Fprintf(&b, "%d. `%s` [%s] %s (%.2f)\n", i+1, truncateID(r.ID), r.Kind, compactLine(content, 140), r.Score)
 		}
 		return b.String(), nil
 
 	case "clear":
-		entries, err := gw.memory.Store().ListByScope(ctx, memory.ScopeUser, "")
+		entries, err := gw.memory.Store().ListMemories(ctx, world.MemoryQuery{
+			Scopes: []world.MemoryScope{world.MemoryScopeUser}, UserID: owner.UserID,
+			SessionID: owner.SessionID, IncludeSecret: true, Limit: 10000,
+		})
 		if err != nil {
 			return "", fmt.Errorf("list memories: %w", err)
 		}
 		for _, e := range entries {
-			if err := gw.memory.Store().Delete(ctx, e.ID); err != nil {
+			if err := gw.memory.Store().ForgetMemory(ctx, e.ID); err != nil {
 				return "", fmt.Errorf("delete memory %s: %w", e.ID, err)
 			}
 		}
@@ -70,6 +90,10 @@ func (gw *Gateway) handleMemory(ctx context.Context, _ channel.Channel, msg chan
 	}
 
 	return "Usage: /memory [list|search|clear] [query]", nil
+}
+
+func canonicalMemoryKinds() []string {
+	return []string{"semantic", "episodic", "procedural", "profile", "autobiographical"}
 }
 
 func (gw *Gateway) handleSkills(_ context.Context, _ channel.Channel, msg channel.InboundMessage) (string, error) {

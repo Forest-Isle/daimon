@@ -1,6 +1,7 @@
 package action
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -96,7 +97,7 @@ func TestClassifierClassifiesDeclaredBuiltinTools(t *testing.T) {
 			call: &tool.ToolCall{
 				ToolName:     "memory",
 				Input:        `{"operation":"save","content":"x"}`,
-				Capabilities: tool.GetCapabilities(tool.NewMemoryTool(nil, nil)),
+				Capabilities: tool.GetCapabilities(tool.NewMemoryTool(nil)),
 			},
 			wantClass:  Irreversible,
 			wantGovern: true,
@@ -231,8 +232,8 @@ func TestClassifierFailClosedForInvalidReversibility(t *testing.T) {
 	}
 }
 
-func TestHoldAwareClassifierReadOperationsUngoverned(t *testing.T) {
-	c := NewClassifierWithCompensableHTTP()
+func TestCompositeToolReadOperationsUngoverned(t *testing.T) {
+	classifiers := []Classifier{NewClassifier(), NewClassifierWithCompensableHTTP()}
 	cases := []struct {
 		name string
 		call *tool.ToolCall
@@ -262,12 +263,14 @@ func TestHoldAwareClassifierReadOperationsUngoverned(t *testing.T) {
 			},
 		},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			class, governed := c.Classify(tc.call)
-			if class != Reversible || governed {
-				t.Fatalf("Classify() = (%v, %v), want Reversible/false", class, governed)
-			}
-		})
+	for i, classifier := range classifiers {
+		for _, tc := range cases {
+			t.Run(fmt.Sprintf("classifier_%d/%s", i, tc.name), func(t *testing.T) {
+				class, governed := classifier.Classify(tc.call)
+				if class != Reversible || governed {
+					t.Fatalf("Classify() = (%v, %v), want Reversible/false", class, governed)
+				}
+			})
+		}
 	}
 }

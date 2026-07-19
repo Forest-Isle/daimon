@@ -78,7 +78,7 @@ agent:
 ## 6. 收割 checklist（浸泡满 2-4 周）
 
 - [ ] C4: 从 replay 语料蒸馏流量金标任务，canary 置信 tier `synthetic` → `traffic-derived`
-- [ ] CF3: legacy memory 退役 —— 删 `prompt_frame.go` Cortex.Search 直连路径（绞杀者: 新路径已浸泡跑通）
+- [x] CF3: legacy memory 退役 —— `internal/memory` / Cortex / Agent 双路融合已删；World 是唯一运行时后端，只保留幂等 Markdown 导入边界
 - [ ] §240: 100 标注事件跑 attention recall/precision 基准
 - [ ] mind §4.7: LIVE 影子采样数据回看（quality_per_1k_tok）
 - [ ] trust ledger 回看: 哪些 action-kind 晋升了、晋升是否合理

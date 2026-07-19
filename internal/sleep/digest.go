@@ -2,28 +2,24 @@ package sleep
 
 import (
 	"context"
-	"encoding/json"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 
 	"github.com/Forest-Isle/daimon/internal/world"
 )
 
-// digestFactID is the stable id of the consolidated self-digest fact. Using a
-// fixed id means each cycle REPLACES the previous digest (fact.upsert is
-// delete-then-insert), so the journal accrues one always-current synthesis
-// rather than a growing pile of stale digests.
-const digestFactID = "fact_sleep_digest"
+// digestMemoryID is the stable global id. Owner-specific digests append a
+// deterministic partition suffix so maintenance never combines user scopes.
+const digestMemoryID = "fact_sleep_digest"
 
 const digestJournalLimit = 30
 
-const digestSystemPrompt = `You are the consolidation phase of a personal agent. Given the agent's active commitments and recent journal (decisions, outcomes, corrections, facts), write a concise self-digest (5-10 sentences) capturing: what the agent is currently responsible for, the through-lines in recent activity, and anything that looks unresolved or worth surfacing. Write in plain prose, second person ("You are ..."). Do not invent facts not present in the input.`
+const digestSystemPrompt = `You are the consolidation phase of a personal agent. Given the agent's active commitments, recent append-only journal, and active long-term memories, write a concise self-digest (5-10 sentences) capturing: what the agent is currently responsible for, the through-lines in recent activity, and anything that looks unresolved or worth surfacing. Write in plain prose, second person ("You are ..."). Do not invent facts not present in the input.`
 
-// DigestJob regenerates a single consolidated self-digest from recent world
-// state and persists it as a kind=fact journal entry (via fact.upsert, so it
-// replaces the prior digest in place). It is non-destructive: it adds/overwrites
-// exactly one fact and never deletes other world state. The digest is then
-// retrievable like any other world fact, keeping the agent's self-summary fresh.
+// DigestJob regenerates one canonical self-digest per exact owner partition.
+// Each stable record is updated in place and remains isolated at recall time.
 type DigestJob struct {
 	world      *world.Store
 	summarizer Summarizer
@@ -45,44 +41,85 @@ func (j *DigestJob) Run(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("digest: read commitments: %w", err)
 	}
-	entries, err := j.world.ListJournal(ctx, "", digestJournalLimit)
+	partitions, err := j.world.ListMemoryPartitions(ctx)
 	if err != nil {
-		return "", fmt.Errorf("digest: read journal: %w", err)
+		return "", fmt.Errorf("digest: list owner partitions: %w", err)
 	}
-
-	content, empty := buildDigestInput(commitments, entries)
-	if empty {
+	global := world.MemoryPartition{Scope: world.MemoryScopeGlobal}
+	if strings.TrimSpace(commitments) != "" && !strings.EqualFold(strings.TrimSpace(commitments), "None.") && !hasDigestPartition(partitions, global) {
+		partitions = append(partitions, global)
+	}
+	if len(partitions) == 0 {
 		return "nothing to digest (empty world)", nil
 	}
-
-	digest, err := j.summarizer.Complete(ctx, digestSystemPrompt, content)
-	if err != nil {
-		return "", fmt.Errorf("digest: summarize: %w", err)
+	written, attempted := 0, 0
+	for _, partition := range partitions {
+		entries, err := j.world.ListJournalPartition(ctx, partition, digestJournalLimit)
+		if err != nil {
+			return "", fmt.Errorf("digest: read journal partition: %w", err)
+		}
+		memories, err := j.world.ListMemoriesPartition(ctx, partition, digestJournalLimit)
+		if err != nil {
+			return "", fmt.Errorf("digest: read memory partition: %w", err)
+		}
+		partitionCommitments := ""
+		if partition == global {
+			partitionCommitments = commitments
+		}
+		content, empty := buildDigestInput(partitionCommitments, entries, memories)
+		if empty {
+			continue
+		}
+		attempted++
+		digest, err := j.summarizer.Complete(ctx, digestSystemPrompt, content)
+		if err != nil {
+			return "", fmt.Errorf("digest: summarize partition %q: %w", partition.Key(), err)
+		}
+		digest = strings.TrimSpace(digest)
+		if digest == "" {
+			continue
+		}
+		if err := j.world.PutSystemMemory(ctx, world.MemoryRecord{
+			ID: digestID(partition), Kind: world.MemoryAutobiographical, Scope: partition.Scope,
+			UserID: partition.UserID, SessionID: partition.SessionID,
+			Title: "Consolidated self-digest", Content: digest, Importance: 8,
+			Confidence: 1, Source: "sleep_digest",
+		}); err != nil {
+			return "", fmt.Errorf("digest: persist memory partition %q: %w", partition.Key(), err)
+		}
+		written++
 	}
-	digest = strings.TrimSpace(digest)
-	if digest == "" {
+	if written == 0 {
+		if attempted == 0 {
+			return "nothing new to digest", nil
+		}
 		return "summarizer returned empty digest", nil
 	}
+	return fmt.Sprintf("regenerated %d self-digest(s)", written), nil
+}
 
-	body, err := json.Marshal(world.JournalEntry{
-		ID:      digestFactID,
-		Summary: "Consolidated self-digest",
-		Detail:  digest,
-	})
-	if err != nil {
-		return "", fmt.Errorf("digest: marshal fact: %w", err)
+func hasDigestPartition(partitions []world.MemoryPartition, target world.MemoryPartition) bool {
+	for _, partition := range partitions {
+		if partition == target {
+			return true
+		}
 	}
-	if err := j.world.Apply(ctx, "sleep", []world.Mutation{{Op: "fact.upsert", Body: body}}); err != nil {
-		return "", fmt.Errorf("digest: persist fact: %w", err)
+	return false
+}
+
+func digestID(partition world.MemoryPartition) string {
+	if partition.Scope == world.MemoryScopeGlobal && partition.UserID == "" && partition.SessionID == "" {
+		return digestMemoryID
 	}
-	return fmt.Sprintf("regenerated self-digest (%d chars)", len(digest)), nil
+	sum := sha256.Sum256([]byte(partition.Key()))
+	return digestMemoryID + "_" + hex.EncodeToString(sum[:8])
 }
 
 // buildDigestInput renders the world state the digest is computed from and
 // reports empty=true when there is nothing worth summarizing (no commitments and
 // no usable journal entries) so the job can skip a pointless LLM call. The
 // "(none)" placeholders keep the prompt well-formed when only one section is empty.
-func buildDigestInput(commitments string, entries []world.JournalEntry) (string, bool) {
+func buildDigestInput(commitments string, entries []world.JournalEntry, memories []world.MemoryRecord) (string, bool) {
 	hasCommitments := false
 	if c := strings.TrimSpace(commitments); c != "" && !strings.EqualFold(c, "None.") {
 		hasCommitments = true
@@ -98,7 +135,7 @@ func buildDigestInput(commitments string, entries []world.JournalEntry) (string,
 	b.WriteString("\n## Recent journal\n")
 	hasJournal := false
 	for _, e := range entries {
-		if e.ID == digestFactID {
+		if e.ID == digestMemoryID {
 			continue // never feed the prior digest back into itself
 		}
 		summary := strings.TrimSpace(e.Summary)
@@ -115,5 +152,24 @@ func buildDigestInput(commitments string, entries []world.JournalEntry) (string,
 	if !hasJournal {
 		b.WriteString("(none)\n")
 	}
-	return b.String(), !hasCommitments && !hasJournal
+	b.WriteString("\n## Active long-term memories\n")
+	hasMemories := false
+	for _, memory := range memories {
+		if memory.Source == "sleep_digest" {
+			continue
+		}
+		content := strings.TrimSpace(memory.Title)
+		if detail := strings.TrimSpace(memory.Content); detail != "" && !strings.EqualFold(content, detail) {
+			content = strings.TrimSpace(content + " — " + detail)
+		}
+		if content == "" {
+			continue
+		}
+		fmt.Fprintf(&b, "- [%s] %s\n", memory.Kind, content)
+		hasMemories = true
+	}
+	if !hasMemories {
+		b.WriteString("(none)\n")
+	}
+	return b.String(), !hasCommitments && !hasJournal && !hasMemories
 }

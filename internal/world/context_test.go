@@ -37,7 +37,7 @@ func TestContextAssemblerUsesTriggerQueryAndIncludesDetail(t *testing.T) {
 	}
 }
 
-func TestContextAssemblerFusesAndDeduplicatesLegacyCandidates(t *testing.T) {
+func TestContextAssemblerFusesAndDeduplicatesWorldAggregates(t *testing.T) {
 	store := NewStore(openWorldTestDB(t).DB)
 	ctx := context.Background()
 	if err := store.AppendJournal(ctx, JournalEntry{
@@ -48,13 +48,19 @@ func TestContextAssemblerFusesAndDeduplicatesLegacyCandidates(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("AppendJournal() error = %v", err)
 	}
+	for _, record := range []MemoryRecord{
+		{ID: "memory_duplicate", Kind: MemorySemantic, Scope: MemoryScopeGlobal,
+			Title: "SQLite is the canonical local store", Content: "Use WAL mode for durability"},
+		{ID: "memory_unique", Kind: MemoryProcedural, Scope: MemoryScopeGlobal,
+			Content: "Back up the database before schema migrations"},
+	} {
+		if _, _, err := store.Remember(ctx, record); err != nil {
+			t.Fatalf("Remember(%s): %v", record.ID, err)
+		}
+	}
 
 	pack, err := NewContextAssembler(store).AssembleContext(ctx, RecallRequest{
-		QueryText: "SQLite local store",
-		Legacy: []RecallCandidate{
-			{ID: "legacy_duplicate", Source: "legacy/memory", Kind: "semantic", Text: "SQLite is the canonical local store Use WAL mode for durability"},
-			{ID: "legacy_unique", Source: "legacy/procedural", Kind: "procedural", Text: "Back up the database before schema migrations"},
-		},
+		QueryText:   "SQLite local store WAL database schema migrations",
 		TokenBudget: 300,
 	})
 	if err != nil {
@@ -64,25 +70,31 @@ func TestContextAssemblerFusesAndDeduplicatesLegacyCandidates(t *testing.T) {
 		t.Fatalf("duplicate memory rendered %d times:\n%s", got, pack.Text)
 	}
 	if !strings.Contains(pack.Text, "Back up the database before schema migrations") {
-		t.Fatalf("unique legacy memory missing:\n%s", pack.Text)
+		t.Fatalf("unique canonical memory missing:\n%s", pack.Text)
 	}
-	if pack.Trace.WorldCandidates != 1 || pack.Trace.LegacyCandidates != 2 || pack.Trace.Dropped != 1 {
+	if pack.Trace.WorldCandidates < 3 || pack.Trace.DroppedDuplicate < 1 {
 		t.Fatalf("unexpected trace: %+v", pack.Trace)
 	}
 }
 
 func TestContextAssemblerHonorsTokenBudget(t *testing.T) {
-	legacy := strings.Repeat("durable context ", 100)
-	pack, err := NewContextAssembler(nil).AssembleContext(context.Background(), RecallRequest{
+	store := NewStore(openWorldTestDB(t).DB)
+	ctx := context.Background()
+	if _, _, err := store.Remember(ctx, MemoryRecord{
+		ID: "memory_long", Scope: MemoryScopeGlobal,
+		Content: strings.Repeat("durable context ", 100),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pack, err := NewContextAssembler(store).AssembleContext(ctx, RecallRequest{
 		QueryText:   "durable context",
-		Legacy:      []RecallCandidate{{ID: "long", Source: "legacy/memory", Kind: "semantic", Text: legacy}},
 		TokenBudget: 32,
 	})
-	if err == nil {
-		t.Fatal("nil world store should return a visible retrieval error")
+	if err != nil {
+		t.Fatal(err)
 	}
 	if pack.Text == "" {
-		t.Fatal("legacy fallback should survive a world retrieval error")
+		t.Fatal("canonical memory should be recalled")
 	}
 	if pack.EstimatedTokens > 32 {
 		t.Fatalf("estimated tokens = %d, budget 32; text=%q", pack.EstimatedTokens, pack.Text)
@@ -92,20 +104,26 @@ func TestContextAssemblerHonorsTokenBudget(t *testing.T) {
 	}
 }
 
-func TestContextAssemblerRanksLegacyCandidatesByScore(t *testing.T) {
-	pack, err := NewContextAssembler(nil).AssembleContext(context.Background(), RecallRequest{
-		QueryText: "preferred editor",
-		Legacy: []RecallCandidate{
-			{ID: "low", Source: "legacy/memory", Text: "uses a generic editor", Score: 0.1},
-			{ID: "high", Source: "legacy/memory", Text: "prefers Neovim for Go", Score: 0.9},
-		},
+func TestContextAssemblerRanksCanonicalCandidatesByScore(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	ctx := context.Background()
+	for _, record := range []MemoryRecord{
+		{ID: "low", Scope: MemoryScopeGlobal, Content: "uses a generic editor"},
+		{ID: "high", Scope: MemoryScopeGlobal, Content: "prefers Neovim as the preferred editor for Go"},
+	} {
+		if _, _, err := store.Remember(ctx, record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pack, err := NewContextAssembler(store).AssembleContext(ctx, RecallRequest{
+		QueryText:   "preferred editor",
 		Limit:       1,
 		TokenBudget: 100,
 	})
-	if err == nil {
-		t.Fatal("nil world store should return a visible retrieval error")
+	if err != nil {
+		t.Fatal(err)
 	}
 	if len(pack.Items) != 1 || pack.Items[0].ID != "high" {
-		t.Fatalf("selected items = %#v, want highest-score legacy candidate", pack.Items)
+		t.Fatalf("selected items = %#v, want highest-score canonical candidate", pack.Items)
 	}
 }

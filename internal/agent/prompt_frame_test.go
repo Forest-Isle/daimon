@@ -9,10 +9,10 @@ import (
 	"github.com/Forest-Isle/daimon/internal/channel"
 	"github.com/Forest-Isle/daimon/internal/config"
 	"github.com/Forest-Isle/daimon/internal/hook"
-	"github.com/Forest-Isle/daimon/internal/memory"
 	"github.com/Forest-Isle/daimon/internal/mind"
 	"github.com/Forest-Isle/daimon/internal/session"
 	"github.com/Forest-Isle/daimon/internal/tool"
+	"github.com/Forest-Isle/daimon/internal/world"
 )
 
 type capturePromptProvider struct {
@@ -176,78 +176,40 @@ func TestPromptFrameIgnoresLegacyPlanMetadata(t *testing.T) {
 	}
 }
 
-func TestPromptFrameUsesUnifiedMemoryRetriever(t *testing.T) {
-	store := &promptFrameMemoryStore{
-		results: []memory.SearchResult{
-			{
-				Entry: memory.Entry{
-					ID:      "mem_semantic",
-					Content: "The project test command requires -tags fts5.",
-					Metadata: map[string]string{
-						"type": string(memory.Semantic),
-					},
-				},
-				Score: 1,
-			},
-		},
-		proceduralResults: []memory.SearchResult{
-			{
-				Entry: memory.Entry{
-					ID:      "strat_1",
-					Content: `{"TaskPattern":"verified Go runtime changes","ToolSequence":["go test -tags fts5 ./..."],"ContextHints":["run vet after tests"],"SuccessRate":1,"LastUsed":"2026-06-11T00:00:00Z"}`,
-				},
-				Score: 1,
-			},
-		},
+func TestPromptFrameUsesCanonicalWorldMemoryRetriever(t *testing.T) {
+	db := newTestDB(t)
+	store := world.NewStore(db.DB)
+	ctx := context.Background()
+	for _, record := range []world.MemoryRecord{
+		{ID: "mem_semantic", Kind: world.MemorySemantic, Scope: world.MemoryScopeGlobal,
+			Content: "The project test command requires -tags fts5."},
+		{ID: "strat_1", Kind: world.MemoryProcedural, Scope: world.MemoryScopeGlobal,
+			Content: "For verified Go runtime changes, run go test -tags fts5 ./... and then go vet."},
+	} {
+		if _, _, err := store.Remember(ctx, record); err != nil {
+			t.Fatalf("Remember(%s): %v", record.ID, err)
+		}
 	}
-	cortex := memory.NewUnifiedRetriever(store, memory.NewProceduralStore(store, nil), nil)
 	deps := AgentDeps{
 		Core: CoreDeps{
 			Cfg:   config.AgentConfig{SystemPrompt: "You are IronClaw."},
 			Tools: tool.NewRegistry(),
 		},
-		Memory: MemoryDeps{
-			Store:  store,
-			Cortex: cortex,
-		},
+		Memory: MemoryDeps{World: store},
 	}.WithDefaults()
 	a := NewAgent(&deps, &LinearLoop{}, NewEventBus())
 
-	prompt := a.buildSystemPrompt(context.Background(), nil, "verify runtime changes")
-	if !strings.Contains(prompt, "## Knowledge Context") {
-		t.Fatalf("prompt missing unified semantic section: %s", prompt)
+	prompt := a.buildSystemPrompt(ctx, nil, "verify runtime changes test command")
+	if !strings.Contains(prompt, "## Relevant Memories") {
+		t.Fatalf("prompt missing canonical memory section: %s", prompt)
 	}
 	if !strings.Contains(prompt, "The project test command requires -tags fts5.") {
 		t.Fatalf("prompt missing semantic memory: %s", prompt)
-	}
-	if !strings.Contains(prompt, "## Past Successful Strategies") {
-		t.Fatalf("prompt missing procedural section: %s", prompt)
 	}
 	if !strings.Contains(prompt, "verified Go runtime changes") {
 		t.Fatalf("prompt missing procedural strategy: %s", prompt)
 	}
 }
-
-type promptFrameMemoryStore struct {
-	results           []memory.SearchResult
-	proceduralResults []memory.SearchResult
-}
-
-func (s *promptFrameMemoryStore) Save(context.Context, memory.Entry) error { return nil }
-
-func (s *promptFrameMemoryStore) Search(_ context.Context, query memory.SearchQuery) ([]memory.SearchResult, error) {
-	if query.TypeFilter == "procedural" {
-		return s.proceduralResults, nil
-	}
-	return s.results, nil
-}
-
-func (s *promptFrameMemoryStore) ListByScope(context.Context, memory.MemoryScope, string) ([]memory.Entry, error) {
-	return nil, nil
-}
-
-func (s *promptFrameMemoryStore) Update(context.Context, string, string, int) error { return nil }
-func (s *promptFrameMemoryStore) Delete(context.Context, string) error              { return nil }
 
 func TestPromptFrameRenderedEventIncludesMetrics(t *testing.T) {
 	deps := AgentDeps{

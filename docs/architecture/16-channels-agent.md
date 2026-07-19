@@ -68,9 +68,8 @@ HandleMessage(ch, msg):
 ```
 runKernel(ch, sess, msg, transcript):
   ParentEpisodeID = EpisodeIDFromCtx(ctx)   父子情节链
-  recallEpisodeMemories(msg.Text, sessionID, userID)  结构化 legacy/Cortex 候选
   构建 CognitiveRequest{Goal:"Respond...", Trigger:msg.Text,
-                       RecalledMemories, MemoryTokenBudget, Invoke, ...}
+                       UserID, SessionID, MemoryTokenBudget, Invoke, ...}
   kernel.Execute(req)
   子代理（SubagentContextFromCtx）→ 暂存 LastKernelOutcome（供 Spawn 结果传播）
   kernel 错误 / status="failed" → 默认 surface 失败；仅 chat 且 kernel_fallback_enabled=true 时回退 legacy loop
@@ -79,7 +78,7 @@ runKernel(ch, sess, msg, transcript):
 
 `Invoke` 闭包 = `invokeTool`：经拦截链（权限/审批/hook/verify/action/审计）+ 事件录制。这保证 episode 工具调用与 legacy 路径同治理。
 
-聊天的 `Goal` 固定为 `"Respond to the user's message"`，真实用户文本只放在 `Trigger` 与 transcript 中：这样 ContextAssembler 能用本轮消息召回，又不会把不可信用户文本复制到 system prompt 的 Goal 段。`recallEpisodeMemories` 优先从 `UnifiedRetriever` 取得带 id/source/type/score 的候选；否则直接查 legacy Store。session scope 始终精确匹配当前 sessionID；userID 非空时，user scope 只允许当前用户与空 userID 的本地旧数据，userID 为空时按单用户模式读取非 private 的 user scope。候选不在 agent 层格式化，统一交给 episode/world 做融合、去重和 token 打包。
+聊天的 `Goal` 固定为 `"Respond to the user's message"`，真实用户文本只放在 `Trigger` 与 transcript 中：这样 ContextAssembler 能用本轮消息召回，又不会把不可信用户文本复制到 system prompt 的 Goal 段。Agent 不再预取或融合记忆；episode Composer 使用 request 中的 user/session owner 只调用一次 World `ContextAssembler`。session scope 同时精确匹配 sessionID 与 userID；user scope 限当前 owner，并兼容迁移期 `user_id=''` 的本地旧数据；secret 不进自动召回。
 
 ### RunInternalEpisode — 自治事件路径
 
@@ -87,14 +86,13 @@ runKernel(ch, sess, msg, transcript):
 RunInternalEpisode(idempotencyKey, goal, trigger, activityClass):
   内核可用？否 → error
   内部 session（channelID = "evt_" + eventID，幂等）
-  recallEpisodeMemories(trigger + goal, internalSessionID, "")
-  CognitiveRequest{EpisodeID:idempotencyKey, Goal, Trigger, RecalledMemories,
+  CognitiveRequest{EpisodeID:idempotencyKey, Goal, Trigger, SessionID,
                    MemoryTokenBudget, ActivityClass, Invoke(nil channel)}
   kernel.Execute(req)
   → nil channel → 需审批工具被拒（自治无人签）
 ```
 
-由 `heart_dispatch` cognize 分支调用。事件 id 作幂等键，事件 kind 作 activity class。自治场景的 trigger 可能只是事件载荷，所以 recall 查询会追加 goal；ContextAssembler 会保留 trigger 在前的主查询语义。
+由 `heart_dispatch` cognize 分支调用。事件 id 作幂等键，事件 kind 作 activity class。自治场景的 trigger 可能只是事件载荷，因此 Composer 会让 ContextAssembler 以 trigger 为主、goal 为语义补充构造查询。
 
 ### 子代理（in-process）
 
@@ -116,9 +114,12 @@ Spawn：fresh sessionID/agentID/chainID → scoped tool registry（**排除 `age
 
 `sessions` / `messages`（迁移 001/016/017，[18-supporting.md](18-supporting.md)）；session_chain 父链、previous_summary 增量压缩。
 
+同步 sub-agent 继承父调用上下文的 memory user owner，但仍使用自己的 sessionID；因此 user-scope 记忆连续、session-scope 记忆隔离，内部自治情节的空 user owner 也不会被错误替换成合成的 `orchestrator` owner。
+
 ## 跨包接缝
 
-- **→ episode**：`SetKernel(EpisodeRunner)`；`CognitiveRequest` 传结构化召回候选和预算，`Invoke` 装配工具治理。
+- **→ episode**：`SetKernel(EpisodeRunner)`；`CognitiveRequest` 传 owner/查询意图与召回预算，`Invoke` 装配工具治理。
+- **→ world**：仅 legacy `LinearLoop` 的 PromptFrame 直接调用 canonical ContextAssembler；episode 路径由 Composer 召回。
 - **← channel**：`HandleMessage(ch, msg)`；回复经 channel.Send。
 - **→ heart**：`RunInternalEpisode` 被 cognize 分支调用。
 - **→ tool**：`invokeTool` 经拦截链。
