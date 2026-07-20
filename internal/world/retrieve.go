@@ -54,6 +54,7 @@ type RecallScoreBreakdown struct {
 	Quality          float64 `json:"quality"`
 	Feedback         float64 `json:"feedback"`
 	Planner          float64 `json:"planner"`
+	Feedback         float64 `json:"feedback"`
 	DiversityPenalty float64 `json:"diversity_penalty"`
 	Final            float64 `json:"final"`
 }

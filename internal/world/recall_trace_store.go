@@ -1,0 +1,535 @@
+package world
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+)
+
+const (
+	// RecallTraceTTL bounds how long retrieval metadata remains available for
+	// feedback validation and offline quality measurement.
+	RecallTraceTTL = 30 * 24 * time.Hour
+
+	// RecallRankingVersion identifies the deterministic planner/reranker whose
+	// score explanation is captured by this schema.
+	RecallRankingVersion = "memory-quality-v4"
+
+	recallTraceTimeLayout = "2006-01-02T15:04:05.000000000Z"
+)
+
+// ErrRecallTraceNotFound hides whether a trace is absent, expired, or owned by
+// another principal.
+var ErrRecallTraceNotFound = errors.New("recall trace not found")
+
+// RecallTraceSourceSummary deliberately omits RetrievalSourceTrace.Error: an
+// upstream error may contain query or provider payload text. Only bounded
+// numeric telemetry crosses the persistence boundary.
+type RecallTraceSourceSummary struct {
+	Candidates int   `json:"candidates"`
+	LatencyMS  int64 `json:"latency_ms"`
+}
+
+// RecallTraceItemRecord is one content-free ranking explanation. ItemID is the
+// stable World aggregate id, never its title, body, or memory content.
+type RecallTraceItemRecord struct {
+	Source         string               `json:"source"`
+	ItemID         string               `json:"item_id"`
+	OriginalRank   int                  `json:"original_rank"`
+	SelectedRank   int                  `json:"selected_rank,omitempty"`
+	DropReason     string               `json:"drop_reason,omitempty"`
+	ScoreBreakdown RecallScoreBreakdown `json:"score_breakdown"`
+}
+
+// RecallTraceRecord is the durable, privacy-safe projection of RetrievalTrace.
+// It intentionally has no query, title, text, content, or source-error field.
+type RecallTraceRecord struct {
+	ID             string                              `json:"id"`
+	Owner          Owner                               `json:"owner"`
+	DataUse        DataUse                             `json:"data_use"`
+	Intent         RecallIntent                        `json:"intent"`
+	QueryHash      string                              `json:"query_hash"`
+	QueryBytes     int                                 `json:"query_bytes"`
+	RankingVersion string                              `json:"ranking_version"`
+	CandidateCount int                                 `json:"candidate_count"`
+	SelectedCount  int                                 `json:"selected_count"`
+	SourceSummary  map[string]RecallTraceSourceSummary `json:"source_summary"`
+	Items          []RecallTraceItemRecord             `json:"items,omitempty"`
+	CreatedAt      time.Time                           `json:"created_at"`
+	ExpiresAt      time.Time                           `json:"expires_at"`
+}
+
+// BuildRecallTraceRecord projects an in-memory retrieval trace into the only
+// representation accepted by the durable store. The exact owner and data use
+// come from ctx, never from caller-controlled Query owner fields.
+func BuildRecallTraceRecord(
+	ctx context.Context,
+	trace RetrievalTrace,
+	query Query,
+	now time.Time,
+) (RecallTraceRecord, error) {
+	access, owner, err := recallTraceScopedAccess(ctx)
+	if err != nil {
+		return RecallTraceRecord{}, err
+	}
+	traceID := strings.TrimSpace(trace.TraceID)
+	if traceID == "" {
+		return RecallTraceRecord{}, fmt.Errorf("recall trace id is required")
+	}
+	intent := trace.Plan.Intent
+	if intent == "" {
+		intent = RecallGeneral
+	}
+	if !validRecallIntent(intent) {
+		return RecallTraceRecord{}, fmt.Errorf("invalid recall intent %q", intent)
+	}
+
+	queryBytes := []byte(query.Text)
+	digest := sha256.Sum256(queryBytes)
+	createdAt := recallTraceNow(now)
+	record := RecallTraceRecord{
+		ID: traceID, Owner: owner, DataUse: access.Use, Intent: intent,
+		QueryHash: hex.EncodeToString(digest[:]), QueryBytes: len(queryBytes),
+		RankingVersion: RecallRankingVersion,
+		CandidateCount: max(trace.TotalCandidates, len(trace.Rankings)),
+		SourceSummary:  make(map[string]RecallTraceSourceSummary, len(trace.Sources)),
+		Items:          make([]RecallTraceItemRecord, 0, len(trace.Rankings)),
+		CreatedAt:      createdAt,
+		ExpiresAt:      createdAt.Add(RecallTraceTTL),
+	}
+	for source, summary := range trace.Sources {
+		source = strings.TrimSpace(source)
+		if err := validateRecallTraceToken("source", source, false); err != nil {
+			return RecallTraceRecord{}, err
+		}
+		record.SourceSummary[source] = RecallTraceSourceSummary{
+			Candidates: max(summary.Candidates, 0),
+			LatencyMS:  max(summary.LatencyMS, 0),
+		}
+	}
+	seen := make(map[string]struct{}, len(trace.Rankings))
+	for _, ranking := range trace.Rankings {
+		item := RecallTraceItemRecord{
+			Source: strings.TrimSpace(ranking.Source), ItemID: strings.TrimSpace(ranking.ID),
+			OriginalRank: ranking.OriginalRank, SelectedRank: ranking.SelectedRank,
+			DropReason: strings.TrimSpace(ranking.DropReason), ScoreBreakdown: ranking.ScoreBreakdown,
+		}
+		if err := validateRecallTraceItem(item); err != nil {
+			return RecallTraceRecord{}, err
+		}
+		key := item.Source + "\x00" + item.ItemID
+		if _, duplicate := seen[key]; duplicate {
+			return RecallTraceRecord{}, fmt.Errorf("duplicate recall trace item %q/%q", item.Source, item.ItemID)
+		}
+		seen[key] = struct{}{}
+		if item.SelectedRank > 0 {
+			record.SelectedCount++
+		}
+		record.Items = append(record.Items, item)
+	}
+	return record, nil
+}
+
+// PersistRecallTrace builds and atomically saves the privacy-safe projection.
+func (s *Store) PersistRecallTrace(
+	ctx context.Context,
+	trace RetrievalTrace,
+	query Query,
+	now time.Time,
+) (RecallTraceRecord, error) {
+	record, err := BuildRecallTraceRecord(ctx, trace, query, now)
+	if err != nil {
+		return RecallTraceRecord{}, err
+	}
+	if err := s.SaveRecallTrace(ctx, record); err != nil {
+		return RecallTraceRecord{}, err
+	}
+	return record, nil
+}
+
+// SaveRecallTrace atomically writes a pre-built trace after re-authorizing its
+// exact owner and data use against ctx. This prevents a record built for one
+// principal from being replayed into another principal's partition.
+func (s *Store) SaveRecallTrace(ctx context.Context, record RecallTraceRecord) error {
+	if err := s.ensure(); err != nil {
+		return err
+	}
+	access, owner, err := recallTraceScopedAccess(ctx)
+	if err != nil {
+		return err
+	}
+	recordOwner, err := record.Owner.Normalize()
+	if err != nil {
+		return fmt.Errorf("normalize recall trace owner: %w", err)
+	}
+	if recordOwner != owner || record.DataUse != access.Use {
+		return fmt.Errorf("recall trace owner or data use does not match caller")
+	}
+	record.Owner = recordOwner
+	record.ID = strings.TrimSpace(record.ID)
+	record.QueryHash = strings.ToLower(strings.TrimSpace(record.QueryHash))
+	record.RankingVersion = strings.TrimSpace(record.RankingVersion)
+	if record.SourceSummary == nil {
+		record.SourceSummary = map[string]RecallTraceSourceSummary{}
+	}
+	for i := range record.Items {
+		record.Items[i].Source = strings.TrimSpace(record.Items[i].Source)
+		record.Items[i].ItemID = strings.TrimSpace(record.Items[i].ItemID)
+		record.Items[i].DropReason = strings.TrimSpace(record.Items[i].DropReason)
+	}
+	if err := validateRecallTraceRecord(record); err != nil {
+		return err
+	}
+	sourceSummary, err := json.Marshal(record.SourceSummary)
+	if err != nil {
+		return fmt.Errorf("encode recall trace source summary: %w", err)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin recall trace: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO recall_traces
+			(id, scope, user_id, session_id, data_use, intent, query_hash,
+			 query_bytes, ranking_version, candidate_count, selected_count,
+			 source_summary_json, created_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		record.ID, record.Owner.Scope, record.Owner.UserID, record.Owner.SessionID,
+		record.DataUse, record.Intent, record.QueryHash, record.QueryBytes,
+		record.RankingVersion, record.CandidateCount, record.SelectedCount,
+		string(sourceSummary), formatRecallTraceTime(record.CreatedAt),
+		formatRecallTraceTime(record.ExpiresAt)); err != nil {
+		return fmt.Errorf("insert recall trace %q: %w", record.ID, err)
+	}
+	for _, item := range record.Items {
+		breakdown := item.ScoreBreakdown
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO recall_trace_items
+				(trace_id, source, item_id, original_rank, selected_rank, drop_reason,
+				 fusion_score, relevance_score, quality_score, planner_score,
+				 feedback_score, diversity_penalty, final_score)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			record.ID, item.Source, item.ItemID, item.OriginalRank, item.SelectedRank,
+			item.DropReason, breakdown.Fusion, breakdown.Relevance, breakdown.Quality,
+			breakdown.Planner, breakdown.Feedback, breakdown.DiversityPenalty,
+			breakdown.Final); err != nil {
+			return fmt.Errorf("insert recall trace item %q/%q: %w", item.Source, item.ItemID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit recall trace %q: %w", record.ID, err)
+	}
+	committed = true
+	return nil
+}
+
+// GetRecallTrace returns one unexpired trace owned by the exact calling
+// principal. Cross-owner, expired, and unknown ids are deliberately
+// indistinguishable.
+func (s *Store) GetRecallTrace(ctx context.Context, traceID string, now time.Time) (RecallTraceRecord, error) {
+	if err := s.ensure(); err != nil {
+		return RecallTraceRecord{}, err
+	}
+	_, owner, err := recallTraceScopedAccess(ctx)
+	if err != nil {
+		return RecallTraceRecord{}, err
+	}
+	traceID = strings.TrimSpace(traceID)
+	if traceID == "" {
+		return RecallTraceRecord{}, fmt.Errorf("recall trace id is required")
+	}
+	record := RecallTraceRecord{ID: traceID, Owner: owner}
+	var sourceSummary, createdAt, expiresAt string
+	err = s.db.QueryRowContext(ctx, `
+		SELECT data_use, intent, query_hash, query_bytes, ranking_version,
+		       candidate_count, selected_count, source_summary_json, created_at, expires_at
+		FROM recall_traces
+		WHERE id = ? AND scope = ? AND user_id = ? AND session_id = ?
+		  AND expires_at > ?`, traceID, owner.Scope, owner.UserID, owner.SessionID,
+		formatRecallTraceTime(recallTraceNow(now))).Scan(
+		&record.DataUse, &record.Intent, &record.QueryHash, &record.QueryBytes,
+		&record.RankingVersion, &record.CandidateCount, &record.SelectedCount,
+		&sourceSummary, &createdAt, &expiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return RecallTraceRecord{}, fmt.Errorf("%w: %s", ErrRecallTraceNotFound, traceID)
+	}
+	if err != nil {
+		return RecallTraceRecord{}, fmt.Errorf("read recall trace %q: %w", traceID, err)
+	}
+	if err := json.Unmarshal([]byte(sourceSummary), &record.SourceSummary); err != nil {
+		return RecallTraceRecord{}, fmt.Errorf("decode recall trace source summary: %w", err)
+	}
+	record.CreatedAt, err = time.Parse(time.RFC3339Nano, createdAt)
+	if err != nil {
+		return RecallTraceRecord{}, fmt.Errorf("decode recall trace creation time: %w", err)
+	}
+	record.ExpiresAt, err = time.Parse(time.RFC3339Nano, expiresAt)
+	if err != nil {
+		return RecallTraceRecord{}, fmt.Errorf("decode recall trace expiry: %w", err)
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT source, item_id, original_rank, selected_rank, drop_reason,
+		       fusion_score, relevance_score, quality_score, planner_score,
+		       feedback_score, diversity_penalty, final_score
+		FROM recall_trace_items WHERE trace_id = ?
+		ORDER BY original_rank, source, item_id`, traceID)
+	if err != nil {
+		return RecallTraceRecord{}, fmt.Errorf("read recall trace items: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var item RecallTraceItemRecord
+		if err := rows.Scan(&item.Source, &item.ItemID, &item.OriginalRank,
+			&item.SelectedRank, &item.DropReason, &item.ScoreBreakdown.Fusion,
+			&item.ScoreBreakdown.Relevance, &item.ScoreBreakdown.Quality,
+			&item.ScoreBreakdown.Planner, &item.ScoreBreakdown.Feedback,
+			&item.ScoreBreakdown.DiversityPenalty, &item.ScoreBreakdown.Final); err != nil {
+			return RecallTraceRecord{}, fmt.Errorf("scan recall trace item: %w", err)
+		}
+		record.Items = append(record.Items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return RecallTraceRecord{}, fmt.Errorf("iterate recall trace items: %w", err)
+	}
+	return record, nil
+}
+
+// RecallTraceContainsMemory verifies that memoryID was a ranked candidate in
+// an unexpired trace owned by the caller. It does not accept journal or
+// commitment items that happen to share the same id.
+func (s *Store) RecallTraceContainsMemory(
+	ctx context.Context,
+	traceID string,
+	memoryID string,
+	now time.Time,
+) (bool, error) {
+	if err := s.ensure(); err != nil {
+		return false, err
+	}
+	_, owner, err := recallTraceScopedAccess(ctx)
+	if err != nil {
+		return false, err
+	}
+	traceID, memoryID = strings.TrimSpace(traceID), strings.TrimSpace(memoryID)
+	if traceID == "" || memoryID == "" {
+		return false, fmt.Errorf("recall trace id and memory id are required")
+	}
+	var present bool
+	err = s.db.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM recall_trace_items i
+			WHERE i.trace_id = t.id AND i.source = 'memory' AND i.item_id = ?
+		)
+		FROM recall_traces t
+		WHERE t.id = ? AND t.scope = ? AND t.user_id = ? AND t.session_id = ?
+		  AND t.expires_at > ?`, memoryID, traceID, owner.Scope, owner.UserID,
+		owner.SessionID, formatRecallTraceTime(recallTraceNow(now))).Scan(&present)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("%w: %s", ErrRecallTraceNotFound, traceID)
+	}
+	if err != nil {
+		return false, fmt.Errorf("validate recall trace memory: %w", err)
+	}
+	return present, nil
+}
+
+// CleanupExpiredRecallTraces is the only all-owner trace operation. It is
+// intentionally restricted to maintenance access; item rows cascade.
+func (s *Store) CleanupExpiredRecallTraces(ctx context.Context, now time.Time) (int64, error) {
+	if err := s.ensure(); err != nil {
+		return 0, err
+	}
+	access := DataAccessFromContext(ctx, UseMaintenance)
+	if access.Use != UseMaintenance || !access.AllOwners {
+		return 0, fmt.Errorf("recall trace cleanup requires all-owner maintenance access")
+	}
+	result, err := s.db.ExecContext(ctx, `DELETE FROM recall_traces WHERE expires_at <= ?`,
+		formatRecallTraceTime(recallTraceNow(now)))
+	if err != nil {
+		return 0, fmt.Errorf("cleanup expired recall traces: %w", err)
+	}
+	deleted, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("count expired recall traces: %w", err)
+	}
+	return deleted, nil
+}
+
+func recallTraceScopedAccess(ctx context.Context) (DataAccess, Owner, error) {
+	access := DataAccessFromContext(ctx, UseToolSearch)
+	if access.AllOwners || access.Use == UseMaintenance {
+		return DataAccess{}, Owner{}, fmt.Errorf("recall trace access requires one exact principal owner")
+	}
+	if !validRecallTraceDataUse(access.Use) {
+		return DataAccess{}, Owner{}, fmt.Errorf("invalid recall trace data use %q", access.Use)
+	}
+	owner, err := (Owner{
+		UserID: access.Principal.UserID, SessionID: access.Principal.SessionID,
+	}).Normalize()
+	if err != nil {
+		return DataAccess{}, Owner{}, fmt.Errorf("normalize recall trace principal: %w", err)
+	}
+	return access, owner, nil
+}
+
+func validateRecallTraceRecord(record RecallTraceRecord) error {
+	record.ID = strings.TrimSpace(record.ID)
+	if record.ID == "" {
+		return fmt.Errorf("recall trace id is required")
+	}
+	if !validRecallTraceDataUse(record.DataUse) {
+		return fmt.Errorf("invalid recall trace data use %q", record.DataUse)
+	}
+	if !validRecallIntent(record.Intent) {
+		return fmt.Errorf("invalid recall intent %q", record.Intent)
+	}
+	decodedHash, err := hex.DecodeString(record.QueryHash)
+	if err != nil || len(decodedHash) != sha256.Size {
+		return fmt.Errorf("recall trace query hash must be a SHA-256 digest")
+	}
+	if record.QueryBytes < 0 || record.CandidateCount < len(record.Items) || record.SelectedCount < 0 ||
+		record.SelectedCount > record.CandidateCount {
+		return fmt.Errorf("invalid recall trace counts")
+	}
+	if err := validateRecallTraceToken("ranking version", record.RankingVersion, false); err != nil {
+		return err
+	}
+	if record.CreatedAt.IsZero() || record.ExpiresAt.IsZero() || !record.ExpiresAt.After(record.CreatedAt) {
+		return fmt.Errorf("recall trace requires a valid creation time and later expiry")
+	}
+	selected := 0
+	seen := make(map[string]struct{}, len(record.Items))
+	originalRanks := make(map[int]struct{}, len(record.Items))
+	selectedRanks := make(map[int]struct{}, record.SelectedCount)
+	for _, item := range record.Items {
+		if err := validateRecallTraceItem(item); err != nil {
+			return err
+		}
+		key := item.Source + "\x00" + item.ItemID
+		if _, duplicate := seen[key]; duplicate {
+			return fmt.Errorf("duplicate recall trace item %q/%q", item.Source, item.ItemID)
+		}
+		seen[key] = struct{}{}
+		if item.OriginalRank > record.CandidateCount {
+			return fmt.Errorf("recall trace original rank exceeds candidate count")
+		}
+		if _, duplicate := originalRanks[item.OriginalRank]; duplicate {
+			return fmt.Errorf("duplicate recall trace original rank %d", item.OriginalRank)
+		}
+		originalRanks[item.OriginalRank] = struct{}{}
+		if item.SelectedRank > 0 {
+			if item.SelectedRank > record.SelectedCount {
+				return fmt.Errorf("recall trace selected rank exceeds selected count")
+			}
+			if _, duplicate := selectedRanks[item.SelectedRank]; duplicate {
+				return fmt.Errorf("duplicate recall trace selected rank %d", item.SelectedRank)
+			}
+			selectedRanks[item.SelectedRank] = struct{}{}
+			selected++
+		}
+	}
+	if selected != record.SelectedCount {
+		return fmt.Errorf("recall trace selected_count=%d does not match items=%d", record.SelectedCount, selected)
+	}
+	for source, summary := range record.SourceSummary {
+		if err := validateRecallTraceToken("source", source, false); err != nil {
+			return err
+		}
+		if summary.Candidates < 0 || summary.LatencyMS < 0 {
+			return fmt.Errorf("negative recall source summary for %q", source)
+		}
+	}
+	return nil
+}
+
+func validateRecallTraceItem(item RecallTraceItemRecord) error {
+	if err := validateRecallTraceToken("source", item.Source, false); err != nil {
+		return err
+	}
+	if strings.TrimSpace(item.ItemID) == "" {
+		return fmt.Errorf("recall trace item id is required")
+	}
+	if item.OriginalRank < 1 || item.SelectedRank < 0 {
+		return fmt.Errorf("invalid recall trace ranks for %q/%q", item.Source, item.ItemID)
+	}
+	if item.SelectedRank > 0 && item.DropReason != "" {
+		return fmt.Errorf("selected recall trace item %q/%q has a drop reason", item.Source, item.ItemID)
+	}
+	if err := validateRecallTraceToken("drop reason", item.DropReason, true); err != nil {
+		return err
+	}
+	values := []float64{
+		item.ScoreBreakdown.Fusion, item.ScoreBreakdown.Relevance,
+		item.ScoreBreakdown.Quality, item.ScoreBreakdown.Planner,
+		item.ScoreBreakdown.Feedback, item.ScoreBreakdown.DiversityPenalty,
+		item.ScoreBreakdown.Final,
+	}
+	for _, value := range values {
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return fmt.Errorf("non-finite recall trace score for %q/%q", item.Source, item.ItemID)
+		}
+	}
+	return nil
+}
+
+func validateRecallTraceToken(name, value string, allowEmpty bool) error {
+	if value == "" && allowEmpty {
+		return nil
+	}
+	if value == "" || len(value) > 64 {
+		return fmt.Errorf("invalid recall trace %s %q", name, value)
+	}
+	for _, char := range value {
+		if (char >= 'a' && char <= 'z') || (char >= '0' && char <= '9') ||
+			char == '_' || char == '-' || char == '.' || char == ':' {
+			continue
+		}
+		return fmt.Errorf("invalid recall trace %s %q", name, value)
+	}
+	return nil
+}
+
+func validRecallIntent(intent RecallIntent) bool {
+	switch intent {
+	case RecallGeneral, RecallPreference, RecallProcedure, RecallCommitment,
+		RecallHistory, RecallCorrection:
+		return true
+	default:
+		return false
+	}
+}
+
+func validRecallTraceDataUse(use DataUse) bool {
+	switch use {
+	case UsePromptInjection, UseToolSearch, UseEmbedding, UseRemoteLLM,
+		UseLocalLLM, UseTelemetry, UseTraining, UseExport:
+		return true
+	default:
+		return false
+	}
+}
+
+func recallTraceNow(now time.Time) time.Time {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	return now.UTC()
+}
+
+func formatRecallTraceTime(value time.Time) string {
+	return value.UTC().Format(recallTraceTimeLayout)
+}

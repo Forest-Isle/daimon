@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -517,6 +518,179 @@ func TestApplyMigrationIsAtomic(t *testing.T) {
 	}
 	if versions != 0 {
 		t.Fatal("failed migration was recorded as applied")
+	}
+}
+
+func TestRecallTraceMigrationCreatesPrivacySafeOwnerScopedCascadeSchema(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "recall-trace.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	for _, table := range []string{"recall_traces", "recall_trace_items"} {
+		var count int
+		if err := db.QueryRow(`
+			SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, table).
+			Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Fatalf("table %s count=%d", table, count)
+		}
+	}
+
+	columns := map[string]bool{}
+	rows, err := db.Query(`PRAGMA table_info(recall_traces)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, kind string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &kind, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		columns[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, required := range []string{
+		"scope", "user_id", "session_id", "data_use", "intent", "query_hash",
+		"query_bytes", "ranking_version", "candidate_count", "selected_count",
+		"source_summary_json", "created_at", "expires_at",
+	} {
+		if !columns[required] {
+			t.Fatalf("recall_traces missing column %q", required)
+		}
+	}
+	for _, forbidden := range []string{"query", "query_text", "title", "content", "text", "detail"} {
+		if columns[forbidden] {
+			t.Fatalf("recall_traces retained plaintext column %q", forbidden)
+		}
+	}
+	var feedbackColumns int
+	if err := db.QueryRow(`
+		SELECT COUNT(*) FROM pragma_table_info('recall_trace_items')
+		WHERE name = 'feedback_score'`).Scan(&feedbackColumns); err != nil {
+		t.Fatal(err)
+	}
+	if feedbackColumns != 1 {
+		t.Fatal("recall_trace_items missing feedback_score")
+	}
+
+	for _, object := range []struct{ kind, name string }{
+		{"index", "idx_recall_traces_owner_expiry"},
+		{"index", "idx_recall_traces_expiry"},
+		{"trigger", "recall_traces_owner_shape_insert"},
+		{"trigger", "recall_traces_owner_shape_update"},
+	} {
+		var count int
+		if err := db.QueryRow(`
+			SELECT COUNT(*) FROM sqlite_master WHERE type = ? AND name = ?`,
+			object.kind, object.name).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Fatalf("%s %s count=%d", object.kind, object.name, count)
+		}
+	}
+
+	insertTrace := `
+		INSERT INTO recall_traces
+			(id, scope, user_id, session_id, data_use, intent, query_hash,
+			 query_bytes, ranking_version, candidate_count, selected_count,
+			 source_summary_json, created_at, expires_at)
+		VALUES (?, ?, ?, ?, 'tool_search', 'general', ?, 12, 'memory-quality-v4',
+		        1, 1, '{}', '2029-12-01T00:00:00.000000000Z',
+		        '2030-01-01T00:00:00.000000000Z')`
+	queryHash := strings.Repeat("a", 64)
+	if _, err := db.Exec(insertTrace, "trace-valid", "user", "u1", "", queryHash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO recall_trace_items
+			(trace_id, source, item_id, original_rank, selected_rank)
+		VALUES ('trace-valid', 'memory', 'memory-1', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	invalidOwners := []struct{ scope, userID, sessionID string }{
+		{"global", "u1", ""},
+		{"user", "", ""},
+		{"user", "u1", "s1"},
+		{"session", "u1", ""},
+	}
+	for i, owner := range invalidOwners {
+		if _, err := db.Exec(insertTrace, "trace-invalid-"+string(rune('a'+i)),
+			owner.scope, owner.userID, owner.sessionID, queryHash); err == nil {
+			t.Fatalf("owner trigger accepted %+v", owner)
+		}
+	}
+	if _, err := db.Exec(`
+		UPDATE recall_traces SET scope = 'global' WHERE id = 'trace-valid'`); err == nil {
+		t.Fatal("owner update trigger accepted global scope with user_id")
+	}
+
+	if _, err := db.Exec(`DELETE FROM recall_traces WHERE id = 'trace-valid'`); err != nil {
+		t.Fatal(err)
+	}
+	var items int
+	if err := db.QueryRow(`
+		SELECT COUNT(*) FROM recall_trace_items WHERE trace_id = 'trace-valid'`).Scan(&items); err != nil {
+		t.Fatal(err)
+	}
+	if items != 0 {
+		t.Fatalf("trace delete retained %d child items", items)
+	}
+	var applied int
+	if err := db.QueryRow(`
+		SELECT COUNT(*) FROM _migrations WHERE name = '052_recall_trace_persistence.sql'`).
+		Scan(&applied); err != nil {
+		t.Fatal(err)
+	}
+	if applied != 1 {
+		t.Fatalf("recall trace migration applied=%d", applied)
+	}
+}
+
+func TestRecallTraceMigrationIsStrictAndAtomicOnSchemaCollision(t *testing.T) {
+	db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "recall-trace-collision.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`
+		CREATE TABLE _migrations (name TEXT PRIMARY KEY);
+		CREATE TABLE recall_trace_items (id TEXT PRIMARY KEY);`); err != nil {
+		t.Fatal(err)
+	}
+	migration, err := migrationsFS.ReadFile("migrations/052_recall_trace_persistence.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := applyMigration(db, "052_recall_trace_persistence.sql", migration); err == nil {
+		t.Fatal("recall trace migration ignored a colliding table")
+	}
+	var parents int
+	if err := db.QueryRow(`
+		SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='recall_traces'`).
+		Scan(&parents); err != nil {
+		t.Fatal(err)
+	}
+	if parents != 0 {
+		t.Fatal("failed recall trace migration retained partially-created parent table")
+	}
+	var applied int
+	if err := db.QueryRow(`
+		SELECT COUNT(*) FROM _migrations WHERE name='052_recall_trace_persistence.sql'`).
+		Scan(&applied); err != nil {
+		t.Fatal(err)
+	}
+	if applied != 0 {
+		t.Fatal("failed recall trace migration was recorded")
 	}
 }
 
