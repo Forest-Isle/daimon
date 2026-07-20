@@ -150,6 +150,8 @@ func (r *Runner) Execute(ctx context.Context, req agent.CognitiveRequest) (resul
 		return agent.CognitiveOutcome{Status: "failed", Summary: "episode provider unavailable"}, errors.New("episode provider unavailable")
 	}
 
+	ctx = world.WithMemoryOwner(ctx, world.MemoryOwner{UserID: req.UserID, SessionID: req.SessionID})
+
 	// A caller-supplied EpisodeID is a deterministic idempotency key (the trigger
 	// event id). If its outcome already committed, this is a re-delivery after a
 	// crash that happened before the event was marked routed — skip rather than
@@ -195,7 +197,6 @@ func (r *Runner) Execute(ctx context.Context, req agent.CognitiveRequest) (resul
 	actions := &tool.ActionVerification{}
 	ctx = tool.WithActionCollector(ctx, actions)
 	ctx = tool.WithWorldMutationBuffer(ctx, &tool.WorldMutationBuffer{})
-	ctx = world.WithMemoryOwner(ctx, world.MemoryOwner{UserID: req.UserID, SessionID: req.SessionID})
 
 	// Expose this episode's id to the work it dispatches: a sub-agent Spawn made
 	// from a tool call reads it (agent.EpisodeIDFromCtx) to link the child episode
@@ -334,6 +335,19 @@ func (r *Runner) close(ctx context.Context, req agent.CognitiveRequest, episodeI
 
 	if r.world != nil {
 		meta := episodeOutcomeMeta(req)
+		meta.Sensitivity = world.SensitivityForMutations(out.WorldWrites)
+		resolvedSensitivity, resolveErr := r.world.ResolveOutcomeSensitivity(ctx,
+			out.WorldWrites, meta.Sensitivity)
+		if resolveErr != nil {
+			// Classification lookup failure must fail toward confidentiality: the
+			// transactional ApplyOutcome still returns the authoritative write error,
+			// while any fallback audit is protected as secret.
+			meta.Sensitivity = world.MemorySecret
+			slog.Warn("episode: resolve outcome sensitivity failed; protecting fallback",
+				"episode", episodeID, "err", resolveErr)
+		} else {
+			meta.Sensitivity = resolvedSensitivity
+		}
 		meta.Salvaged = out.Salvaged
 		meta.AutoClosed = out.AutoClosed
 		meta.ToolFailures = toolFailures
@@ -347,7 +361,8 @@ func (r *Runner) close(ctx context.Context, req agent.CognitiveRequest, episodeI
 			// FIRST so failEpisode's 500-char truncation can never drop it (a long
 			// model summary must still be recognizable as a failed outcome downstream,
 			// e.g. by the distiller).
-			return r.failEpisode(ctx, req, episodeID, "[world write failed: "+err.Error()+"] "+out.Summary)
+			return r.failEpisodeWithSensitivity(ctx, req, episodeID,
+				"[world write failed: "+err.Error()+"] "+out.Summary, meta.Sensitivity)
 		}
 		r.flushIdentityOutbox(ctx, episodeID)
 	}
@@ -469,13 +484,28 @@ func followUpCommitment(f FollowUp) (world.Mutation, bool) {
 // re-delivery does not double-record. A write failure here is logged, not fatal —
 // the caller still learns the episode failed.
 func (r *Runner) failEpisode(ctx context.Context, req agent.CognitiveRequest, episodeID, summary string) agent.CognitiveOutcome {
+	return r.failEpisodeWithSensitivity(ctx, req, episodeID, summary, world.MemoryPublic)
+}
+
+// failEpisodeWithSensitivity preserves the strictest classification already
+// inferred for a failed outcome. In particular, a malformed secret world write
+// must not make its fallback journal summary visible as public text merely
+// because the original transaction rolled back.
+func (r *Runner) failEpisodeWithSensitivity(
+	ctx context.Context,
+	req agent.CognitiveRequest,
+	episodeID, summary string,
+	sensitivity world.MemorySensitivity,
+) agent.CognitiveOutcome {
 	summary = truncateRunes(strings.TrimSpace(summary), 500)
 	if r.world != nil {
 		// A framework-failed episode is already excluded downstream by its summary
 		// marker (world.ClassifyOutcome → OutcomeFailed); leave meta empty rather than
 		// ascribe tool failures, since it failed for a framework reason
 		// (stream/panic/world write).
-		if err := r.world.ApplyOutcome(ctx, episodeID, nil, summary, episodeOutcomeMeta(req)); err != nil {
+		meta := episodeOutcomeMeta(req)
+		meta.Sensitivity = sensitivity
+		if err := r.world.ApplyOutcome(ctx, episodeID, nil, summary, meta); err != nil {
 			slog.Error("episode: record blocked outcome failed", "episode", episodeID, "err", err)
 		}
 	}

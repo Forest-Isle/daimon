@@ -6,6 +6,12 @@ All notable changes to Daimon are tracked here.
 
 ### Added
 
+- Added Memory Governance V3: deterministic write decisions, candidate/evidence/decision records, typed human-review proposals, same-owner relations, revision CAS, and transactional `world_changes`.
+- Added explainable recall planning with intent-aware source/kind weights, RRF score breakdowns, current-turn conflict suppression, deterministic reranking, MMR-style diversity, quotas, access stats, and privacy-preserving feedback.
+- Added AES-256-GCM secret envelopes for memories, candidates, journal entries, and commitments, with AAD, keyed blind indexes, local/environment key custody, verified migration, and key rotation support.
+- Added lifecycle operations for TTL/quota planning, hot/warm transitions, grace-period purge, bulk forget, purge audit, candidate expiry, storage reporting, and dry-run/apply CLI GC.
+- Added rebuildable exact vector-index generations, atomic activation, incremental change synchronization, health inspection, and persisted maintenance cursors, leases, retries, timeouts, and bounded run history.
+- Added `daimon memory status|vector-rebuild|gc|candidates|accept-candidate|reject-candidate|conflicts|resolve` and owner-binding flags for `daimon mcp serve`.
 - Added the canonical World `memories` aggregate with typed kind/scope/status/sensitivity, owner isolation, provenance, temporal validity, exact deduplication, soft forget/supersede, and FTS5 indexing.
 - Added idempotent import of legacy Markdown memory, including archived and temporally invalid records, per-file failure reporting, and retained source files.
 - Added unified journal/memory embedding backfill with model and dimension versioning, oldest-first scheduling, provider-side batching, bounded query-vector caching, and automatic rebuild after provider changes.
@@ -15,6 +21,11 @@ All notable changes to Daimon are tracked here.
 
 ### Changed
 
+- Memory, journal, commitment, proposal, candidate, change-feed, and purge-audit ownership now uses one exact `global|user|session` shape enforced in code and by SQLite triggers; ownerless legacy user/session rows are repaired to global only during migration/import.
+- Prompt recall now renders memory as escaped, structured, provenance-bearing reference data behind an explicit instruction boundary; current user statements win over stale recalled facts.
+- Private replay sessions are local but training-ineligible; secret replay payloads are reduced to redacted operational metadata, and DPO pair generation excludes non-public sessions.
+- Sleep embedding, vector sync, digest, rollup, reconcile, and lifecycle paths now consume bounded `world_changes` batches and avoid expensive provider calls when no relevant change or backlog exists.
+- Derived digest sensitivity now inherits the strictest input, and stable system memories can no longer move owner partitions or lower sensitivity during updates.
 - Episode recall now uses the actual trigger as its primary query, with autonomous goals as supplemental context; chat goals remain stable system instructions rather than user-controlled prompt text.
 - World is now the only runtime long-term-memory backend. Retrieval performs one RRF pass across memory/journal/commitment lexical and semantic channels; rolled source rows remain reachable as a low-weight archive.
 - The `memory` tool stages save/forget operations with the Outcome transaction and projects staged writes into search/list for read-your-writes behavior.
@@ -25,6 +36,11 @@ All notable changes to Daimon are tracked here.
 
 ### Fixed
 
+- Pending memory candidates and needs-review relations now require exactly one matching typed proposal; missing, terminal, duplicated, or ID-colliding review records fail closed and roll back the enclosing transaction.
+- Vector generation activation and cursor advancement now use checked compare-and-swap semantics, preserving the previous active generation if activation fails.
+- Secret codec replacement is data-race free, and failed storage rotation keeps the previously working live codec.
+- Candidate/proposal expiry and maintenance failure persistence now use caller-injected time and bounded, non-sensitive error classifications.
+- Journal and commitment recall candidates retain their true sensitivity across lexical, fallback, recent, semantic, and indexed-semantic paths.
 - Memory, commitment, and identity tool writes made during an episode no longer survive a failed Outcome transaction or become detached from the episode that produced them.
 - Session-scoped recall now checks both session and user ownership, and model-supplied owner ids are overwritten at the trusted Episode boundary.
 - Synchronous sub-agents now inherit the parent memory user owner while keeping an isolated session, preventing recall gaps and writes into a synthetic `orchestrator` partition.
@@ -34,6 +50,7 @@ All notable changes to Daimon are tracked here.
 
 ### Removed
 
+- Removed runtime compatibility for `scope=user,user_id=''`, the never-shipped cold storage tier, and the unused `journal_only` candidate terminal state.
 - Removed `internal/memory`, including `FileMemoryStore`, Cortex, lifecycle extraction, legacy caches, and the second Agent-side fusion path.
 - Removed dead file-store, BM25/vector-weight, VSS, cache, retention, and fact-extraction configuration keys.
 

@@ -34,7 +34,8 @@ func (j *LifecycleJob) Run(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("forgot %d and purged %d memory records", report.Forgotten, report.Purged), nil
+	return fmt.Sprintf("forgot %d, purged %d, and expired %d memory candidates",
+		report.Forgotten, report.Purged, report.ExpiredCandidates), nil
 }
 
 func (j *LifecycleJob) HasMaintenanceBacklog(ctx context.Context) (bool, error) {
@@ -43,6 +44,7 @@ func (j *LifecycleJob) HasMaintenanceBacklog(ctx context.Context) (bool, error) 
 	}
 	options := j.options
 	options.Now = j.now().UTC()
-	actions, err := j.world.PlanMemoryGC(ctx, options)
-	return len(actions) > 0, err
+	options.DryRun = true
+	report, err := j.world.RunMemoryGC(ctx, options)
+	return len(report.Actions) > 0 || report.ExpiredCandidates > 0, err
 }

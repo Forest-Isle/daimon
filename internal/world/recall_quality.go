@@ -424,7 +424,7 @@ func (s *Store) RecordMemoryFeedback(ctx context.Context, feedback MemoryFeedbac
 	feedback.TraceID = strings.TrimSpace(feedback.TraceID)
 	feedback.MemoryID = strings.TrimSpace(feedback.MemoryID)
 	feedback.Feedback = strings.ToLower(strings.TrimSpace(feedback.Feedback))
-	feedback.Detail = compactLine(feedback.Detail)
+	feedback.Detail = hashedFeedbackDetail(feedback.Detail)
 	if feedback.TraceID == "" {
 		return "", fmt.Errorf("memory feedback requires trace_id")
 	}
@@ -482,4 +482,13 @@ func (s *Store) RecordMemoryFeedback(ctx context.Context, feedback MemoryFeedbac
 	}
 	committed = true
 	return feedback.ID, nil
+}
+
+func hashedFeedbackDetail(detail string) string {
+	detail = compactLine(detail)
+	if detail == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(detail))
+	return "sha256:" + hex.EncodeToString(digest[:])
 }

@@ -46,6 +46,46 @@ func ids(hits []Hit) map[string]bool {
 	return m
 }
 
+func TestRetrieveDerivesOwnerAndSensitivityFromDataAccess(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	for _, record := range []MemoryRecord{
+		{ID: "retrieve-u1-public", Scope: MemoryScopeUser, UserID: "u1", Content: "shared retrieval marker public"},
+		{ID: "retrieve-u1-private", Scope: MemoryScopeUser, UserID: "u1", Content: "shared retrieval marker private", Sensitivity: MemoryPrivate},
+		{ID: "retrieve-u2-public", Scope: MemoryScopeUser, UserID: "u2", Content: "shared retrieval marker foreign"},
+	} {
+		if _, _, err := store.Remember(context.Background(), record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u1ctx := WithPrincipal(context.Background(), Principal{UserID: "u1", SessionID: "s1"})
+	hits, err := store.Retrieve(u1ctx, Query{
+		Text: "shared retrieval marker", Kinds: []string{"semantic"},
+		UserID: "u2", IncludeSecret: true, Limit: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := ids(hits)
+	if len(got) != 2 || !got["memory:retrieve-u1-public"] ||
+		!got["memory:retrieve-u1-private"] || got["memory:retrieve-u2-public"] {
+		t.Fatalf("retrieval owner escalation: %v", got)
+	}
+
+	trainingCtx := WithDataAccess(context.Background(), DataAccess{
+		Principal: Principal{UserID: "u1"}, Use: UseTraining,
+	})
+	hits, err = store.Retrieve(trainingCtx, Query{
+		Text: "shared retrieval marker", Kinds: []string{"semantic"}, Limit: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = ids(hits)
+	if len(got) != 1 || !got["memory:retrieve-u1-public"] {
+		t.Fatalf("training retrieval policy: %v", got)
+	}
+}
+
 func TestRetrieve_FindsAcrossJournalAndCommitments(t *testing.T) {
 	s := seedRetrieval(t)
 	ctx := context.Background()

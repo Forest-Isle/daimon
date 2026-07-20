@@ -134,7 +134,7 @@ func TestReplayRecorderClassifiesPrivateAndRedactsSecretPayloads(t *testing.T) {
 	recorder.now = func() time.Time { return time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC) }
 	defer recorder.Close()
 	if err := recorder.Record(agent.ProviderExchange{
-		SessionID: "private", SystemPrompt: "Read /Users/alice/private/notes.md", ResponseText: "done",
+		SessionID: "private", SystemPrompt: "reference sensitivity=private personal preference", ResponseText: "done",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -146,12 +146,18 @@ func TestReplayRecorderClassifiesPrivateAndRedactsSecretPayloads(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	secretFollowUp := "arbitrary secret follow-up without a credential pattern"
+	if err := recorder.Record(agent.TurnClosed{
+		SessionID: "secret", FinalReply: secretFollowUp,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := recorder.Close(); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "2030-01-02.jsonl")
-	records := waitReplayRecords(t, path, 2)
-	if len(records) != 2 {
+	records := waitReplayRecords(t, path, 3)
+	if len(records) != 3 {
 		t.Fatalf("records=%+v", records)
 	}
 	if records[0].Classification != ClassificationPrivate || records[0].Redacted ||
@@ -162,11 +168,15 @@ func TestReplayRecorderClassifiesPrivateAndRedactsSecretPayloads(t *testing.T) {
 		records[1].TrainingEligible == nil || *records[1].TrainingEligible {
 		t.Fatalf("secret record=%+v", records[1])
 	}
+	if records[2].Classification != ClassificationSecret || !records[2].Redacted ||
+		records[2].TrainingEligible == nil || *records[2].TrainingEligible {
+		t.Fatalf("tainted follow-up=%+v", records[2])
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(raw, []byte(secret)) {
+	if bytes.Contains(raw, []byte(secret)) || bytes.Contains(raw, []byte(secretFollowUp)) {
 		t.Fatalf("secret replay was not redacted: %s", raw)
 	}
 	fileInfo, err := os.Stat(path)

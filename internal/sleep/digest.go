@@ -49,7 +49,7 @@ func (j *DigestJob) Run(ctx context.Context) (string, error) {
 	}
 	written, attempted := 0, 0
 	for _, partition := range partitions {
-		commitments, err := j.world.CommitmentsDigestPartition(ctx, partition, "")
+		commitments, sensitivity, err := j.world.CommitmentsDigestPartition(ctx, partition, "")
 		if err != nil {
 			return "", fmt.Errorf("digest: read commitment partition %q: %w", partition.Key(), err)
 		}
@@ -60,6 +60,12 @@ func (j *DigestJob) Run(ctx context.Context) (string, error) {
 		memories, err := j.world.ListMemoriesPartition(ctx, partition, digestJournalLimit)
 		if err != nil {
 			return "", fmt.Errorf("digest: read memory partition: %w", err)
+		}
+		for _, entry := range entries {
+			sensitivity = stricterDigestSensitivity(sensitivity, entry.Sensitivity)
+		}
+		for _, record := range memories {
+			sensitivity = stricterDigestSensitivity(sensitivity, record.Sensitivity)
 		}
 		content, empty := buildDigestInput(commitments, entries, memories)
 		if empty {
@@ -78,7 +84,7 @@ func (j *DigestJob) Run(ctx context.Context) (string, error) {
 			ID: digestID(partition), Kind: world.MemoryAutobiographical, Scope: partition.Scope,
 			UserID: partition.UserID, SessionID: partition.SessionID,
 			Title: "Consolidated self-digest", Content: digest, Importance: 8,
-			Confidence: 1, Source: "sleep_digest",
+			Confidence: 1, Source: "sleep_digest", Sensitivity: sensitivity,
 		}); err != nil {
 			return "", fmt.Errorf("digest: persist memory partition %q: %w", partition.Key(), err)
 		}
@@ -93,6 +99,23 @@ func (j *DigestJob) Run(ctx context.Context) (string, error) {
 	return fmt.Sprintf("regenerated %d self-digest(s)", written), nil
 }
 
+func stricterDigestSensitivity(a, b world.MemorySensitivity) world.MemorySensitivity {
+	rank := func(value world.MemorySensitivity) int {
+		switch value {
+		case world.MemorySecret:
+			return 3
+		case world.MemoryPrivate:
+			return 2
+		default:
+			return 1
+		}
+	}
+	if rank(b) > rank(a) {
+		return b
+	}
+	return a
+}
+
 func intersectDigestPartitions(available, changed []world.MemoryPartition) []world.MemoryPartition {
 	availableByKey := make(map[string]world.MemoryPartition, len(available))
 	for _, partition := range available {
@@ -105,15 +128,6 @@ func intersectDigestPartitions(available, changed []world.MemoryPartition) []wor
 		}
 	}
 	return result
-}
-
-func hasDigestPartition(partitions []world.MemoryPartition, target world.MemoryPartition) bool {
-	for _, partition := range partitions {
-		if partition == target {
-			return true
-		}
-	}
-	return false
 }
 
 func digestID(partition world.MemoryPartition) string {

@@ -40,7 +40,8 @@ func (s *Store) searchSemanticJournal(ctx context.Context, queryVec []float32, q
 	args := append(kindArgs, visibilityArgs...)
 	args = append(args, versionArgs...)
 	rows, err := s.db.QueryContext(ctx, `
-				SELECT id, kind, summary, detail, occurred_at, scope, user_id, session_id, embedding
+				SELECT id, kind, summary, detail, occurred_at, scope, user_id, session_id,
+				       sensitivity, embedding
 				FROM journal
 				WHERE embedding IS NOT NULL`+rolledUpClause(q.IncludeRolledUp, "rollup_id")+kindSQL+` AND `+visibilitySQL+versionSQL, args...)
 	if err != nil {
@@ -55,8 +56,10 @@ func (s *Store) searchSemanticJournal(ctx context.Context, queryVec []float32, q
 	var candidates []semanticHit
 	for rows.Next() {
 		var id, kind, summary, detail, occurred, scope, userID, sessionID string
+		var sensitivity MemorySensitivity
 		var blob []byte
-		if err := rows.Scan(&id, &kind, &summary, &detail, &occurred, &scope, &userID, &sessionID, &blob); err != nil {
+		if err := rows.Scan(&id, &kind, &summary, &detail, &occurred, &scope, &userID,
+			&sessionID, &sensitivity, &blob); err != nil {
 			return nil, err
 		}
 		similarity := cosineSimilarity(queryVec, deserializeEmbedding(blob))
@@ -68,6 +71,7 @@ func (s *Store) searchSemanticJournal(ctx context.Context, queryVec []float32, q
 				Source: "journal", ID: id, Kind: kind,
 				Title: summary, Text: detail, OccurredAt: occurred,
 				Scope: scope, UserID: userID, SessionID: sessionID,
+				Sensitivity: sensitivity,
 			},
 			similarity: similarity,
 		})
@@ -116,14 +120,15 @@ func (s *Store) searchIndexedJournal(
 		args = append(args, visibilityArgs...)
 		args = append(args, generation.Model, generation.Dimension)
 		row := s.db.QueryRowContext(ctx, `
-			SELECT id, kind, summary, detail, occurred_at, scope, user_id, session_id
+			SELECT id, kind, summary, detail, occurred_at, scope, user_id, session_id,
+			       sensitivity
 			FROM journal
 			WHERE id = ?`+rolledUpClause(q.IncludeRolledUp, "rollup_id")+kindSQL+`
 			  AND `+visibilitySQL+`
 			  AND embedding_model = ? AND embedding_dimension = ?`, args...)
 		var hit Hit
 		if err := row.Scan(&hit.ID, &hit.Kind, &hit.Title, &hit.Text, &hit.OccurredAt,
-			&hit.Scope, &hit.UserID, &hit.SessionID); err != nil {
+			&hit.Scope, &hit.UserID, &hit.SessionID, &hit.Sensitivity); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
 			}

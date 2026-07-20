@@ -520,6 +520,212 @@ func TestApplyMigrationIsAtomic(t *testing.T) {
 	}
 }
 
+func TestMemoryGovernanceUpgradeFromMemoryV2BackfillsReviewProposals(t *testing.T) {
+	db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "memory-v2-upgrade.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE _migrations (
+		name TEXT PRIMARY KEY, applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := migrationsFS.ReadDir("migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyRange := func(first, last string) {
+		t.Helper()
+		for _, entry := range entries {
+			if entry.Name() < first || entry.Name() > last {
+				continue
+			}
+			data, readErr := migrationsFS.ReadFile("migrations/" + entry.Name())
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if err := applyMigration(db, entry.Name(), data); err != nil {
+				t.Fatalf("apply %s: %v", entry.Name(), err)
+			}
+		}
+	}
+
+	applyRange("000", "045_memory_v2.sql")
+	if _, err := db.Exec(`
+		INSERT INTO memories (id, kind, content, content_hash)
+		VALUES ('v2-memory', 'semantic', 'preserve me', 'v2-hash');
+		INSERT INTO proposals (id, title, created_at, action_kind)
+		VALUES ('legacy-proposal', 'legacy proposal', 1, 'episode');
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	applyRange("046_memory_governance_v3.sql", "049_memory_vector_maintenance.sql")
+	if _, err := db.Exec(`
+		INSERT INTO memory_candidates
+			(id, memory_id, kind, scope, user_id, content, content_hash,
+			 sensitivity, decision_state)
+		VALUES ('candidate-upgrade', 'memory-upgrade', 'profile', 'user', 'u1',
+		        'candidate text', 'candidate-hash', 'private', 'pending');
+		INSERT INTO proposals
+			(id, title, created_at, action_kind, scope, user_id, source_kind, source_ref)
+		VALUES ('proposal-relation-upgrade', 'review relation', 1, 'episode',
+		        'user', 'u1', 'memory_relation', 'relation-upgrade');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE memories SET scope='user', user_id='' WHERE id='v2-memory'`); err != nil {
+		t.Fatal(err)
+	}
+	applyRange("050_memory_review_proposals.sql", "051_memory_owner_invariants.sql")
+
+	var revision int
+	var confirmation, tier, memoryScope string
+	if err := db.QueryRow(`
+		SELECT revision, confirmation_state, storage_tier, scope
+		FROM memories WHERE id = 'v2-memory'`).Scan(
+		&revision, &confirmation, &tier, &memoryScope); err != nil {
+		t.Fatal(err)
+	}
+	if revision != 1 || confirmation != "confirmed" || tier != "hot" || memoryScope != "global" {
+		t.Fatalf("upgraded memory revision=%d confirmation=%q tier=%q scope=%q",
+			revision, confirmation, tier, memoryScope)
+	}
+	var actionKind, actionRef, sourceKind, sourceRef, scope, userID, sensitivity string
+	var candidateCreatedAt, candidateExpiresAt string
+	if err := db.QueryRow(`
+		SELECT created_at, COALESCE(expires_at, '')
+		FROM memory_candidates WHERE id = 'candidate-upgrade'`).Scan(
+		&candidateCreatedAt, &candidateExpiresAt); err != nil {
+		t.Fatal(err)
+	}
+	var expirySeconds int64
+	if err := db.QueryRow(`
+		SELECT CAST(strftime('%s', expires_at) AS INTEGER) -
+		       CAST(strftime('%s', created_at) AS INTEGER)
+		FROM memory_candidates WHERE id = 'candidate-upgrade'`).Scan(&expirySeconds); err != nil {
+		t.Fatal(err)
+	}
+	if candidateCreatedAt == "" || candidateExpiresAt == "" ||
+		expirySeconds != int64((30*24*time.Hour)/time.Second) {
+		t.Fatalf("candidate created_at=%q expires_at=%q delta=%d",
+			candidateCreatedAt, candidateExpiresAt, expirySeconds)
+	}
+	if err := db.QueryRow(`
+		SELECT action_kind, action_ref, source_kind, source_ref, scope, user_id, sensitivity
+		FROM proposals WHERE id = 'proposal_candidate-upgrade'`).Scan(
+		&actionKind, &actionRef, &sourceKind, &sourceRef, &scope, &userID, &sensitivity); err != nil {
+		t.Fatal(err)
+	}
+	if actionKind != "memory_candidate" || actionRef != "candidate-upgrade" ||
+		sourceKind != "memory_candidate" || sourceRef != "candidate-upgrade" ||
+		scope != "user" || userID != "u1" || sensitivity != "private" {
+		t.Fatalf("backfilled candidate proposal action=%s/%s source=%s/%s owner=%s/%s sensitivity=%s",
+			actionKind, actionRef, sourceKind, sourceRef, scope, userID, sensitivity)
+	}
+	if err := db.QueryRow(`
+		SELECT action_kind, action_ref FROM proposals
+		WHERE id = 'proposal-relation-upgrade'`).Scan(&actionKind, &actionRef); err != nil {
+		t.Fatal(err)
+	}
+	if actionKind != "memory_relation" || actionRef != "relation-upgrade" {
+		t.Fatalf("upgraded relation proposal action=%s/%s", actionKind, actionRef)
+	}
+	for _, name := range []string{
+		"046_memory_governance_v3.sql", "047_memory_recall_quality.sql",
+		"048_memory_privacy_lifecycle.sql", "049_memory_vector_maintenance.sql",
+		"050_memory_review_proposals.sql", "051_memory_owner_invariants.sql",
+	} {
+		var applied int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM _migrations WHERE name = ?`, name).Scan(&applied); err != nil {
+			t.Fatal(err)
+		}
+		if applied != 1 {
+			t.Fatalf("migration %s applied=%d", name, applied)
+		}
+	}
+	if err := migrate(db); err != nil {
+		t.Fatalf("reopen migrations are not idempotent: %v", err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO memories (id, kind, scope, content, content_hash)
+		VALUES ('invalid-owner', 'semantic', 'user', 'bad', 'bad')`); err == nil {
+		t.Fatal("owner-shape trigger accepted user scope without user_id")
+	}
+}
+
+func TestMemoryReviewProposalMigrationFailsAtomicallyOnProposalIDCollision(t *testing.T) {
+	db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "proposal-collision.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`
+		CREATE TABLE _migrations (name TEXT PRIMARY KEY);
+		CREATE TABLE memory_candidates (
+			id TEXT PRIMARY KEY,
+			memory_id TEXT NOT NULL DEFAULT '',
+			kind TEXT NOT NULL,
+			scope TEXT NOT NULL,
+			user_id TEXT NOT NULL DEFAULT '',
+			session_id TEXT NOT NULL DEFAULT '',
+			sensitivity TEXT NOT NULL DEFAULT 'public',
+			decision_state TEXT NOT NULL,
+			created_at DATETIME NOT NULL DEFAULT (datetime('now')),
+			expires_at DATETIME
+		);
+		CREATE TABLE proposals (
+			id TEXT PRIMARY KEY,
+			title TEXT NOT NULL DEFAULT '',
+			body TEXT NOT NULL DEFAULT '',
+			action_plan TEXT NOT NULL DEFAULT '',
+			urgency INTEGER NOT NULL DEFAULT 0,
+			source_commitment TEXT NOT NULL DEFAULT '',
+			state TEXT NOT NULL DEFAULT 'pending',
+			created_at INTEGER NOT NULL DEFAULT 0,
+			expires_at INTEGER NOT NULL DEFAULT 0,
+			decided_at INTEGER NOT NULL DEFAULT 0,
+			action_kind TEXT NOT NULL DEFAULT 'episode',
+			action_ref TEXT NOT NULL DEFAULT '',
+			scope TEXT NOT NULL DEFAULT 'global',
+			user_id TEXT NOT NULL DEFAULT '',
+			session_id TEXT NOT NULL DEFAULT '',
+			sensitivity TEXT NOT NULL DEFAULT 'public',
+			source_kind TEXT NOT NULL DEFAULT '',
+			source_ref TEXT NOT NULL DEFAULT '',
+			revision INTEGER NOT NULL DEFAULT 1
+		);
+		INSERT INTO memory_candidates (id, kind, scope, decision_state)
+		VALUES ('candidate-collision', 'profile', 'global', 'pending');
+		INSERT INTO proposals (id, title)
+		VALUES ('proposal_candidate-collision', 'unrelated legacy proposal');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	migration, err := migrationsFS.ReadFile("migrations/050_memory_review_proposals.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := applyMigration(db, "050_memory_review_proposals.sql", migration); err == nil {
+		t.Fatal("migration succeeded despite a colliding unrelated proposal id")
+	}
+	var expiresAt sql.NullString
+	if err := db.QueryRow(`SELECT expires_at FROM memory_candidates WHERE id='candidate-collision'`).Scan(&expiresAt); err != nil {
+		t.Fatal(err)
+	}
+	if expiresAt.Valid {
+		t.Fatalf("failed migration retained partial candidate expiry %q", expiresAt.String)
+	}
+	var applied int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM _migrations WHERE name='050_memory_review_proposals.sql'`).Scan(&applied); err != nil {
+		t.Fatal(err)
+	}
+	if applied != 0 {
+		t.Fatal("failed migration was recorded as applied")
+	}
+}
+
 func TestIsAlreadyAppliedError(t *testing.T) {
 	if !isAlreadyAppliedError(&mockError{msg: "duplicate column name: foo"}) {
 		t.Error("expected true for 'duplicate column name'")

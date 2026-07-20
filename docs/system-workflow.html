@@ -1028,7 +1028,7 @@
           <div class="stat"><strong>1</strong><span>组合根：`internal/gateway.New` 装配所有运行时能力</span></div>
           <div class="stat"><strong>2</strong><span>主入口：同步聊天链 + 异步自治链</span></div>
           <div class="stat"><strong>9</strong><span>可切换闭环，覆盖启动、聊天、自治、工具、交账、sleep、提案、回放、自检</span></div>
-          <div class="stat"><strong>43</strong><span>嵌入式 SQLite 迁移，承载 session、world、events、action、proposals、costs</span></div>
+          <div class="stat"><strong>45</strong><span>嵌入式 SQLite 迁移，承载 session、world、memory governance、events、action、proposals、costs</span></div>
         </div>
         <div id="truthGrid" class="truth-grid" aria-label="当前代码事实"></div>
       </section>
@@ -1236,10 +1236,10 @@
         name: "World",
         pkg: "internal/world",
         color: "#158f6a",
-        summary: "唯一事实源。身份层、事项层、journal 层共同承载传记、承诺、事实、outcome、纠正和 rollup。",
-        entries: ["internal/world/world.go:124 ApplyOutcome", "internal/world/retrieve.go:49 Retrieve", "internal/world/world.go: applyMutations", "internal/world/embedding.go", "internal/tool/world.go"],
-        works: ["ApplyOutcome 先 claim journal_outcome_<episodeID>，再事务性应用 WorldWrites，防止非幂等 mutation 双写。", "Retrieve 跨 journal + commitments 做 FTS5/BM25 与向量 RRF 融合，FTS5 不可用降级 LIKE。", "world_read/world_edit/commitment 工具让模型自编辑世界，但审计行 append-only 受 kind 守卫保护。"],
-        data: ["~/.daimon/world/identity/digest.md", "commitments", "journal", "journal_fts / commitments_fts", "OutcomeMeta"]
+        summary: "唯一事实源。以精确 owner、Evidence/Policy/Candidate、Relation/CAS、lifecycle 和增量变更流治理身份、承诺、事实与审计。",
+        entries: ["internal/world/world.go: ApplyOutcome", "internal/world/governance_store.go", "internal/world/conflict.go", "internal/world/retrieve.go", "internal/world/lifecycle.go", "internal/tool/world.go"],
+        works: ["ApplyOutcome claim 后把 canonical/candidate/evidence/relation/proposal/world_changes 与 Outcome 同事务提交。", "Retrieve 先做 owner/sensitivity hard filter，再经 planner、lexical/semantic RRF、确定性 rerank、current-turn filter 与 MMR/quota。", "revision CAS 和 typed proposal 让冲突不静默覆盖；secret 排除 FTS/vector/prompt/replay/DPO。"],
+        data: ["memories / candidates / evidence / relations", "commitments", "journal", "world_changes", "maintenance state", "OutcomeMeta"]
       },
       values: {
         name: "Values",
@@ -1335,10 +1335,10 @@
         name: "Memory",
         pkg: "internal/world + internal/embedding",
         color: "#1b8ba8",
-        summary: "World 拥有唯一运行时长期记忆后端：可变 memories 与 append-only journal、commitments 在一次 RRF 中融合。",
-        entries: ["internal/gateway/subsystem_memory.go", "internal/world/memory.go", "internal/world/retrieve.go", "internal/world/context.go", "internal/embedding/provider.go", "internal/tool/memory.go"],
-        works: ["InitMemorySystem 注入 World store，幂等导入旧 Markdown，并注册 canonical memory 工具。", "Composer 只调用一次 ContextAssembler，Agent 不再预取或二次融合。", "Sleep 维护 owner 隔离的 digest/reconcile/embedding，软失效历史保留。"],
-        data: ["memories", "memories_fts", "journal embeddings", "memory_legacy_imports", "scope / owner / status"]
+        summary: "Memory Governance V3：模型推断先候选、已验证事实入 canonical；召回可解释，secret envelope，生命周期与向量维护可运维。",
+        entries: ["internal/world/governance_types.go", "internal/world/governance_store.go", "internal/world/recall_quality.go", "internal/world/secret_codec.go", "internal/world/vector_index.go", "internal/tool/memory.go"],
+        works: ["确定性 write policy 把 user/tool evidence 与 model inference 分开，candidate/relation 通过 typed proposal 人签。", "ContextAssembler 渲染带 provenance/trust/revision 的 untrusted references，当前用户陈述优先。", "world_changes 驱动 embedding/vector/digest/rollup/reconcile/lifecycle；无变化时不调用昂贵 provider。"],
+        data: ["memories / candidates / evidence / relations", "FTS + exact vector generations", "AES-GCM envelopes", "world_changes / cursors / leases"]
       },
       mcp: {
         name: "MCP",
@@ -1502,6 +1502,9 @@
       ["attention_feedback", "SQLite", "proposal dismiss / attention commands", "SynthesizeRulesJob", "路由纠正样本，驱动 rules.yaml 合成。", "internal/store/migrations/030_attention_feedback.sql"],
       ["workflow_step_cache", "SQLite", "workflow executor", "Workflow replay cache", "确定性 DAG step 复用和预算控制。", "internal/store/migrations/026_workflow_step_cache.sql"],
       ["memories / memories_fts", "SQLite + FTS5", "World memory writes / legacy importer / Sleep", "ContextAssembler / memory tool / MCP", "带 owner、scope、生命周期、敏感度与向量版本的 canonical 长期记忆。", "internal/store/migrations/045_memory_v2.sql"],
+      ["memory_candidates / evidence / relations / decisions", "SQLite", "MemoryWritePolicy / ConflictResolver / user review", "World governance / proposals", "不确定写、可信证据、关系与决定审计；candidate 不进普通 recall。", "internal/store/migrations/046_memory_governance_v3.sql"],
+      ["world_changes / maintenance_job_state", "SQLite", "canonical World mutations / incremental wrappers", "Sleep jobs", "有界增量输入、cursor、lease、backoff 与崩溃续跑。", "internal/store/migrations/046_memory_governance_v3.sql"],
+      ["vector_index_generations / entries", "SQLite derived index", "Embed/VectorIndex jobs", "semantic retrieval", "可重建 exact O(N) generation；原子切换失败保留旧 active。", "internal/store/migrations/049_memory_vector_maintenance.sql"],
       ["memory_legacy_imports", "SQLite", "World legacy importer", "启动迁移 / daimon memory migrate-legacy", "以 source_path + content_hash 保证旧 Markdown 导入幂等，不删源文件。", "internal/store/migrations/045_memory_v2.sql"],
       ["~/.daimon/world", "Files", "world.Identity / values.Store / sleep jobs", "episode composer / ValueGate", "人可读身份摘要、价值条目、规则和世界文件根。", "internal/appdir/appdir.go"],
       ["~/.daimon/replays/*.jsonl", "Files", "telemetry.JSONLWriter", "daimon replay / canary / rescore", "Provider/Tool/Turn 录制语料。", "internal/telemetry/jsonl.go"]
@@ -1915,12 +1918,12 @@
             persist: "cycle 结果按 job 分别落 world/proposals/skills/rules。",
             failure: "job panic 被隔离并记录，后续 job 仍可继续。"
           }),
-          step("world", "世界维护", "Embed、Digest、Drift、Rollup、Reconcile 维护向量、owner 自摘要、values drift、journal rollup 与记忆和解。", "internal/sleep/digest.go", {
+          step("world", "世界维护", "world_changes + cursor/lease 驱动 Embed、Vector、Digest、Rollup、Reconcile、Lifecycle；Drift 保持独立价值检查。", "internal/sleep/maintenance.go", {
             edges: ["sleep-world", "world-store", "values-action"],
             input: "world memories、journal、commitments、values markdown。",
-            output: "更新后的 autobiographical digest、embeddings、rollup、drifting values 与和解结果。",
-            persist: "~/.daimon/world 与 SQLite memories/journal/commitments。",
-            failure: "维护失败应留下错误信号，不应产生半可信事实。"
+            output: "更新后的 digest、embedding/exact generation、rollup、lifecycle 与和解结果。",
+            persist: "canonical World + derived vector generation + maintenance cursor/run。",
+            failure: "失败写标准化 error + 指数 backoff；owner 隔离，旧 active generation 继续服务。"
           }),
           step("skills", "蒸馏候选", "Distill 扫重复且干净的 outcome 模式，Promote 生成 inert SKILL.md 草稿。", "internal/sleep/distill.go", {
             edges: ["sleep-world", "skills-tool"],

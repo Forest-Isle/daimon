@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -95,6 +96,14 @@ func TestRetrieveTracksAccessAndOwnerAwareFeedback(t *testing.T) {
 	})
 	if err != nil || feedbackID == "" {
 		t.Fatalf("feedback id=%q err=%v", feedbackID, err)
+	}
+	var storedDetail string
+	if err := store.db.QueryRow(`SELECT detail FROM memory_feedback WHERE id = ?`, feedbackID).
+		Scan(&storedDetail); err != nil {
+		t.Fatal(err)
+	}
+	if storedDetail == "answered the preference question" || !strings.HasPrefix(storedDetail, "sha256:") {
+		t.Fatalf("feedback detail retained free text: %q", storedDetail)
 	}
 	stats, err = store.GetMemoryAccessStats(ctxU1, "memory_recall_stats")
 	if err != nil || stats.LastFeedback != "helpful" {

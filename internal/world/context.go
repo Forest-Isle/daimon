@@ -107,7 +107,11 @@ func (a *ContextAssembler) AssembleContext(ctx context.Context, req RecallReques
 	if a == nil || a.store == nil {
 		retrieveErr = fmt.Errorf("world context retrieval: store unavailable")
 	} else {
-		hits, retrievalTrace, err := a.store.RetrieveWithTrace(ctx, Query{
+		access := DataAccessFromContext(ctx, UsePromptInjection)
+		promptCtx := WithDataAccess(ctx, DataAccess{
+			Principal: access.Principal, Use: UsePromptInjection,
+		})
+		hits, retrievalTrace, err := a.store.RetrieveWithTrace(promptCtx, Query{
 			Text: query, Kinds: req.Kinds, Scopes: req.Scopes,
 			UserID: req.UserID, SessionID: req.SessionID,
 			IncludeSecret: req.IncludeSecret, Limit: limit * 3,
@@ -271,7 +275,10 @@ func packRecallCandidates(candidates []RecallCandidate, limit, budget int) (stri
 		return "", nil, 0
 	}
 	contentBudget := budget - headerTokens - 1
-	perItemBudget := contentBudget / min(limit, 4)
+	// Divide by the number of entries that can actually be selected. Using the
+	// configured limit alone needlessly truncated a lone high-value result as if
+	// three more entries were guaranteed to follow.
+	perItemBudget := contentBudget / min(min(limit, len(candidates)), 4)
 	if perItemBudget < 16 {
 		perItemBudget = 16
 	}
@@ -336,8 +343,9 @@ func formatRecallCandidate(candidate RecallCandidate) string {
 	} else if candidate.ConflictState != "" && candidate.ConflictState != ConflictNone {
 		state = string(candidate.ConflictState)
 	}
-	return fmt.Sprintf("- [%s id=%s trust=%s state=%s rev=%d] %s", label,
-		compactLine(candidate.ID), trust, state, candidate.Revision, strconv.Quote(content))
+	sensitivity := defaultSensitivity(candidate.Sensitivity)
+	return fmt.Sprintf("- [%s id=%s sensitivity=%s trust=%s state=%s rev=%d] %s", label,
+		compactLine(candidate.ID), sensitivity, trust, state, candidate.Revision, strconv.Quote(content))
 }
 
 func filterCurrentTurnConflicts(current string, candidates []RecallCandidate) []RecallCandidate {

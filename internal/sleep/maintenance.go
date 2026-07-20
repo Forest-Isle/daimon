@@ -85,6 +85,7 @@ func (j *OwnerIncrementalJob) Run(ctx context.Context) (string, error) {
 	if j == nil || j.base == nil || j.base.world == nil || j.base.job == nil {
 		return "", fmt.Errorf("owner incremental maintenance requires world store and job")
 	}
+	ctx = world.WithMaintenanceAccess(ctx)
 	partitions, err := j.base.world.ListMemoryPartitions(ctx)
 	if err != nil {
 		return "", err

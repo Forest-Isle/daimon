@@ -10,7 +10,7 @@ ALTER TABLE memories ADD COLUMN trust_level TEXT NOT NULL DEFAULT 'unknown'
 ALTER TABLE memories ADD COLUMN conflict_state TEXT NOT NULL DEFAULT 'none'
     CHECK (conflict_state IN ('none', 'contested', 'needs_review'));
 ALTER TABLE memories ADD COLUMN storage_tier TEXT NOT NULL DEFAULT 'hot'
-    CHECK (storage_tier IN ('hot', 'warm', 'cold'));
+    CHECK (storage_tier IN ('hot', 'warm'));
 ALTER TABLE memories ADD COLUMN expires_at DATETIME;
 ALTER TABLE memories ADD COLUMN actor_type TEXT NOT NULL DEFAULT '';
 ALTER TABLE memories ADD COLUMN encrypted_payload BLOB;
@@ -66,7 +66,7 @@ CREATE TABLE IF NOT EXISTS memory_candidates (
     actor_type TEXT NOT NULL DEFAULT 'model',
     source_episode TEXT NOT NULL DEFAULT '',
     decision_state TEXT NOT NULL DEFAULT 'pending'
-        CHECK (decision_state IN ('pending', 'accepted', 'rejected', 'journal_only', 'expired')),
+        CHECK (decision_state IN ('pending', 'accepted', 'rejected', 'expired')),
     reason_codes_json TEXT NOT NULL DEFAULT '[]',
     metadata_json TEXT NOT NULL DEFAULT '{}',
     created_at DATETIME NOT NULL DEFAULT (datetime('now')),

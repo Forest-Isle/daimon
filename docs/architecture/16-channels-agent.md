@@ -78,7 +78,7 @@ runKernel(ch, sess, msg, transcript):
 
 `Invoke` 闭包 = `invokeTool`：经拦截链（权限/审批/hook/verify/action/审计）+ 事件录制。这保证 episode 工具调用与 legacy 路径同治理。
 
-聊天的 `Goal` 固定为 `"Respond to the user's message"`，真实用户文本只放在 `Trigger` 与 transcript 中：这样 ContextAssembler 能用本轮消息召回，又不会把不可信用户文本复制到 system prompt 的 Goal 段。Agent 不再预取或融合记忆；episode Composer 使用 request 中的 user/session owner 只调用一次 World `ContextAssembler`。session scope 同时精确匹配 sessionID 与 userID；user scope 限当前 owner，并兼容迁移期 `user_id=''` 的本地旧数据；secret 不进自动召回。
+聊天的 `Goal` 固定为 `"Respond to the user's message"`，真实用户文本只放在 `Trigger` 与 transcript 中：这样 ContextAssembler 能用本轮消息召回，又不会把不可信用户文本复制到 system prompt 的 Goal 段。Agent 不再预取或融合记忆；episode Composer 使用 request 中的 user/session principal 只调用一次 World `ContextAssembler`。session scope 精确匹配 sessionID（row 若带 userID 还必须同时匹配），user scope 只限当前 owner；运行时已移除 `user_id=''` 通配兼容，旧数据仅在 migration/import adapter 映射 global。secret 不进自动召回，private 需要 authenticated owner。
 
 ### RunInternalEpisode — 自治事件路径
 

@@ -133,6 +133,27 @@ func TestMemoryToolStagedForgetHidesCommittedRecord(t *testing.T) {
 	}
 }
 
+func TestMemoryToolCannotMutateVisibleGlobalMemory(t *testing.T) {
+	_, store, _ := openToolWorldTestDB(t)
+	if _, _, err := store.Remember(context.Background(), world.MemoryRecord{
+		ID: "memory-global-read-only", Scope: world.MemoryScopeGlobal, Content: "shared",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	buffer := &WorldMutationBuffer{}
+	ctx := world.WithMemoryOwner(context.Background(), world.MemoryOwner{UserID: "u1", SessionID: "s1"})
+	ctx = WithWorldMutationBuffer(ctx, buffer)
+	result, err := NewMemoryTool(store).Execute(ctx, []byte(`{
+		"operation":"delete","memory_id":"memory-global-read-only","expected_revision":1
+	}`))
+	if err != nil || result.Error == "" {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	if len(buffer.Snapshot()) != 0 {
+		t.Fatalf("global mutation staged: %+v", buffer.Snapshot())
+	}
+}
+
 func TestMemoryToolStagesDuplicatePolicyMergeAtomically(t *testing.T) {
 	_, store, _ := openToolWorldTestDB(t)
 	ctx := context.Background()
@@ -172,7 +193,10 @@ func TestMemoryToolStagesDuplicatePolicyMergeAtomically(t *testing.T) {
 		world.OutcomeMeta{Scope: world.MemoryScopeUser, UserID: "u1", SessionID: "s1"}); err != nil {
 		t.Fatal(err)
 	}
-	after, err := store.GetMemory(context.Background(), "memory-policy")
+	secretCtx := world.WithDataAccess(context.Background(), world.DataAccess{
+		Principal: world.Principal{UserID: "u1"}, Use: world.UseToolSearch, IncludeSecret: true,
+	})
+	after, err := store.GetMemory(secretCtx, "memory-policy")
 	if err != nil || after.Sensitivity != world.MemorySecret || after.Importance != 10 {
 		t.Fatalf("committed policy=%+v err=%v", after, err)
 	}

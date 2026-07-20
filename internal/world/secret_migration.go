@@ -24,11 +24,16 @@ func (s *Store) ConfigureSecretStorage(ctx context.Context, provider SecretKeyPr
 	if err := s.ensure(); err != nil {
 		return SecretMigrationReport{}, err
 	}
+	s.secretConfigureLock.Lock()
+	defer s.secretConfigureLock.Unlock()
+	if err := requirePartitionMaintenance(ctx); err != nil {
+		return SecretMigrationReport{}, err
+	}
 	if provider == nil {
 		return SecretMigrationReport{}, ErrSecretKeyUnavailable
 	}
-	s.SetSecretKeyProvider(provider)
-	ctx = s.withSecretCodec(ctx)
+	codec := NewSecretCodec(provider)
+	ctx = withSecretCodec(ctx, codec)
 	keyID, _, err := provider.CurrentKey(ctx)
 	if err != nil {
 		return SecretMigrationReport{}, err
@@ -66,14 +71,21 @@ func (s *Store) ConfigureSecretStorage(ctx context.Context, provider SecretKeyPr
 	}
 	for _, raw := range memories {
 		if raw.encryptionVersion == secretEnvelopeVersion && raw.encryptionKeyID == keyID &&
-			raw.Title == "" && raw.Content == "" && len(raw.encryptedPayload) > 0 {
+			raw.Title == "" && raw.Content == "" && raw.Source == "" && len(raw.Metadata) == 0 &&
+			len(raw.encryptedPayload) > 0 {
 			continue
 		}
 		plaintext := raw
 		if raw.encryptionVersion > 0 || len(raw.encryptedPayload) > 0 {
-			plaintext, err = s.secretCodec.openMemory(ctx, "memory", raw)
+			plaintext, err = codec.openMemory(ctx, "memory", raw)
 			if err != nil {
 				return report, err
+			}
+			if plaintext.Source == "" {
+				plaintext.Source = raw.Source
+			}
+			if len(plaintext.Metadata) == 0 && len(raw.Metadata) > 0 {
+				plaintext.Metadata = raw.Metadata
 			}
 		}
 		storage, _, err := prepareMemoryStorage(ctx, plaintext, "memory")
@@ -82,7 +94,7 @@ func (s *Store) ConfigureSecretStorage(ctx context.Context, provider SecretKeyPr
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE memories
-			SET title = '', content = '', content_hash = ?, metadata_json = '{}',
+				SET title = '', content = '', source = '', content_hash = ?, metadata_json = '{}',
 			    embedding = NULL, embedding_model = '', embedding_dimension = 0,
 			    encrypted_payload = ?, encryption_key_id = ?, encryption_nonce = ?,
 			    encryption_version = ?, blind_index = ?
@@ -101,14 +113,18 @@ func (s *Store) ConfigureSecretStorage(ctx context.Context, provider SecretKeyPr
 	for _, candidate := range candidates {
 		raw := candidate.Record
 		if raw.encryptionVersion == secretEnvelopeVersion && raw.encryptionKeyID == keyID &&
-			raw.Title == "" && raw.Content == "" && len(raw.encryptedPayload) > 0 {
+			raw.Title == "" && raw.Content == "" && len(raw.Metadata) == 0 &&
+			len(raw.encryptedPayload) > 0 {
 			continue
 		}
 		plaintext := raw
 		if raw.encryptionVersion > 0 || len(raw.encryptedPayload) > 0 {
-			plaintext, err = s.secretCodec.openMemory(ctx, "candidate:"+candidate.ID, raw)
+			plaintext, err = codec.openMemory(ctx, "candidate:"+candidate.ID, raw)
 			if err != nil {
 				return report, err
+			}
+			if len(plaintext.Metadata) == 0 && len(raw.Metadata) > 0 {
+				plaintext.Metadata = raw.Metadata
 			}
 		}
 		storage, _, err := prepareMemoryStorage(ctx, plaintext, "candidate:"+candidate.ID)
@@ -165,7 +181,7 @@ func (s *Store) ConfigureSecretStorage(ctx context.Context, provider SecretKeyPr
 	}
 	for _, raw := range commitments {
 		if raw.encryptionVersion == secretEnvelopeVersion && raw.encryptionKeyID == keyID &&
-			raw.Title == "" && raw.Body == "" && len(raw.encryptedPayload) > 0 {
+			raw.Title == "" && raw.Body == "" && raw.Horizon == "" && len(raw.encryptedPayload) > 0 {
 			continue
 		}
 		plaintext := raw
@@ -174,6 +190,9 @@ func (s *Store) ConfigureSecretStorage(ctx context.Context, provider SecretKeyPr
 			if err != nil {
 				return report, err
 			}
+			if plaintext.Horizon == "" {
+				plaintext.Horizon = raw.Horizon
+			}
 		}
 		storage, err := prepareCommitmentStorage(ctx, plaintext)
 		if err != nil {
@@ -181,7 +200,7 @@ func (s *Store) ConfigureSecretStorage(ctx context.Context, provider SecretKeyPr
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE commitments
-			SET title = '', body = '', encrypted_payload = ?, encryption_key_id = ?,
+				SET title = '', body = '', horizon = '', encrypted_payload = ?, encryption_key_id = ?,
 			    encryption_nonce = ?, encryption_version = ?
 			WHERE id = ? AND sensitivity = 'secret'`, storage.encryptedPayload,
 			storage.encryptionKeyID, storage.encryptionNonce, storage.encryptionVersion,
@@ -197,6 +216,9 @@ func (s *Store) ConfigureSecretStorage(ctx context.Context, provider SecretKeyPr
 		return report, fmt.Errorf("commit secret migration: %w", err)
 	}
 	committed = true
+	// Switch the live store only after every row has been successfully migrated
+	// and verified. A bad replacement provider must not evict a working codec.
+	s.secretCodec.Store(codec)
 
 	if report.MemoriesEncrypted+report.CandidatesEncrypted+report.JournalsEncrypted+
 		report.CommitmentsEncrypted > 0 {
@@ -301,18 +323,18 @@ func verifySecretStorage(ctx context.Context, tx *sql.Tx) error {
 	var invalid int
 	if err := tx.QueryRowContext(ctx, `
 		SELECT
-		  (SELECT COUNT(*) FROM memories
-		   WHERE sensitivity = 'secret' AND
-		     (title != '' OR content != '' OR metadata_json != '{}' OR encrypted_payload IS NULL OR encryption_version != 1)) +
+			  (SELECT COUNT(*) FROM memories
+			   WHERE sensitivity = 'secret' AND
+			     (title != '' OR content != '' OR source != '' OR metadata_json != '{}' OR encrypted_payload IS NULL OR encryption_version != 1)) +
 		  (SELECT COUNT(*) FROM memory_candidates
 		   WHERE sensitivity = 'secret' AND
 		     (title != '' OR content != '' OR metadata_json != '{}' OR encrypted_payload IS NULL OR encryption_version != 1)) +
 		  (SELECT COUNT(*) FROM journal
 		   WHERE sensitivity = 'secret' AND
 		     (summary != '' OR detail != '' OR encrypted_payload IS NULL OR encryption_version != 1)) +
-		  (SELECT COUNT(*) FROM commitments
-		   WHERE sensitivity = 'secret' AND
-		     (title != '' OR body != '' OR encrypted_payload IS NULL OR encryption_version != 1))`).Scan(&invalid); err != nil {
+			  (SELECT COUNT(*) FROM commitments
+			   WHERE sensitivity = 'secret' AND
+			     (title != '' OR body != '' OR horizon != '' OR encrypted_payload IS NULL OR encryption_version != 1))`).Scan(&invalid); err != nil {
 		return fmt.Errorf("verify encrypted secret storage: %w", err)
 	}
 	if invalid != 0 {

@@ -137,7 +137,7 @@ func TestWorldReadToolSectionsAndValidation(t *testing.T) {
 
 func TestCommitmentToolActionsAndValidation(t *testing.T) {
 	_, store, _ := openToolWorldTestDB(t)
-	ctx := context.Background()
+	ctx := world.WithPrincipal(context.Background(), world.Principal{UserID: "u1"})
 	tool := NewCommitmentTool(store)
 
 	create, err := tool.Execute(ctx, []byte(`{"action":"create","kind":"routine","title":"Daily review","body":"Check plan","due_at":"2030-01-02T00:00:00Z","horizon":"day"}`))

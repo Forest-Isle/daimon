@@ -194,7 +194,7 @@ store:
 memory:
   enabled: true
   # Migration input only; runtime memory lives in the World SQLite store.
-  storage_dir: ~/.daimon/memory
+  storage_dir: ~/.daimon/memory  # migration-only legacy Markdown source
   embedding_model: text-embedding-3-small
   openai_api_key: ${OPENAI_API_KEY}
   semantic_retrieval: false

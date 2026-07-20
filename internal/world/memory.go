@@ -100,6 +100,7 @@ type MemoryQuery struct {
 	IncludeSecret     bool
 	AllOwners         bool
 	Limit             int
+	includePrivate    bool
 }
 
 // NormalizeMemoryRecord applies canonical defaults and validates one memory
@@ -130,22 +131,13 @@ func NormalizeMemoryRecord(record MemoryRecord) (MemoryRecord, error) {
 	default:
 		return MemoryRecord{}, fmt.Errorf("invalid memory kind %q", record.Kind)
 	}
-	if record.Scope == "" {
-		record.Scope = MemoryScopeUser
+	owner, err := (Owner{
+		Scope: record.Scope, UserID: record.UserID, SessionID: record.SessionID,
+	}).Normalize()
+	if err != nil {
+		return MemoryRecord{}, fmt.Errorf("normalize memory owner: %w", err)
 	}
-	switch record.Scope {
-	case MemoryScopeSession:
-		if record.SessionID == "" {
-			return MemoryRecord{}, fmt.Errorf("session-scoped memory requires session_id")
-		}
-	case MemoryScopeUser:
-		record.SessionID = ""
-	case MemoryScopeGlobal:
-		record.UserID = ""
-		record.SessionID = ""
-	default:
-		return MemoryRecord{}, fmt.Errorf("invalid memory scope %q", record.Scope)
-	}
+	record.Scope, record.UserID, record.SessionID = owner.Scope, owner.UserID, owner.SessionID
 	if record.Status == "" {
 		record.Status = MemoryActive
 	}
@@ -220,7 +212,7 @@ func NormalizeMemoryRecord(record MemoryRecord) (MemoryRecord, error) {
 		record.StorageTier = StorageHot
 	}
 	switch record.StorageTier {
-	case StorageHot, StorageWarm, StorageCold:
+	case StorageHot, StorageWarm:
 	default:
 		return MemoryRecord{}, fmt.Errorf("invalid memory storage tier %q", record.StorageTier)
 	}
@@ -418,7 +410,7 @@ func prepareMemoryStorage(ctx context.Context, record MemoryRecord, purpose stri
 	if err != nil {
 		return MemoryRecord{}, "", fmt.Errorf("encrypt secret memory %q: %w", record.ID, err)
 	}
-	record.Title, record.Content, record.Metadata = "", "", nil
+	record.Title, record.Content, record.Source, record.Metadata = "", "", "", nil
 	record.contentHash = sealed.blindIndex
 	record.encryptedPayload = sealed.payload
 	record.encryptionKeyID = sealed.keyID
@@ -455,7 +447,7 @@ func mergeDuplicateMemoryPolicy(
 		}
 		if _, err := exec.ExecContext(ctx, `
 			UPDATE memories
-			SET title = '', content = '', content_hash = ?, metadata_json = '{}',
+			SET title = '', content = '', source = '', content_hash = ?, metadata_json = '{}',
 			    sensitivity = 'secret', importance = ?, confidence = ?, embedding = NULL,
 			    embedding_model = '', embedding_dimension = 0, encrypted_payload = ?,
 			    encryption_key_id = ?, encryption_nonce = ?, encryption_version = ?,
@@ -497,9 +489,28 @@ func stricterMemorySensitivity(a, b MemorySensitivity) MemorySensitivity {
 // upsertMemoryByID is reserved for stable system memories such as the sleep
 // digest. User/model writes use remember/supersede so history remains explicit.
 func upsertMemoryByID(ctx context.Context, exec sqlExecer, record MemoryRecord) error {
+	return upsertMemoryByIDAtRevision(ctx, exec, record, 0)
+}
+
+func upsertMemoryByIDAtRevision(ctx context.Context, exec sqlExecer, record MemoryRecord, expectedRevision int) error {
 	record, err := NormalizeMemoryRecord(record)
 	if err != nil {
 		return err
+	}
+	var currentOwner Owner
+	var currentSensitivity MemorySensitivity
+	err = queryRowContext(ctx, exec, `
+		SELECT scope, user_id, session_id, sensitivity
+		FROM memories WHERE id = ?`, record.ID).Scan(
+		&currentOwner.Scope, &currentOwner.UserID, &currentOwner.SessionID,
+		&currentSensitivity)
+	if err == nil {
+		if currentOwner != ownerFromMemory(record) {
+			return fmt.Errorf("stable memory %q cannot move between owners", record.ID)
+		}
+		record.Sensitivity = stricterMemorySensitivity(currentSensitivity, record.Sensitivity)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("read stable memory %q policy: %w", record.ID, err)
 	}
 	storage, metadata, err := prepareMemoryStorage(ctx, record, "memory")
 	if err != nil {
@@ -516,7 +527,7 @@ func upsertMemoryByID(ctx context.Context, exec sqlExecer, record MemoryRecord) 
 			expires_at = ?, actor_type = ?, encrypted_payload = ?, encryption_key_id = ?,
 			encryption_nonce = ?, encryption_version = ?, blind_index = ?,
 			revision = revision + 1, updated_at = ?
-		WHERE id = ?`,
+		WHERE id = ?`+memoryRevisionPredicate(expectedRevision),
 		storage.Kind, storage.Scope, storage.UserID, storage.SessionID, storage.Title,
 		storage.Content, storage.contentHash, storage.Sensitivity, storage.Importance,
 		storage.Confidence, storage.Source, storage.SourceEpisode, storage.ValidFrom,
@@ -524,7 +535,7 @@ func upsertMemoryByID(ctx context.Context, exec sqlExecer, record MemoryRecord) 
 		storage.ConflictState, storage.StorageTier, nullableMemoryTime(storage.ExpiresAt),
 		storage.ActorType, storage.encryptedPayload, storage.encryptionKeyID,
 		storage.encryptionNonce, storage.encryptionVersion, storage.blindIndex,
-		storage.UpdatedAt, storage.ID)
+		storage.UpdatedAt, storage.ID, nullableExpectedRevision(expectedRevision))
 	if err != nil {
 		return fmt.Errorf("update stable memory %q: %w", record.ID, err)
 	}
@@ -535,8 +546,25 @@ func upsertMemoryByID(ctx context.Context, exec sqlExecer, record MemoryRecord) 
 	if affected > 0 {
 		return nil
 	}
+	if expectedRevision > 0 {
+		return fmt.Errorf("memory %q changed since revision %d", record.ID, expectedRevision)
+	}
 	_, _, err = rememberMemory(ctx, exec, record)
 	return err
+}
+
+func memoryRevisionPredicate(expectedRevision int) string {
+	if expectedRevision > 0 {
+		return " AND revision = ?"
+	}
+	return " AND ? IS NULL"
+}
+
+func nullableExpectedRevision(expectedRevision int) any {
+	if expectedRevision <= 0 {
+		return nil
+	}
+	return expectedRevision
 }
 
 func nullableMemoryTime(value string) any {
@@ -570,12 +598,12 @@ func (s *Store) ForgetMemoryCAS(ctx context.Context, id string, expectedRevision
 			_ = tx.Rollback()
 		}
 	}()
-	record, err := memoryOwnerByID(ctx, tx, id)
+	record, err := memoryLifecycleRecordByID(ctx, tx, id)
 	if err != nil {
 		return fmt.Errorf("read memory for forget: %w", err)
 	}
 	access := DataAccessFromContext(ctx, UseToolSearch)
-	if !access.AllOwners && !recordVisibleToPrincipal(record, access.Principal) {
+	if !access.AllOwners && !recordOwnedByPrincipal(record, access.Principal) {
 		return fmt.Errorf("memory %q not found in current owner scope", id)
 	}
 	if record.Status != MemoryActive {
@@ -584,7 +612,7 @@ func (s *Store) ForgetMemoryCAS(ctx context.Context, id string, expectedRevision
 	if expectedRevision == 0 {
 		expectedRevision = record.Revision
 	}
-	forgotten, err := forgetMemoryAtRevision(ctx, tx, id, MemoryForgotten, expectedRevision)
+	forgotten, err := forgetLifecycleRecord(ctx, tx, record, expectedRevision)
 	if err != nil {
 		return err
 	}
@@ -673,13 +701,17 @@ func (s *Store) SupersedeMemoryCAS(ctx context.Context, oldID string, expectedRe
 			_ = tx.Rollback()
 		}
 	}()
-	old, err := memoryOwnerByID(ctx, tx, oldID)
+	oldMeta, err := memoryLifecycleRecordByID(ctx, tx, oldID)
 	if err != nil {
 		return "", false, fmt.Errorf("read superseded memory: %w", err)
 	}
 	access := DataAccessFromContext(ctx, UseToolSearch)
-	if !access.AllOwners && !recordVisibleToPrincipal(old, access.Principal) {
+	if !access.AllOwners && !recordOwnedByPrincipal(oldMeta, access.Principal) {
 		return "", false, fmt.Errorf("memory %q not found in current owner scope", oldID)
+	}
+	old, err := memoryOwnerByID(ctx, tx, oldID)
+	if err != nil {
+		return "", false, fmt.Errorf("open superseded memory: %w", err)
 	}
 	if expectedRevision == 0 {
 		expectedRevision = old.Revision
@@ -748,6 +780,9 @@ func (s *Store) SupersedeMemoryCAS(ctx context.Context, oldID string, expectedRe
 // Remember or SupersedeMemory so their history remains explicit.
 func (s *Store) PutSystemMemory(ctx context.Context, record MemoryRecord) error {
 	if err := s.ensure(); err != nil {
+		return err
+	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
 		return err
 	}
 	ctx = s.withSecretCodec(ctx)
@@ -819,6 +854,9 @@ func (s *Store) ReconcileMemoriesCAS(ctx context.Context, staleID string, staleR
 	if err := s.ensure(); err != nil {
 		return err
 	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
+		return err
+	}
 	ctx = s.withSecretCodec(ctx)
 	staleID, canonicalID = strings.TrimSpace(staleID), strings.TrimSpace(canonicalID)
 	if staleID == "" || canonicalID == "" || staleID == canonicalID {
@@ -857,10 +895,15 @@ func (s *Store) ReconcileMemoriesCAS(ctx context.Context, staleID string, staleR
 	if stale.Revision != staleRevision || canonical.Revision != canonicalRevision {
 		return fmt.Errorf("memory reconciliation snapshot is stale")
 	}
-	stale, err = forgetMemoryAtRevision(ctx, tx, staleID, MemorySuperseded, staleRevision)
+	forgotten, err := retireLifecycleRecord(ctx, tx, MemoryRecord{
+		ID: stale.ID, Kind: stale.Kind, Scope: stale.Scope, UserID: stale.UserID,
+		SessionID: stale.SessionID, Status: stale.Status, Sensitivity: stale.Sensitivity,
+		Revision: stale.Revision, SourceEpisode: stale.SourceEpisode, StorageTier: stale.StorageTier,
+	}, MemorySuperseded, staleRevision)
 	if err != nil {
 		return err
 	}
+	stale.Status, stale.StorageTier, stale.Revision = forgotten.Status, forgotten.StorageTier, forgotten.Revision
 	detail := "superseded content: " + compactLine(stale.Content)
 	if reason = compactLine(reason); reason != "" {
 		detail += " | reason: " + reason
@@ -918,9 +961,7 @@ func supersedeMemoryAtRevision(ctx context.Context, exec sqlExecer, oldID string
 	if replacement.Kind == "" {
 		replacement.Kind = old.Kind
 	}
-	if replacement.Sensitivity == "" {
-		replacement.Sensitivity = old.Sensitivity
-	}
+	replacement.Sensitivity = stricterMemorySensitivity(old.Sensitivity, replacement.Sensitivity)
 	if replacement.Importance == 0 {
 		replacement.Importance = old.Importance
 	}
@@ -939,18 +980,24 @@ func (s *Store) GetMemory(ctx context.Context, id string) (MemoryRecord, error) 
 		return MemoryRecord{}, err
 	}
 	ctx = s.withSecretCodec(ctx)
-	record, err := scanMemoryRow(ctx, s.db.QueryRowContext(ctx, memorySelect+` WHERE id = ?`, strings.TrimSpace(id)))
-	if err != nil {
-		return MemoryRecord{}, err
-	}
 	access := DataAccessFromContext(ctx, UseToolSearch)
+	where := []string{"id = ?"}
+	args := []any{strings.TrimSpace(id)}
 	if !access.AllOwners {
-		if !recordVisibleToPrincipal(record, access.Principal) ||
-			!(DataHandlingPolicy{}).Allows(record.Sensitivity, access.Use, access.Principal, access.IncludeSecret) {
-			return MemoryRecord{}, sql.ErrNoRows
-		}
+		visibility, visibilityArgs := worldMemoryVisibility(nil, access.Principal.SessionID,
+			access.Principal.UserID, "")
+		where = append(where, visibility)
+		args = append(args, visibilityArgs...)
 	}
-	return record, nil
+	policy := DataHandlingPolicy{}
+	if !policy.Allows(MemoryPrivate, access.Use, access.Principal, false) {
+		where = append(where, "sensitivity != 'private'")
+	}
+	if !policy.Allows(MemorySecret, access.Use, access.Principal, access.IncludeSecret) {
+		where = append(where, "sensitivity != 'secret'")
+	}
+	return scanMemoryRow(ctx, s.db.QueryRowContext(ctx,
+		memorySelect+` WHERE `+strings.Join(where, " AND "), args...))
 }
 
 func (s *Store) ListMemories(ctx context.Context, q MemoryQuery) ([]MemoryRecord, error) {
@@ -959,15 +1006,14 @@ func (s *Store) ListMemories(ctx context.Context, q MemoryQuery) ([]MemoryRecord
 	}
 	ctx = s.withSecretCodec(ctx)
 	access := DataAccessFromContext(ctx, UseToolSearch)
-	if q.AllOwners && !access.AllOwners {
-		q.AllOwners = false
-	}
-	if !q.AllOwners && q.UserID == "" && q.SessionID == "" && !access.AllOwners {
+	q.AllOwners = q.AllOwners && access.AllOwners
+	if !q.AllOwners && !access.AllOwners {
 		q.UserID, q.SessionID = access.Principal.UserID, access.Principal.SessionID
 	}
-	if q.IncludeSecret && !(DataHandlingPolicy{}).Allows(MemorySecret, access.Use, access.Principal, access.IncludeSecret) && !access.AllOwners {
-		q.IncludeSecret = false
-	}
+	policy := DataHandlingPolicy{}
+	q.IncludeSecret = q.IncludeSecret &&
+		policy.Allows(MemorySecret, access.Use, access.Principal, access.IncludeSecret)
+	q.includePrivate = policy.Allows(MemoryPrivate, access.Use, access.Principal, false)
 	where, args := memoryQueryWhere(q, "")
 	limit := q.Limit
 	if limit <= 0 {
@@ -1063,7 +1109,7 @@ func memoryQueryWhere(q MemoryQuery, prefix string) (string, []any) {
 	if !q.IncludeSecret {
 		where = append(where, col("sensitivity")+" != 'secret'")
 	}
-	if q.UserID == "" && !q.AllOwners {
+	if !q.includePrivate || (q.UserID == "" && !q.AllOwners) {
 		where = append(where, col("sensitivity")+" != 'private'")
 	}
 	return strings.Join(where, " AND "), args
@@ -1095,10 +1141,8 @@ func worldMemoryVisibility(scopes []MemoryScope, sessionID, userID, prefix strin
 				args = append(args, sessionID, userID)
 			}
 		case MemoryScopeUser:
-			if userID == "" {
-				clauses = append(clauses, "("+col("scope")+" = 'user' AND "+col("user_id")+" = '')")
-			} else {
-				clauses = append(clauses, "("+col("scope")+" = 'user' AND ("+col("user_id")+" = ? OR "+col("user_id")+" = ''))")
+			if userID != "" {
+				clauses = append(clauses, "("+col("scope")+" = 'user' AND "+col("user_id")+" = ?)")
 				args = append(args, userID)
 			}
 		case MemoryScopeGlobal:
@@ -1111,22 +1155,24 @@ func worldMemoryVisibility(scopes []MemoryScope, sessionID, userID, prefix strin
 	return "(" + strings.Join(clauses, " OR ") + ")", args
 }
 
-func memoryVisibleToOwner(ctx context.Context, exec sqlExecer, id string, owner OutcomeMeta) error {
+func memoryWritableToOutcomeOwner(ctx context.Context, exec sqlExecer, id string, owner OutcomeMeta) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return fmt.Errorf("memory id is required")
 	}
-	visibility, args := worldMemoryVisibility(nil, owner.SessionID, owner.UserID, "")
-	args = append([]any{id}, args...)
-	var count int
-	if err := queryRowContext(ctx, exec,
-		`SELECT COUNT(1) FROM memories WHERE id = ? AND `+visibility, args...).Scan(&count); err != nil {
-		return fmt.Errorf("check memory %q visibility: %w", id, err)
+	record, err := memoryLifecycleRecordByID(ctx, exec, id)
+	if err != nil {
+		return fmt.Errorf("read memory %q owner: %w", id, err)
 	}
-	if count == 0 {
-		return fmt.Errorf("memory %q not found in current owner scope", id)
+	principal := Principal{UserID: owner.UserID, SessionID: owner.SessionID}
+	if (principal.UserID != "" || principal.SessionID != "") &&
+		recordOwnedByPrincipal(record, principal) {
+		return nil
 	}
-	return nil
+	if principal.UserID == "" && principal.SessionID == "" && record.Scope == MemoryScopeGlobal {
+		return nil
+	}
+	return fmt.Errorf("memory %q not found in current owner scope", id)
 }
 
 func memoryOwnerByID(ctx context.Context, exec sqlExecer, id string) (MemoryRecord, error) {

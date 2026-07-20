@@ -82,13 +82,37 @@ func TestModelInferenceCandidatePromotionIsOwnerBoundAndAudited(t *testing.T) {
 	if candidate.Record.Scope != MemoryScopeUser || candidate.Record.UserID != "u1" || candidate.Record.Confidence != 0.35 {
 		t.Fatalf("candidate owner/policy=%+v", candidate)
 	}
+	var proposalState, actionKind, actionRef, sourceKind, sourceRef string
+	if err := store.db.QueryRow(`
+		SELECT state, action_kind, action_ref, source_kind, source_ref
+		FROM proposals WHERE id = ?`, "proposal_"+candidate.ID).Scan(
+		&proposalState, &actionKind, &actionRef, &sourceKind, &sourceRef); err != nil {
+		t.Fatal(err)
+	}
+	if proposalState != "pending" || actionKind != "memory_candidate" || actionRef != candidate.ID ||
+		sourceKind != "memory_candidate" || sourceRef != candidate.ID {
+		t.Fatalf("candidate proposal state=%q action=%s/%s source=%s/%s",
+			proposalState, actionKind, actionRef, sourceKind, sourceRef)
+	}
 	u2ctx := WithPrincipal(context.Background(), Principal{UserID: "u2", SessionID: "s2"})
+	if foreign, err := store.ListMemoryCandidates(u2ctx, CandidatePending,
+		MemoryOwner{UserID: "u1", SessionID: "s1"}, 10); err != nil || len(foreign) != 0 {
+		t.Fatalf("foreign candidate query=%+v err=%v", foreign, err)
+	}
 	if _, err := store.DecideMemoryCandidate(u2ctx, candidate.ID, true); err == nil {
 		t.Fatal("foreign owner accepted candidate")
 	}
 	memoryID, err := store.DecideMemoryCandidate(u1ctx, candidate.ID, true)
 	if err != nil || memoryID != "memory_inferred" {
 		t.Fatalf("promote=%q err=%v", memoryID, err)
+	}
+	var proposalRevision int
+	if err := store.db.QueryRow(`SELECT state, revision FROM proposals WHERE id = ?`,
+		"proposal_"+candidate.ID).Scan(&proposalState, &proposalRevision); err != nil {
+		t.Fatal(err)
+	}
+	if proposalState != "accepted" || proposalRevision != 2 {
+		t.Fatalf("accepted candidate proposal state=%q revision=%d", proposalState, proposalRevision)
 	}
 	stored, err := store.GetMemory(u1ctx, memoryID)
 	if err != nil || stored.TrustLevel != TrustUserConfirmed || stored.ConfirmationState != ConfirmationConfirmed {
@@ -106,6 +130,62 @@ func TestModelInferenceCandidatePromotionIsOwnerBoundAndAudited(t *testing.T) {
 	}
 	if evidence == 0 || decisions < 2 || changes < 3 {
 		t.Fatalf("audit evidence=%d decisions=%d changes=%d", evidence, decisions, changes)
+	}
+}
+
+func TestMemoryCandidateRequiresProposalAndIsPartitionIdempotent(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	modelContext := func(userID string) context.Context {
+		ctx := WithPrincipal(context.Background(), Principal{UserID: userID})
+		return WithMemoryWriteContext(ctx, MemoryWriteContext{
+			Actor: ActorModel, EvidenceType: EvidenceModelInference,
+			SourceEpisode: "candidate-partition-episode",
+		})
+	}
+	record := MemoryRecord{ID: "shared-candidate-id", Content: "same inferred preference"}
+	u1, err := store.SubmitMemory(modelContext("u1"), record)
+	if err != nil || !u1.Created || u1.CandidateID == "" {
+		t.Fatalf("u1 result=%+v err=%v", u1, err)
+	}
+	u1Retry, err := store.SubmitMemory(modelContext("u1"), record)
+	if err != nil || u1Retry.Created || u1Retry.CandidateID != u1.CandidateID {
+		t.Fatalf("u1 retry=%+v err=%v", u1Retry, err)
+	}
+	u2, err := store.SubmitMemory(modelContext("u2"), record)
+	if err != nil || !u2.Created || u2.CandidateID == "" || u2.CandidateID == u1.CandidateID {
+		t.Fatalf("u2 result=%+v err=%v", u2, err)
+	}
+	var candidates, proposals, proposedChanges int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM memory_candidates`).Scan(&candidates); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM proposals WHERE source_kind='memory_candidate'`).Scan(&proposals); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRow(`
+		SELECT COUNT(*) FROM world_changes
+		WHERE aggregate_kind='memory_candidate' AND change_kind='proposed'`).Scan(&proposedChanges); err != nil {
+		t.Fatal(err)
+	}
+	if candidates != 2 || proposals != 2 || proposedChanges != 2 {
+		t.Fatalf("candidates=%d proposals=%d changes=%d", candidates, proposals, proposedChanges)
+	}
+
+	if _, err := store.db.Exec(`DELETE FROM proposals WHERE source_ref = ?`, u1.CandidateID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DecideMemoryCandidate(modelContext("u1"), u1.CandidateID, true); err == nil ||
+		!strings.Contains(err.Error(), "no pending review proposal") {
+		t.Fatalf("candidate without proposal err=%v", err)
+	}
+	var state string
+	if err := store.db.QueryRow(`SELECT decision_state FROM memory_candidates WHERE id = ?`,
+		u1.CandidateID).Scan(&state); err != nil || state != "pending" {
+		t.Fatalf("candidate state=%q err=%v", state, err)
+	}
+	if _, err := store.GetMemory(WithPrincipal(context.Background(), Principal{UserID: "u1"}),
+		record.ID); !isNoRows(err) {
+		t.Fatalf("proposal-less decision leaked canonical memory: %v", err)
 	}
 }
 
@@ -203,6 +283,38 @@ func TestCommitmentAndJournalOwnerPolicy(t *testing.T) {
 	}
 }
 
+func TestOutcomeMetadataQueriesAreOwnerBoundWithoutDecryptingSecret(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	meta := OutcomeMeta{
+		Scope: MemoryScopeUser, UserID: "u1", ParentEpisodeID: "parent-secret",
+		Actor: ActorModel, Sensitivity: MemorySecret,
+	}
+	if err := store.ApplyOutcome(context.Background(), "owner-secret-outcome", nil,
+		"secret outcome summary", meta); err != nil {
+		t.Fatal(err)
+	}
+	u1 := WithPrincipal(context.Background(), Principal{UserID: "u1"})
+	u2 := WithPrincipal(context.Background(), Principal{UserID: "u2"})
+	if exists, err := store.OutcomeExists(u1, "owner-secret-outcome"); err != nil || !exists {
+		t.Fatalf("owner outcome exists=%v err=%v", exists, err)
+	}
+	if exists, err := store.JournalExists(u1, "journal_outcome_owner-secret-outcome"); err != nil || !exists {
+		t.Fatalf("owner journal exists=%v err=%v", exists, err)
+	}
+	if parent, err := store.OutcomeParentEpisodeID(u1, "owner-secret-outcome"); err != nil || parent != "parent-secret" {
+		t.Fatalf("owner parent=%q err=%v", parent, err)
+	}
+	if exists, err := store.OutcomeExists(u2, "owner-secret-outcome"); err != nil || exists {
+		t.Fatalf("foreign outcome exists=%v err=%v", exists, err)
+	}
+	if exists, err := store.JournalExists(u2, "journal_outcome_owner-secret-outcome"); err != nil || exists {
+		t.Fatalf("foreign journal exists=%v err=%v", exists, err)
+	}
+	if parent, err := store.OutcomeParentEpisodeID(u2, "owner-secret-outcome"); err != nil || parent != "" {
+		t.Fatalf("foreign parent=%q err=%v", parent, err)
+	}
+}
+
 func TestDirectMemoryCommandsEmitChangesAndEnforceCAS(t *testing.T) {
 	store := NewStore(openWorldTestDB(t).DB)
 	id, created, err := store.Remember(context.Background(), MemoryRecord{ID: "memory_direct", Content: "direct fact"})
@@ -232,6 +344,65 @@ func TestDirectMemoryCommandsEmitChangesAndEnforceCAS(t *testing.T) {
 	forgotten, err := store.GetMemory(context.Background(), id)
 	if err != nil || forgotten.Status != MemoryForgotten || forgotten.Revision != record.Revision+1 {
 		t.Fatalf("forgotten=%+v err=%v", forgotten, err)
+	}
+}
+
+func TestOrdinaryPrincipalCannotMutateVisibleGlobalAggregates(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	for _, record := range []MemoryRecord{
+		{ID: "global-active", Scope: MemoryScopeGlobal, Content: "shared global"},
+		{ID: "global-forgotten", Scope: MemoryScopeGlobal, Content: "retired global", Status: MemoryForgotten},
+		{ID: "u1-owned", Scope: MemoryScopeUser, UserID: "u1", Content: "owned"},
+	} {
+		if _, _, err := store.Remember(context.Background(), record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.CreateCommitment(context.Background(), Commitment{
+		ID: "global-commitment", Scope: MemoryScopeGlobal, Kind: "project",
+		Title: "shared", State: "active",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	u1ctx := WithPrincipal(context.Background(), Principal{UserID: "u1", SessionID: "s1"})
+	if err := store.ForgetMemory(u1ctx, "global-active"); err == nil {
+		t.Fatal("ordinary principal forgot a global memory")
+	}
+	if _, _, err := store.SupersedeMemoryCAS(u1ctx, "global-active", 1,
+		MemoryRecord{Content: "forged replacement"}); err == nil {
+		t.Fatal("ordinary principal superseded a global memory")
+	}
+	if err := store.RestoreMemory(u1ctx, "global-forgotten", 1); err == nil {
+		t.Fatal("ordinary principal restored a global memory")
+	}
+	if err := store.PurgeMemory(u1ctx, "global-forgotten", 1, "forged deletion"); err == nil {
+		t.Fatal("ordinary principal purged a global memory")
+	}
+	if err := store.UpdateCommitmentCAS(u1ctx, "global-commitment", 1,
+		map[string]any{"state": "done"}); err == nil {
+		t.Fatal("ordinary principal updated a global commitment")
+	}
+	if _, err := store.RelateMemories(u1ctx, MemoryRelation{
+		LeftMemoryID: "u1-owned", RightMemoryID: "global-active",
+		RelationType: RelationSupports,
+	}); err == nil {
+		t.Fatal("ordinary principal related an owned memory to global state")
+	}
+
+	if err := store.ApplyOutcome(context.Background(), "episode-global-forgery", []Mutation{{
+		Op: "memory.forget", Target: "global-active", ExpectedRevision: 1,
+	}}, "forged mutation", OutcomeMeta{
+		Scope: MemoryScopeUser, UserID: "u1", SessionID: "s1",
+		Actor: ActorModel, EvidenceType: EvidenceUserExplicit, ExplicitMemoryIntent: true,
+	}); err == nil {
+		t.Fatal("user outcome mutated global memory")
+	}
+	var status MemoryStatus
+	if err := store.db.QueryRow(`SELECT status FROM memories WHERE id='global-active'`).Scan(&status); err != nil || status != MemoryActive {
+		t.Fatalf("global status=%s err=%v", status, err)
+	}
+	if exists, err := store.OutcomeExists(context.Background(), "episode-global-forgery"); err != nil || exists {
+		t.Fatalf("failed forged outcome persisted: exists=%v err=%v", exists, err)
 	}
 }
 
@@ -354,6 +525,91 @@ func TestWriteTimeConflictResolverHandlesCorrectionCoexistenceAndUncertainty(t *
 	}
 	if acceptedProposal != 1 {
 		t.Fatalf("accepted conflict proposals=%d", acceptedProposal)
+	}
+}
+
+func TestNeedsReviewRelationFailsClosedWithoutProposal(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	verifiedCtx := WithMemoryWriteContext(context.Background(), MemoryWriteContext{
+		Actor: ActorVerifiedTool, EvidenceType: EvidenceToolVerified,
+	})
+	base := MemoryRecord{
+		ID: "review-base", Kind: MemorySemantic, Scope: MemoryScopeGlobal,
+		Content: "service region is east", Metadata: map[string]string{
+			"entity": "service", "attribute": "region",
+		},
+	}
+	if _, err := store.SubmitMemory(verifiedCtx, base); err != nil {
+		t.Fatal(err)
+	}
+	conflict, err := store.SubmitMemory(verifiedCtx, MemoryRecord{
+		ID: "review-conflict", Kind: MemorySemantic, Scope: MemoryScopeGlobal,
+		Content: "service region is west", Metadata: map[string]string{
+			"entity": "service", "attribute": "region",
+		},
+	})
+	if err != nil || len(conflict.Relations) != 1 {
+		t.Fatalf("conflict=%+v err=%v", conflict, err)
+	}
+	relationID := conflict.Relations[0]
+	if _, err := store.db.Exec(`DELETE FROM proposals WHERE source_ref = ?`, relationID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ResolveMemoryRelation(context.Background(), relationID, true,
+		"review-conflict", "operator review"); err == nil ||
+		!strings.Contains(err.Error(), "no pending review proposal") {
+		t.Fatalf("proposal-less relation resolution err=%v", err)
+	}
+	relation, err := store.GetMemoryRelation(context.Background(), relationID)
+	if err != nil || relation.DecisionState != "needs_review" {
+		t.Fatalf("relation=%+v err=%v", relation, err)
+	}
+	for _, id := range []string{"review-base", "review-conflict"} {
+		record, err := store.GetMemory(context.Background(), id)
+		if err != nil || record.Status != MemoryActive || record.ConflictState != ConflictNeedsReview {
+			t.Fatalf("memory %s=%+v err=%v", id, record, err)
+		}
+	}
+}
+
+func TestConflictProposalIDCollisionRollsBackMemoryWrite(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	verifiedCtx := WithMemoryWriteContext(context.Background(), MemoryWriteContext{
+		Actor: ActorVerifiedTool, EvidenceType: EvidenceToolVerified,
+	})
+	base := MemoryRecord{
+		ID: "collision-base", Kind: MemorySemantic, Scope: MemoryScopeGlobal,
+		Content: "service region is east", Metadata: map[string]string{
+			"entity": "service", "attribute": "region",
+		},
+	}
+	if _, err := store.SubmitMemory(verifiedCtx, base); err != nil {
+		t.Fatal(err)
+	}
+	reviewRelationID := relationID("collision-new", base.ID, RelationUncertain, 2, 2)
+	if _, err := store.db.Exec(`
+		INSERT INTO proposals (id, title, created_at, action_kind)
+		VALUES (?, 'unrelated legacy proposal', 1, 'episode')`, "proposal_"+reviewRelationID); err != nil {
+		t.Fatal(err)
+	}
+	_, err := store.SubmitMemory(verifiedCtx, MemoryRecord{
+		ID: "collision-new", Kind: MemorySemantic, Scope: MemoryScopeGlobal,
+		Content: "service region is west", Metadata: map[string]string{
+			"entity": "service", "attribute": "region",
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "is not the pending review") {
+		t.Fatalf("conflicting write error=%v", err)
+	}
+	if _, err := store.GetMemory(context.Background(), "collision-new"); !isNoRows(err) {
+		t.Fatalf("failed conflict write left new memory behind: %v", err)
+	}
+	stored, err := store.GetMemory(context.Background(), base.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Revision != 1 || stored.ConflictState != ConflictNone {
+		t.Fatalf("failed conflict write mutated base memory: %+v", stored)
 	}
 }
 

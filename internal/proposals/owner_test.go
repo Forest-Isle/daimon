@@ -23,6 +23,12 @@ func TestProposalInheritsCommitmentOwnerAndRejectsForeignDecision(t *testing.T) 
 	}
 	u1ctx := world.WithPrincipal(context.Background(), world.Principal{UserID: "u1"})
 	u2ctx := world.WithPrincipal(context.Background(), world.Principal{UserID: "u2"})
+	if err := store.Create(u2ctx, Proposal{
+		ID: "proposal_forged_source", Title: "forged", SourceCommitment: "commitment_u1",
+		Scope: world.MemoryScopeUser, UserID: "u2", CreatedAt: 1,
+	}); err == nil {
+		t.Fatal("foreign source commitment was attached to a proposal")
+	}
 	u1, err := store.ListPending(u1ctx, 2)
 	if err != nil || len(u1) != 1 || u1[0].Scope != world.MemoryScopeUser || u1[0].UserID != "u1" || u1[0].Sensitivity != world.MemoryPrivate {
 		t.Fatalf("u1 proposals=%+v err=%v", u1, err)

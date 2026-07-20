@@ -33,7 +33,7 @@ type Adapter struct {
 	// autoApprove, when true, skips interactive approval for all subsequent requests.
 	autoApprove atomic.Bool
 
-	// proposalHandler (an atomic.Value holding func(ctx, id, accept)) is invoked
+	// proposalHandler (an atomic.Value holding channel.ProposalDecisionHandler) is invoked
 	// asynchronously when the user taps a proposal's accept/dismiss button (§4.9).
 	// Stored atomically because it is written by SetProposalHandler and read from
 	// the update goroutine. Empty until wired; a tap with no handler is dropped
@@ -42,7 +42,7 @@ type Adapter struct {
 }
 
 // proposalHandlerFunc is the dynamic type stored in Adapter.proposalHandler.
-type proposalHandlerFunc = func(ctx context.Context, id string, accept bool)
+type proposalHandlerFunc = channel.ProposalDecisionHandler
 
 func New(token string, allowedUserIDs []int64, timeoutSecs ...int) (*Adapter, error) {
 	bot, err := tgbotapi.NewBotAPI(token)
@@ -113,7 +113,11 @@ func (a *Adapter) handleUpdate(ctx context.Context, update tgbotapi.Update) {
 		}
 
 		data := update.CallbackQuery.Data
-		a.handleCallback(ctx, data)
+		chatID := userID
+		if update.CallbackQuery.Message != nil && update.CallbackQuery.Message.Chat != nil {
+			chatID = update.CallbackQuery.Message.Chat.ID
+		}
+		a.handleCallback(ctx, data, strconv.FormatInt(userID, 10), strconv.FormatInt(chatID, 10))
 
 		// Acknowledge callback
 		callback := tgbotapi.NewCallback(update.CallbackQuery.ID, "")
@@ -147,7 +151,7 @@ func (a *Adapter) handleUpdate(ctx context.Context, update tgbotapi.Update) {
 
 // handleCallback routes inline keyboard callback data to the appropriate
 // pending approval or reflection channel.
-func (a *Adapter) handleCallback(ctx context.Context, data string) {
+func (a *Adapter) handleCallback(ctx context.Context, data, userID, channelID string) {
 	parts := strings.SplitN(data, ":", 2)
 	if len(parts) != 2 {
 		return
@@ -163,8 +167,10 @@ func (a *Adapter) handleCallback(ctx context.Context, data string) {
 	case "proposal_accept", "proposal_dismiss":
 		if v := a.proposalHandler.Load(); v != nil {
 			h := v.(proposalHandlerFunc)
-			accept := action == "proposal_accept"
-			go h(ctx, key, accept)
+			go h(ctx, channel.ProposalDecision{
+				ID: key, Accept: action == "proposal_accept", Channel: "telegram",
+				ChannelID: channelID, UserID: userID,
+			})
 		}
 		return
 	}
@@ -374,7 +380,7 @@ func (a *Adapter) SendNotification(_ context.Context, target channel.MessageTarg
 // SetProposalHandler registers the async callback invoked when the user taps a
 // proposal's accept/dismiss button. Set once at startup, before the update loop
 // begins, so callbacks never race a nil handler.
-func (a *Adapter) SetProposalHandler(h proposalHandlerFunc) {
+func (a *Adapter) SetProposalHandler(h channel.ProposalDecisionHandler) {
 	a.proposalHandler.Store(h)
 }
 

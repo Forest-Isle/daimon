@@ -148,7 +148,11 @@ telemetry:
 memory:
   # enabled: true                      # 默认开启，无需显式设置
   # 仅用于一次性导入旧版 Markdown；运行时唯一真相源是 World SQLite。
-  storage_dir: ~/.daimon/memory
+  # secret 正文默认用 ~/.daimon/world/memory.key 做 AES-256-GCM envelope；也可设置
+  # DAIMON_MEMORY_SECRET_KEY=<64 hex chars>。轮换 provider 必须同时能读取旧、新 key。
+  # private=owner-only（仍可交给已配置的 embedding/summarizer/provider）；
+  # secret 才是禁止 FTS/embedding/remote LLM/replay/DPO 的 local-only 边界。
+  storage_dir: ~/.daimon/memory  # migration-only source for legacy Markdown; runtime truth is SQLite World
   embedding_model: text-embedding-3-small  # 或 text-embedding-3-large（3072维，更高精度）
   # embedding_base_url: https://api.openai.com/v1/embeddings
   openai_api_key: ${OPENAI_API_KEY}
@@ -164,8 +168,9 @@ memory:
   # 向量会记录 model + dimension；切换模型后 Sleep 自动重建旧向量。
 
   # World 语义检索默认关闭；开启需有效 openai_api_key 或 local_embedding。
-  # 开启后每次检索会 embed 查询（可能产生 API 成本），并对 memory/journal 向量做 cosine 扫描，
-  # 适合中等规模记忆库；大规模前应先引入索引。
+  # 开启后每次检索会 embed 查询（可能产生 API 成本），并通过可重建 vector generation
+  # 对 memory/journal 向量做 exact O(N) cosine 扫描。当前未接 ANN；达到大规模阈值后
+  # 应在 VectorIndex 接缝替换为 SQLite ANN 后端。
   semantic_retrieval: false
 
   # Relevant Memories 注入单个 episode prompt 的估算 Token 上限。

@@ -67,7 +67,7 @@ func CheckUnknownKeys(rawYAML []byte) {
 			if !knownMemoryKeys[key] {
 				slog.Warn("config: unknown memory key — has no effect",
 					"key", key,
-					"hint", "legacy file/Cortex memory options were removed in Memory V2")
+					"hint", "legacy file/Cortex runtime options were removed in Memory Governance V3")
 			}
 		}
 	}

@@ -26,6 +26,7 @@ type ReplayRecorder struct {
 	file        *os.File
 	currentDate string
 	now         func() time.Time
+	sessions    map[string]DataClassification
 }
 
 func NewReplayRecorder(dir string) (*ReplayRecorder, error) {
@@ -33,8 +34,7 @@ func NewReplayRecorder(dir string) (*ReplayRecorder, error) {
 		return nil, fmt.Errorf("replay dir is required")
 	}
 	return &ReplayRecorder{
-		dir: dir,
-		now: time.Now,
+		dir: dir, now: time.Now, sessions: make(map[string]DataClassification),
 	}, nil
 }
 
@@ -52,6 +52,15 @@ func (r *ReplayRecorder) Record(event agent.Event) error {
 		return nil
 	}
 	classification := ClassifyReplayEvent(event)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sessions == nil {
+		r.sessions = make(map[string]DataClassification)
+	}
+	if sessionID := replayEventSessionID(event); sessionID != "" {
+		classification = stricterReplayClassification(classification, r.sessions[sessionID])
+		r.sessions[sessionID] = classification
+	}
 	redacted := classification == ClassificationSecret
 	if redacted {
 		event = redactSecretReplayEvent(event)
@@ -73,8 +82,6 @@ func (r *ReplayRecorder) Record(event agent.Event) error {
 		return fmt.Errorf("marshal replay record: %w", err)
 	}
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	if err := r.openForDateLocked(now.Format("2006-01-02")); err != nil {
 		return err
 	}
@@ -82,6 +89,40 @@ func (r *ReplayRecorder) Record(event agent.Event) error {
 		return fmt.Errorf("write replay event: %w", err)
 	}
 	return nil
+}
+
+func replayEventSessionID(event agent.Event) string {
+	switch value := event.(type) {
+	case agent.ProviderExchange:
+		return value.SessionID
+	case agent.ToolRoundTrip:
+		return value.SessionID
+	case agent.TurnClosed:
+		return value.SessionID
+	case agent.EpisodeSalvaged:
+		return value.SessionID
+	default:
+		return ""
+	}
+}
+
+func stricterReplayClassification(a, b DataClassification) DataClassification {
+	rank := func(value DataClassification) int {
+		switch value {
+		case ClassificationSecret:
+			return 3
+		case ClassificationPrivate:
+			return 2
+		case ClassificationPublic:
+			return 1
+		default:
+			return 0
+		}
+	}
+	if rank(b) > rank(a) {
+		return b
+	}
+	return a
 }
 
 func (r *ReplayRecorder) Close() error {

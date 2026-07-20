@@ -11,6 +11,7 @@ import (
 	"github.com/Forest-Isle/daimon/internal/attention"
 	"github.com/Forest-Isle/daimon/internal/proposals"
 	"github.com/Forest-Isle/daimon/internal/store"
+	"github.com/Forest-Isle/daimon/internal/world"
 )
 
 // newCoordinatorHarness wires a real proposals store on a temp DB to recorded
@@ -375,5 +376,114 @@ func TestProposalAcceptUnknownActionKindFailsClosed(t *testing.T) {
 	}
 	if got.State != proposals.StatePending {
 		t.Fatalf("unknown action_kind must remain pending, got %q", got.State)
+	}
+}
+
+func TestMemoryCandidateProposalAcceptPromotesCanonicalMemory(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "candidate-coordinator.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	worldStore := world.NewStore(db.DB)
+	proposalStore := proposals.NewStore(db.DB)
+	ctx := world.WithPrincipal(context.Background(), world.Principal{UserID: "u1"})
+	ctx = world.WithMemoryWriteContext(ctx, world.MemoryWriteContext{
+		Actor: world.ActorModel, EvidenceType: world.EvidenceModelInference,
+	})
+	result, err := worldStore.SubmitMemory(ctx, world.MemoryRecord{
+		ID: "coordinator_candidate_memory", Kind: world.MemoryProfile,
+		Content: "the user may prefer deterministic tools",
+	})
+	if err != nil || result.CandidateID == "" {
+		t.Fatalf("candidate result=%+v err=%v", result, err)
+	}
+	c := &proposalCoordinator{
+		store: proposalStore, governance: worldStore,
+		now: func() int64 { return 1000 },
+	}
+	proposalID := "proposal_" + result.CandidateID
+	if err := c.Accept(ctx, proposalID); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := worldStore.GetMemory(ctx, "coordinator_candidate_memory")
+	if err != nil || stored.TrustLevel != world.TrustUserConfirmed {
+		t.Fatalf("promoted memory=%+v err=%v", stored, err)
+	}
+	proposal, err := proposalStore.Get(ctx, proposalID)
+	if err != nil || proposal.State != proposals.StateAccepted || proposal.Revision != 2 {
+		t.Fatalf("proposal=%+v err=%v", proposal, err)
+	}
+	if err := c.Accept(ctx, proposalID); err == nil {
+		t.Fatal("candidate proposal accepted twice")
+	}
+}
+
+func TestMemoryRelationProposalDecisionMutatesConflictState(t *testing.T) {
+	tests := []struct {
+		name           string
+		accept         bool
+		wantProposal   string
+		wantLeftStatus world.MemoryStatus
+		wantRight      world.MemoryStatus
+	}{
+		{name: "accept_new_left", accept: true, wantProposal: proposals.StateAccepted,
+			wantLeftStatus: world.MemoryActive, wantRight: world.MemorySuperseded},
+		{name: "dismiss_keep_both", accept: false, wantProposal: proposals.StateDismissed,
+			wantLeftStatus: world.MemoryActive, wantRight: world.MemoryActive},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			db, err := store.Open(filepath.Join(t.TempDir(), "relation-coordinator.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			worldStore := world.NewStore(db.DB)
+			proposalStore := proposals.NewStore(db.DB)
+			ctx := world.WithPrincipal(context.Background(), world.Principal{UserID: "u1"})
+			ctx = world.WithMemoryWriteContext(ctx, world.MemoryWriteContext{
+				Actor: world.ActorVerifiedTool, EvidenceType: world.EvidenceToolVerified,
+			})
+			base := world.MemoryRecord{
+				ID: "coordinator_region_old", Kind: world.MemorySemantic,
+				Title: "Deployment region", Content: "Deployment is in Shanghai.",
+				Metadata: map[string]string{"entity": "deployment", "attribute": "region"},
+			}
+			if _, err := worldStore.SubmitMemory(ctx, base); err != nil {
+				t.Fatal(err)
+			}
+			incoming := base
+			incoming.ID = "coordinator_region_new"
+			incoming.Content = "Deployment is in Beijing."
+			result, err := worldStore.SubmitMemory(ctx, incoming)
+			if err != nil || len(result.Relations) != 1 {
+				t.Fatalf("conflict result=%+v err=%v", result, err)
+			}
+			proposalID := "proposal_" + result.Relations[0]
+			c := &proposalCoordinator{
+				store: proposalStore, governance: worldStore,
+				now: func() int64 { return 1000 },
+			}
+			if test.accept {
+				err = c.Accept(ctx, proposalID)
+			} else {
+				err = c.Dismiss(ctx, proposalID)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			left, leftErr := worldStore.GetMemory(ctx, incoming.ID)
+			right, rightErr := worldStore.GetMemory(ctx, base.ID)
+			if leftErr != nil || rightErr != nil || left.Status != test.wantLeftStatus ||
+				right.Status != test.wantRight || left.ConflictState != world.ConflictNone ||
+				right.ConflictState != world.ConflictNone {
+				t.Fatalf("left=%+v leftErr=%v right=%+v rightErr=%v", left, leftErr, right, rightErr)
+			}
+			proposal, err := proposalStore.Get(ctx, proposalID)
+			if err != nil || proposal.State != test.wantProposal || proposal.Revision != 2 {
+				t.Fatalf("proposal=%+v err=%v", proposal, err)
+			}
+		})
 	}
 }

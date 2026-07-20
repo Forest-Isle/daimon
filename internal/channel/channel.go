@@ -55,8 +55,22 @@ type FeedbackSender interface {
 // interface simply do not deliver proposals.
 type ProposalSender interface {
 	SendProposal(ctx context.Context, target MessageTarget, id, title, body string) error
-	SetProposalHandler(h func(ctx context.Context, id string, accept bool))
+	SetProposalHandler(h ProposalDecisionHandler)
 }
+
+// ProposalDecision identifies both the proposal action and the authenticated
+// channel principal that made it. Proposal callbacks must never be treated as
+// process-internal maintenance calls: the receiver rebinds this identity before
+// loading or deciding owner-scoped durable state.
+type ProposalDecision struct {
+	ID        string
+	Accept    bool
+	Channel   string
+	ChannelID string
+	UserID    string
+}
+
+type ProposalDecisionHandler func(ctx context.Context, decision ProposalDecision)
 
 // ToolActivity is one tool-execution activity event. On start, only ArgSummary
 // is meaningful; on done, OK/ResultSummary/Output/Duration are populated.

@@ -50,6 +50,7 @@ func RegisterDefaultTools(srv *Server, deps ServerDeps) {
 // makeMemorySearchHandler returns a tool handler that searches the memory store.
 func makeMemorySearchHandler(store *world.Store, owner world.MemoryOwner) mcpserver.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		ctx = world.WithPrincipal(ctx, owner)
 		args := req.GetArguments()
 		query, _ := args["query"].(string)
 		query = strings.TrimSpace(query)

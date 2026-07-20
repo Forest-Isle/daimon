@@ -21,6 +21,8 @@ func newMCPCmd() *cobra.Command {
 	var (
 		configPath string
 		httpAddr   string
+		userID     string
+		sessionID  string
 	)
 
 	cmd := &cobra.Command{
@@ -32,6 +34,10 @@ func newMCPCmd() *cobra.Command {
 		Use:   "serve",
 		Short: "Start Daimon as an MCP server (stdio or HTTP)",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			memoryOwner, err := normalizeMCPMemoryOwner(userID, sessionID)
+			if err != nil {
+				return err
+			}
 			resolvedPath, err := config.FindConfigPath(configPath, false)
 			if err != nil {
 				return err
@@ -78,7 +84,9 @@ func newMCPCmd() *cobra.Command {
 			}
 
 			srv := mcp.NewServer()
-			mcp.RegisterDefaultTools(srv, mcp.ServerDeps{WorldStore: worldStore, SkillMgr: skillMgr})
+			mcp.RegisterDefaultTools(srv, mcp.ServerDeps{
+				WorldStore: worldStore, MemoryOwner: memoryOwner, SkillMgr: skillMgr,
+			})
 
 			ctx := context.Background()
 
@@ -93,9 +101,21 @@ func newMCPCmd() *cobra.Command {
 	}
 	serveCmd.Flags().StringVarP(&configPath, "config", "c", "", "path to config file")
 	serveCmd.Flags().StringVar(&httpAddr, "http", "", "HTTP address (e.g., :8089); if empty, uses stdio")
+	serveCmd.Flags().StringVar(&userID, "user-id", "", "memory owner user ID (empty exposes global public memory only)")
+	serveCmd.Flags().StringVar(&sessionID, "session-id", "", "optional memory owner session ID (requires --user-id)")
 
 	cmd.AddCommand(serveCmd)
 	return cmd
+}
+
+func normalizeMCPMemoryOwner(userID, sessionID string) (world.MemoryOwner, error) {
+	owner := world.MemoryOwner{
+		UserID: strings.TrimSpace(userID), SessionID: strings.TrimSpace(sessionID),
+	}
+	if owner.SessionID != "" && owner.UserID == "" {
+		return world.MemoryOwner{}, fmt.Errorf("--session-id requires --user-id")
+	}
+	return owner, nil
 }
 
 func mcpEmbeddingProvider(cfg *config.Config) embedding.Provider {

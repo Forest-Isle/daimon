@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -76,6 +77,9 @@ type MaintenanceJobState struct {
 // held until next_run_at so repeated sleep cycles respect exponential backoff.
 func (s *Store) AcquireMaintenanceLease(ctx context.Context, options MaintenanceLeaseOptions) (MaintenanceLease, bool, error) {
 	if err := s.ensure(); err != nil {
+		return MaintenanceLease{}, false, err
+	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
 		return MaintenanceLease{}, false, err
 	}
 	options.JobName = strings.TrimSpace(options.JobName)
@@ -174,6 +178,9 @@ func (s *Store) CompleteMaintenanceLease(ctx context.Context, lease MaintenanceL
 	if err := s.ensure(); err != nil {
 		return err
 	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
+		return err
+	}
 	if completion.FinishedAt.IsZero() {
 		completion.FinishedAt = time.Now().UTC()
 	}
@@ -210,12 +217,18 @@ func (s *Store) CompleteMaintenanceLease(ctx context.Context, lease MaintenanceL
 	if affected, _ := result.RowsAffected(); affected != 1 {
 		return fmt.Errorf("maintenance lease for %s/%s was lost", lease.JobName, lease.PartitionKey)
 	}
-	if _, err := tx.ExecContext(ctx, `
+	runResult, err := tx.ExecContext(ctx, `
 		UPDATE maintenance_runs
 		SET finished_at = ?, status = 'succeeded', processed_count = ?, token_cost = ?
 		WHERE id = ? AND status = 'running'`, maintenanceTime(completion.FinishedAt),
-		completion.ProcessedCount, completion.TokenCost, lease.RunID); err != nil {
+		completion.ProcessedCount, completion.TokenCost, lease.RunID)
+	if err != nil {
 		return fmt.Errorf("complete maintenance run: %w", err)
+	}
+	if affected, err := runResult.RowsAffected(); err != nil {
+		return fmt.Errorf("complete maintenance run rows: %w", err)
+	} else if affected != 1 {
+		return fmt.Errorf("maintenance run %q was lost", lease.RunID)
 	}
 	if err := pruneMaintenanceRuns(ctx, tx, lease.JobName, lease.PartitionKey); err != nil {
 		return err
@@ -229,6 +242,9 @@ func (s *Store) CompleteMaintenanceLease(ctx context.Context, lease MaintenanceL
 
 func (s *Store) FailMaintenanceLease(ctx context.Context, lease MaintenanceLease, failure MaintenanceFailure) (time.Time, error) {
 	if err := s.ensure(); err != nil {
+		return time.Time{}, err
+	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
 		return time.Time{}, err
 	}
 	if failure.FinishedAt.IsZero() {
@@ -246,12 +262,14 @@ func (s *Store) FailMaintenanceLease(ctx context.Context, lease MaintenanceLease
 	}
 	nextRun := failure.FinishedAt.UTC().Add(backoff)
 	errText := "maintenance job failed"
-	if failure.Err != nil {
-		errText = failure.Err.Error()
-	}
 	status := "failed"
 	if failure.Cancelled {
 		status = "cancelled"
+		errText = "maintenance job cancelled"
+	} else if errors.Is(failure.Err, context.DeadlineExceeded) {
+		errText = "maintenance job timed out"
+	} else if errors.Is(failure.Err, context.Canceled) {
+		errText = "maintenance job cancelled"
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -275,12 +293,18 @@ func (s *Store) FailMaintenanceLease(ctx context.Context, lease MaintenanceLease
 	if affected, _ := result.RowsAffected(); affected != 1 {
 		return time.Time{}, fmt.Errorf("maintenance lease for %s/%s was lost", lease.JobName, lease.PartitionKey)
 	}
-	if _, err := tx.ExecContext(ctx, `
+	runResult, err := tx.ExecContext(ctx, `
 		UPDATE maintenance_runs
 		SET finished_at = ?, status = ?, processed_count = ?, token_cost = ?, error = ?
 		WHERE id = ? AND status = 'running'`, maintenanceTime(failure.FinishedAt), status,
-		failure.ProcessedCount, failure.TokenCost, errText, lease.RunID); err != nil {
+		failure.ProcessedCount, failure.TokenCost, errText, lease.RunID)
+	if err != nil {
 		return time.Time{}, fmt.Errorf("fail maintenance run: %w", err)
+	}
+	if affected, err := runResult.RowsAffected(); err != nil {
+		return time.Time{}, fmt.Errorf("fail maintenance run rows: %w", err)
+	} else if affected != 1 {
+		return time.Time{}, fmt.Errorf("maintenance run %q was lost", lease.RunID)
 	}
 	if err := pruneMaintenanceRuns(ctx, tx, lease.JobName, lease.PartitionKey); err != nil {
 		return time.Time{}, err
@@ -294,6 +318,9 @@ func (s *Store) FailMaintenanceLease(ctx context.Context, lease MaintenanceLease
 
 func (s *Store) GetMaintenanceJobState(ctx context.Context, jobName, partitionKey string) (MaintenanceJobState, error) {
 	if err := s.ensure(); err != nil {
+		return MaintenanceJobState{}, err
+	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
 		return MaintenanceJobState{}, err
 	}
 	var state MaintenanceJobState
@@ -315,8 +342,56 @@ func (s *Store) GetMaintenanceJobState(ctx context.Context, jobName, partitionKe
 	return state, nil
 }
 
+// ListMaintenanceJobStates exposes persisted cursors, retry/backoff state, and
+// active leases for operator inspection. Partition keys can identify owners,
+// so this aggregate view is restricted to maintenance access.
+func (s *Store) ListMaintenanceJobStates(ctx context.Context, limit int) ([]MaintenanceJobState, error) {
+	if err := s.ensure(); err != nil {
+		return nil, err
+	}
+	access := DataAccessFromContext(ctx, UseMaintenance)
+	if access.Use != UseMaintenance || !access.AllOwners {
+		return nil, fmt.Errorf("maintenance state inspection requires all-owner maintenance access")
+	}
+	if limit <= 0 {
+		limit = 500
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT job_name, partition_key, cursor, source_revision, last_success_at,
+		       last_attempt_at, next_run_at, consecutive_failures, lease_owner,
+		       lease_until, last_error, stats_json
+		FROM maintenance_job_state
+		ORDER BY job_name, partition_key
+		LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list maintenance job states: %w", err)
+	}
+	defer rows.Close()
+	states := make([]MaintenanceJobState, 0)
+	for rows.Next() {
+		var state MaintenanceJobState
+		var lastSuccess, lastAttempt, nextRun, leaseUntil sql.NullString
+		if err := rows.Scan(&state.JobName, &state.PartitionKey, &state.Cursor,
+			&state.SourceRevision, &lastSuccess, &lastAttempt, &nextRun,
+			&state.ConsecutiveFailures, &state.LeaseOwner, &leaseUntil,
+			&state.LastError, &state.StatsJSON); err != nil {
+			return nil, fmt.Errorf("scan maintenance job state: %w", err)
+		}
+		state.LastSuccessAt, state.LastAttemptAt = lastSuccess.String, lastAttempt.String
+		state.NextRunAt, state.LeaseUntil = nextRun.String, leaseUntil.String
+		states = append(states, state)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate maintenance job states: %w", err)
+	}
+	return states, nil
+}
+
 func (s *Store) MaxWorldChangeSeq(ctx context.Context) (int64, error) {
 	if err := s.ensure(); err != nil {
+		return 0, err
+	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
 		return 0, err
 	}
 	var seq int64

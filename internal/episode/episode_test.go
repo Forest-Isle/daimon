@@ -1,6 +1,7 @@
 package episode
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -351,6 +352,74 @@ func TestExecuteWorldWriteFailureStillRecordsTrace(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("bad-write episode left no outcome journal: %#v", journal)
+	}
+}
+
+func TestExecuteSecretWorldWriteFailureKeepsFallbackOutcomeSecret(t *testing.T) {
+	db := openEpisodeWorldTestDB(t)
+	ws := world.NewStore(db.DB)
+	provider, err := world.NewStaticSecretKeyProvider("episode-secret", map[string][]byte{
+		"episode-secret": bytes.Repeat([]byte{0x61}, 32),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ws.ConfigureSecretStorage(context.Background(), provider); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ws.Remember(context.Background(), world.MemoryRecord{
+		ID: "failed-secret-memory", Scope: world.MemoryScopeUser, UserID: "u1",
+		Content: "vault phrase cobalt-884", Sensitivity: world.MemorySecret,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	closeBody, err := json.Marshal(Outcome{
+		Status: "done", Summary: "processed vault phrase cobalt-884",
+		WorldWrites: []world.Mutation{
+			{Op: "memory.forget", Target: "failed-secret-memory", ExpectedRevision: 1},
+			{Op: "bogus.op"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := NewRunner(&episodeTestProvider{streams: []providerResponse{{
+		text: "working", toolCalls: []mind.ToolUseBlock{closeCall(string(closeBody))},
+	}}}, ws, &world.Identity{Dir: t.TempDir()}, nil)
+	req := chatRequest("Store a secret", "remember this secret")
+	req.UserID = "u1"
+	req.EpisodeID = "evt-secret-badwrite"
+	out, err := runner.Execute(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Execute() error = %v", err)
+	}
+	if out.Status != "failed" {
+		t.Fatalf("status = %q, want failed", out.Status)
+	}
+
+	var sensitivity world.MemorySensitivity
+	var summary, detail string
+	var payload []byte
+	if err := db.QueryRow(`
+		SELECT sensitivity, summary, detail, encrypted_payload
+		FROM journal WHERE id = 'journal_outcome_evt-secret-badwrite'`).Scan(
+		&sensitivity, &summary, &detail, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if sensitivity != world.MemorySecret || summary != "" || detail != "" || len(payload) == 0 {
+		t.Fatalf("fallback outcome leaked: sensitivity=%q summary=%q detail=%q payload=%d",
+			sensitivity, summary, detail, len(payload))
+	}
+	ordinary := world.WithPrincipal(context.Background(), world.Principal{UserID: "u1"})
+	if entries, err := ws.ListJournal(ordinary, "", 10); err != nil || len(entries) != 0 {
+		t.Fatalf("ordinary read exposed secret fallback: entries=%+v err=%v", entries, err)
+	}
+	secretCtx := world.WithDataAccess(context.Background(), world.DataAccess{
+		Principal: world.Principal{UserID: "u1"}, Use: world.UseToolSearch, IncludeSecret: true,
+	})
+	entries, err := ws.ListJournal(secretCtx, "", 10)
+	if err != nil || len(entries) != 1 || !strings.Contains(entries[0].Summary, "cobalt-884") {
+		t.Fatalf("explicit secret read entries=%+v err=%v", entries, err)
 	}
 }
 
@@ -1050,7 +1119,7 @@ func TestComposeSystemFusesCanonicalMemoryAndJournal(t *testing.T) {
 	if !strings.Contains(system, "Back up SQLite before changing the storage schema") {
 		t.Fatalf("expected canonical procedural memory in the same context pack:\n%s", system)
 	}
-	if !strings.Contains(system, "[world/journal/decision id=j_storage trust=unknown state=current rev=0]") {
+	if !strings.Contains(system, "[world/journal/decision id=j_storage sensitivity=public trust=unknown state=current rev=0]") {
 		t.Fatalf("expected kind label in memories section:\n%s", system)
 	}
 }

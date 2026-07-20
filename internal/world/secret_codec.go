@@ -92,6 +92,24 @@ func OpenFileSecretKeyProvider(path string) (SecretKeyProvider, error) {
 	return NewStaticSecretKeyProvider(keyID, map[string][]byte{keyID: key})
 }
 
+// OpenConfiguredSecretKeyProvider uses the explicit environment key when set,
+// otherwise it loads or creates the local key file. An invalid environment
+// value is an error rather than a silent fallback, preventing an accidental key
+// rotation when an operator mistypes DAIMON_MEMORY_SECRET_KEY.
+func OpenConfiguredSecretKeyProvider(path string) (SecretKeyProvider, error) {
+	raw := strings.TrimSpace(os.Getenv("DAIMON_MEMORY_SECRET_KEY"))
+	if raw == "" {
+		return OpenFileSecretKeyProvider(path)
+	}
+	key, err := hex.DecodeString(raw)
+	if err != nil || len(key) != secretKeySize {
+		return nil, fmt.Errorf("DAIMON_MEMORY_SECRET_KEY must be exactly %d bytes encoded as hex", secretKeySize)
+	}
+	sum := sha256.Sum256(key)
+	keyID := "env_" + hex.EncodeToString(sum[:8])
+	return NewStaticSecretKeyProvider(keyID, map[string][]byte{keyID: key})
+}
+
 func secretKeyProviderFromEnvironment() SecretKeyProvider {
 	raw := strings.TrimSpace(os.Getenv("DAIMON_MEMORY_SECRET_KEY"))
 	if raw == "" {
@@ -168,6 +186,7 @@ func NewSecretCodec(provider SecretKeyProvider) *SecretCodec {
 type sealedMemoryPayload struct {
 	Title    string            `json:"title,omitempty"`
 	Content  string            `json:"content"`
+	Source   string            `json:"source,omitempty"`
 	Metadata map[string]string `json:"metadata,omitempty"`
 }
 
@@ -245,7 +264,7 @@ func (c *SecretCodec) sealMemory(ctx context.Context, purpose string, record Mem
 		return sealedMemoryRecord{}, fmt.Errorf("invalid current secret key")
 	}
 	plaintext, err := json.Marshal(sealedMemoryPayload{
-		Title: record.Title, Content: record.Content, Metadata: record.Metadata,
+		Title: record.Title, Content: record.Content, Source: record.Source, Metadata: record.Metadata,
 	})
 	if err != nil {
 		return sealedMemoryRecord{}, fmt.Errorf("encode secret memory payload: %w", err)
@@ -294,7 +313,7 @@ func (c *SecretCodec) openMemory(ctx context.Context, purpose string, record Mem
 	if err := json.Unmarshal(plaintext, &payload); err != nil {
 		return MemoryRecord{}, fmt.Errorf("decode secret memory %q: %w", record.ID, err)
 	}
-	record.Title, record.Content, record.Metadata = payload.Title, payload.Content, payload.Metadata
+	record.Title, record.Content, record.Source, record.Metadata = payload.Title, payload.Content, payload.Source, payload.Metadata
 	record.contentHash = memoryContentHash(record.Title, record.Content)
 	return record, nil
 }

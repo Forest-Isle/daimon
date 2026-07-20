@@ -142,6 +142,20 @@ func TestLoadDirCarriesReplayClassificationIntoTrainingEligibility(t *testing.T)
 	}
 }
 
+func TestLoadDirReclassifiesLegacySensitiveRecordsBeforeTraining(t *testing.T) {
+	dir := t.TempDir()
+	writeJSONL(t, dir, "2030-01-01.jsonl", line(t, agent.ProviderExchange{
+		SessionID: "legacy-secret", Iteration: 0, ResponseText: "password=legacy-credential",
+	}))
+	sessions, skipped, err := LoadDir(dir)
+	if err != nil || skipped != 0 || len(sessions) != 1 {
+		t.Fatalf("sessions=%+v skipped=%d err=%v", sessions, skipped, err)
+	}
+	if sessions[0].Classification != telemetry.ClassificationSecret || !sessions[0].TrainingExcluded {
+		t.Fatalf("legacy sensitive session=%+v", sessions[0])
+	}
+}
+
 func TestParseFileSkipsMalformedAndTornFinalLine(t *testing.T) {
 	dir := t.TempDir()
 	good := line(t, agent.ProviderExchange{SessionID: "s1", Model: "m"})

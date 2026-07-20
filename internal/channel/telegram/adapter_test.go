@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Forest-Isle/daimon/internal/channel"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
@@ -41,11 +42,14 @@ func TestHandleCallbackRoutesProposalDecisions(t *testing.T) {
 		accept bool
 	}
 	got := make(chan decision, 1)
-	a.SetProposalHandler(func(_ context.Context, id string, accept bool) {
-		got <- decision{id, accept}
+	a.SetProposalHandler(func(_ context.Context, d channel.ProposalDecision) {
+		if d.UserID != "1001" || d.ChannelID != "1001" || d.Channel != "telegram" {
+			t.Errorf("callback identity not propagated: %+v", d)
+		}
+		got <- decision{d.ID, d.Accept}
 	})
 
-	a.handleCallback(context.Background(), "proposal_accept:proposal_abc")
+	a.handleCallback(context.Background(), "proposal_accept:proposal_abc", "1001", "1001")
 	select {
 	case d := <-got:
 		if d.id != "proposal_abc" || !d.accept {
@@ -55,7 +59,7 @@ func TestHandleCallbackRoutesProposalDecisions(t *testing.T) {
 		t.Fatal("accept callback not routed to handler")
 	}
 
-	a.handleCallback(context.Background(), "proposal_dismiss:proposal_abc")
+	a.handleCallback(context.Background(), "proposal_dismiss:proposal_abc", "1001", "1001")
 	select {
 	case d := <-got:
 		if d.id != "proposal_abc" || d.accept {
@@ -71,7 +75,7 @@ func TestHandleCallbackRoutesProposalDecisions(t *testing.T) {
 func TestHandleCallbackProposalNoHandlerNoPanic(t *testing.T) {
 	a := &Adapter{}
 	// Must not panic and must not route anywhere.
-	a.handleCallback(context.Background(), "proposal_accept:p1")
+	a.handleCallback(context.Background(), "proposal_accept:p1", "1001", "1001")
 }
 
 // TestHandleCallbackProposalDoesNotLeakToOtherHandlers proves a valid proposal
@@ -80,7 +84,7 @@ func TestHandleCallbackProposalNoHandlerNoPanic(t *testing.T) {
 func TestHandleCallbackProposalDoesNotLeakToOtherHandlers(t *testing.T) {
 	a := &Adapter{}
 	fired := make(chan bool, 1)
-	a.SetProposalHandler(func(_ context.Context, _ string, accept bool) { fired <- accept })
+	a.SetProposalHandler(func(_ context.Context, d channel.ProposalDecision) { fired <- d.Accept })
 
 	// Seed approval+feedback channels keyed to the same id the callback carries.
 	approvalCh := make(chan bool, 1)
@@ -88,7 +92,7 @@ func TestHandleCallbackProposalDoesNotLeakToOtherHandlers(t *testing.T) {
 	a.pendingApprovals.Store("p1", approvalCh)
 	a.pendingFeedbacks.Store("p1", feedbackCh)
 
-	a.handleCallback(context.Background(), "proposal_accept:p1")
+	a.handleCallback(context.Background(), "proposal_accept:p1", "1001", "1001")
 
 	select {
 	case accept := <-fired:
@@ -112,13 +116,16 @@ func TestHandleCallbackProposalDoesNotLeakToOtherHandlers(t *testing.T) {
 // safe to write while the update goroutine reads it.
 func TestProposalHandlerConcurrentSetAndCall(t *testing.T) {
 	a := &Adapter{}
-	a.SetProposalHandler(func(context.Context, string, bool) {})
+	a.SetProposalHandler(func(context.Context, channel.ProposalDecision) {})
 
 	var wg sync.WaitGroup
 	for i := 0; i < 16; i++ {
 		wg.Add(2)
-		go func() { defer wg.Done(); a.SetProposalHandler(func(context.Context, string, bool) {}) }()
-		go func() { defer wg.Done(); a.handleCallback(context.Background(), "proposal_accept:p1") }()
+		go func() { defer wg.Done(); a.SetProposalHandler(func(context.Context, channel.ProposalDecision) {}) }()
+		go func() {
+			defer wg.Done()
+			a.handleCallback(context.Background(), "proposal_accept:p1", "1001", "1001")
+		}()
 	}
 	wg.Wait()
 }

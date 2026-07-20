@@ -19,7 +19,7 @@ func ExpandEnv(data []byte) []byte  // ${VAR} → os.LookupEnv，缺失保留原
 - `${VAR}` 环境展开（`envVarPattern`）——凭据（DeepSeek/Telegram/OpenAI key）从环境注入，不硬编码；启用 admin 时，未解析的 `server.token` 占位符会校验失败。
 - `validate.go`：加载时校验。`watcher.go`：文件变更热重载 → `OnReload` 回调路由（gateway 注册）。
 - `EconomyConfig.Prices`：per-MTok 费率 map；`ThrottleConfig.Enforce` 默认 false（[12-economy.md](12-economy.md)）。
-- `MemoryConfig`：`ContextTokenBudget` 是单个 episode 的 Relevant Memories 估算 token 上限（默认 1200）；`SemanticRetrieval` 与 OpenAI/本地 embedding 字段控制 World 语义通道；`StorageDir` 仅供旧 Markdown 迁移，不是运行时存储。已删除的 Memory V1 键会在加载时告警。
+- `MemoryConfig`：`ContextTokenBudget` 是单个 episode 的 Relevant Memories 估算 token 上限（默认 1200）；`SemanticRetrieval` 与 OpenAI/本地 embedding 字段控制 World 语义通道；`StorageDir` 仅供旧 Markdown 迁移，不是运行时存储。secret key 不进 YAML：默认 `~/.daimon/world/memory.key`，或 `DAIMON_MEMORY_SECRET_KEY` 64 个 hex 字符。已删除的 Memory V1 键会在加载时告警。
 
 ## embedding — 通用向量 Provider
 
@@ -32,7 +32,9 @@ type Provider interface {
 }
 ```
 
-OpenAI provider 支持自定义 base URL、重试和 batch index 完整性校验；`CachedProvider` 使用 512 项有界 LRU 缓存查询向量并合并 batch 中的重复输入，避免常驻 daemon 随查询数无限增存；本地 Ollama provider 以 lazy warm-up 形式探测/可选拉取模型。World 在 `memories` 和 `journal` 上持久化 model + dimension，sleep `EmbedJob` 按最旧记录优先补齐并优先走 provider batch API；模型或维度变化会自动触发重建。`secret` memory 不进入 pending 队列，写回也再次 fail-closed。
+OpenAI provider 支持自定义 base URL、重试和 batch index 完整性校验；`CachedProvider` 使用 512 项有界 LRU、按 model+content hash 键控、singleflight 合并并发 miss，并在 batch 内合并重复输入，避免常驻 daemon 随查询数无限增存或同一 query 突发重复付费。本地 Ollama provider 以 lazy warm-up 形式探测/可选拉取模型。
+
+World 在 `memories` 和 `journal` 上持久化 model + dimension，增量 `EmbedJob` 按最旧记录优先补齐并优先走 batch API。`VectorIndexJob` 再把 canonical embedding 同步到可重建 generation；当前 `ExactVectorIndex` 是 SQLite `O(N)` cosine backend，`SetVectorIndex` 是未来 ANN 注入边界，不代表已经实现 sqlite-vec。`secret` 不进入 pending/FTS/vector，写回时也再次 fail-closed；`private` 可进入 owner-scoped embedding，因为 private 不等于 local-only。
 
 ## feature — 特性开关
 
@@ -66,7 +68,7 @@ userHookInterceptor  // 用户 YAML hook（user_hooks.go）
 // server：daimon 自身作为 MCP server 暴露能力（daimon mcp serve）
 ```
 
-`InitMCP` 装配（`subsystem_mcp.go`）。外部 MCP 工具经 adapter 包成 `tool.Tool` 注入注册表。**注意**：交互认证的 MCP server 在 headless/cron 运行可能缺失。
+`InitMCP` 装配（`subsystem_mcp.go`）。外部 MCP 工具经 adapter 包成 `tool.Tool` 注入注册表。Daimon 自身作为 server 时，`daimon mcp serve --user-id U [--session-id S]` 把 principal 注入 memory tool；`--session-id` 必须搭配 user，完全不绑定 owner 时只暴露 global public memory。**注意**：交互认证的外部 MCP server 在 headless/cron 运行可能缺失。
 
 ## session — 会话
 
@@ -81,7 +83,7 @@ type Manager  // sessions/messages 持久化
 
 `internal/memory`、Cortex、`FileMemoryStore`、事实抽取/lifecycle 和 Agent 侧第二条融合链已全部删除。运行时长期记忆只由 `internal/world` 管理，一次 RRF 融合 memories/journal/commitments 与低权重 archive；`memory` 工具和 MCP search 也都读写该存储。
 
-唯一兼容面是启动时幂等扫描 `memory.storage_dir` 下的旧 Markdown，导入 `memories` 并用 `memory_legacy_imports` 记录 content hash。共享去重行按 import marker 引用计数保护，文件 A→B→A 用派生版本 ID 保留完整历史；importer 不会 supersede native memory。单文件损坏只告警不阻断其余文件，源文件保留；也可手动执行 `daimon memory migrate-legacy [--source DIR]`。历史 `memory_index` 仅用于迁移时恢复 kind/sensitivity/validity，不参与日常写入或召回。
+唯一兼容面是启动时幂等扫描 `memory.storage_dir` 下的旧 Markdown，导入 `memories` 并用 `memory_legacy_imports` 记录 content hash。共享去重行按 import marker 引用计数保护，文件 A→B→A 用派生版本 ID 保留完整历史；importer 不会 supersede native memory。旧 ownerless user/session scope 只在 adapter 内显式映射 global，并留下 `legacy_scope` metadata；运行时不再接受 `scope=user,user_id=''` 通配语义。单文件损坏只告警不阻断其余文件，源文件保留；也可手动执行 `daimon memory migrate-legacy [--source DIR]`。历史 `memory_index` 仅用于迁移时恢复 kind/sensitivity/validity，不参与日常写入或召回。
 
 ## appdir / userdir — 磁盘布局
 
@@ -111,7 +113,7 @@ func hasCommits(dir) (bool, error)
 
 ## store — 数据库底座
 
-SQLite 打开 + 嵌入迁移（`internal/store/migrations/*.sql`）字母序自动应用。WAL 单写。详见 [19-data-layer.md](19-data-layer.md)。
+SQLite 打开 + 嵌入迁移（`internal/store/migrations/*.sql`）字母序自动应用。每个 migration 的 SQL 与 `_migrations` marker 在同一 transaction；失败不会留下部分 schema。新建 data dir 为 0700，DB/WAL/SHM 为 0600，WAL 单写。详见 [19-data-layer.md](19-data-layer.md)。
 
 ## telemetry — 录制
 
@@ -121,7 +123,7 @@ SQLite 打开 + 嵌入迁移（`internal/store/migrations/*.sql`）字母序自�
 // replay.go：录制语料源（被 internal/replay 消费，[11-replay.md]）
 ```
 
-`InitTelemetry`（gateway 装配序第 3 位）。每会话/情节事件落 JSONL，是回放评测的语料源。
+`InitTelemetry`（gateway 装配序第 3 位）。写 JSONL 前分类 public/private/secret：private 本地保留但 training-ineligible；secret 清空 prompt/messages/tool payload/reply，只留 redacted metadata。读取侧按 session 传播最严格分类，DPO 再做 eligibility gate。详见 [11-replay.md](11-replay.md)。
 
 ## taskruntime — 任务账本
 

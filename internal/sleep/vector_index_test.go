@@ -8,6 +8,17 @@ import (
 	"github.com/Forest-Isle/daimon/internal/world"
 )
 
+type lateDimensionEmbedder struct{ dimension int }
+
+func (*lateDimensionEmbedder) Model() string { return "custom-embedding-model" }
+func (e *lateDimensionEmbedder) Dimensions() int {
+	return e.dimension
+}
+func (e *lateDimensionEmbedder) Embed(context.Context, string) ([]float32, error) {
+	e.dimension = 2
+	return []float32{1, 0}, nil
+}
+
 func TestEmbedAndVectorJobsIncrementallyMaintainActiveGeneration(t *testing.T) {
 	store := openWorldStore(t)
 	embedder := &stubEmbedder{}
@@ -68,5 +79,27 @@ func TestEmbedAndVectorJobsIncrementallyMaintainActiveGeneration(t *testing.T) {
 	health, err = store.VectorIndexHealth(context.Background())
 	if err != nil || health.EntryCount != 1 {
 		t.Fatalf("delete vector health=%+v err=%v", health, err)
+	}
+}
+
+func TestVectorJobObservesDimensionDiscoveredAfterConstruction(t *testing.T) {
+	store := openWorldStore(t)
+	embedder := &lateDimensionEmbedder{}
+	vectorJob := NewVectorIndexJob(store, embedder)
+	if _, _, err := store.Remember(context.Background(), world.MemoryRecord{
+		ID: "late-dimension", Scope: world.MemoryScopeGlobal, Content: "discover dimension",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewEmbedJob(store, embedder).Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if summary, err := vectorJob.Run(context.Background()); err != nil || summary == "vector index disabled" {
+		t.Fatalf("summary=%q err=%v", summary, err)
+	}
+	health, err := store.VectorIndexHealth(context.Background())
+	if err != nil || health.ActiveGeneration == nil ||
+		health.ActiveGeneration.Dimension != 2 || health.EntryCount != 1 {
+		t.Fatalf("health=%+v err=%v", health, err)
 	}
 }

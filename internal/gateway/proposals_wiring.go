@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 
 	"github.com/Forest-Isle/daimon/internal/appdir"
 	"github.com/Forest-Isle/daimon/internal/attention"
 	"github.com/Forest-Isle/daimon/internal/channel"
 	"github.com/Forest-Isle/daimon/internal/proposals"
 	"github.com/Forest-Isle/daimon/internal/skill"
+	"github.com/Forest-Isle/daimon/internal/world"
 )
 
 // wireProposals builds the §4.9 anticipation loop's decision + delivery objects.
@@ -22,7 +24,8 @@ import (
 // sleep clock.
 func (gw *Gateway) wireProposals(store *proposals.Store, now func() int64) {
 	gw.proposals = &proposalCoordinator{
-		store: store,
+		store:      store,
+		governance: gw.toolSub.WorldStore,
 		fire: func(ctx context.Context, idem, goal, trigger, class string) error {
 			_, err := gw.agent.RunInternalEpisode(ctx, idem, goal, trigger, class)
 			return err
@@ -41,29 +44,58 @@ func (gw *Gateway) wireProposals(store *proposals.Store, now func() int64) {
 	}
 }
 
-// proposalChannel resolves the channel that delivers proposals (Telegram for a
-// single-user sovereign agent), addressed to the principal. Mirrors
-// primaryNotifier. Returns nil when no proposal-capable channel is registered.
-func (gw *Gateway) proposalChannel() (channel.ProposalSender, channel.MessageTarget) {
+// proposalSender resolves the channel that delivers proposals. Addressing is
+// deliberately separate: each proposal is routed to its durable owner rather
+// than to the first configured Telegram user.
+func (gw *Gateway) proposalSender() channel.ProposalSender {
 	if ch, ok := gw.channels.Channels()["telegram"]; ok {
 		if ps, ok := ch.(channel.ProposalSender); ok {
-			target := channel.MessageTarget{Channel: "telegram"}
-			if ids := gw.Config().Telegram.AllowedUserIDs; len(ids) > 0 {
-				target.ChannelID = strconv.FormatInt(ids[0], 10)
-			}
-			return ps, target
+			return ps
 		}
 	}
-	return nil, channel.MessageTarget{}
+	return nil
+}
+
+// proposalTarget maps an owner-aware proposal to its Telegram direct-message
+// target. Global proposals use the configured default user; user/session-owned
+// proposals must name one of the explicitly allowed Telegram user IDs.
+func (gw *Gateway) proposalTarget(userID string) (channel.MessageTarget, error) {
+	ids := gw.Config().Telegram.AllowedUserIDs
+	if len(ids) == 0 {
+		return channel.MessageTarget{}, fmt.Errorf("no Telegram proposal target configured")
+	}
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return channel.MessageTarget{
+			Channel: "telegram", ChannelID: strconv.FormatInt(ids[0], 10),
+		}, nil
+	}
+	parsed, err := strconv.ParseInt(userID, 10, 64)
+	if err != nil {
+		return channel.MessageTarget{}, fmt.Errorf("proposal owner %q is not a Telegram user id", userID)
+	}
+	for _, allowed := range ids {
+		if parsed == allowed {
+			return channel.MessageTarget{Channel: "telegram", ChannelID: userID}, nil
+		}
+	}
+	return channel.MessageTarget{}, fmt.Errorf("proposal owner %q is not an allowed Telegram user", userID)
 }
 
 // sendProposal is the deliverer's send closure: push one proposal to the
 // proposal-capable channel. Returns an error (leaving the proposal undelivered
 // for next-cycle retry) when no such channel is available.
 func (gw *Gateway) sendProposal(ctx context.Context, p proposals.Proposal) error {
-	ps, target := gw.proposalChannel()
+	if p.Sensitivity == world.MemorySecret {
+		return fmt.Errorf("secret proposals require explicit local review")
+	}
+	ps := gw.proposalSender()
 	if ps == nil {
 		return fmt.Errorf("no proposal-capable channel registered")
+	}
+	target, err := gw.proposalTarget(p.UserID)
+	if err != nil {
+		return err
 	}
 	return ps.SendProposal(ctx, target, p.ID, p.Title, p.Body)
 }
@@ -88,19 +120,32 @@ func (gw *Gateway) registerProposalHandler() {
 	if gw.proposals == nil {
 		return
 	}
-	ps, _ := gw.proposalChannel()
+	ps := gw.proposalSender()
 	if ps == nil {
 		return
 	}
-	ps.SetProposalHandler(func(ctx context.Context, id string, accept bool) {
+	ps.SetProposalHandler(func(ctx context.Context, decision channel.ProposalDecision) {
+		userID := strings.TrimSpace(decision.UserID)
+		if userID == "" {
+			slog.Warn("proposals: ignored decision without authenticated principal", "id", decision.ID)
+			return
+		}
+		principal := world.Principal{UserID: userID}
+		if gw.sessions != nil && decision.Channel != "" && decision.ChannelID != "" {
+			if sess, err := gw.sessions.Get(ctx, decision.Channel, decision.ChannelID); err == nil && sess != nil {
+				principal.SessionID = sess.ID
+			}
+		}
+		ctx = world.WithPrincipal(ctx, principal)
 		var err error
-		if accept {
-			err = gw.proposals.Accept(ctx, id)
+		if decision.Accept {
+			err = gw.proposals.Accept(ctx, decision.ID)
 		} else {
-			err = gw.proposals.Dismiss(ctx, id)
+			err = gw.proposals.Dismiss(ctx, decision.ID)
 		}
 		if err != nil {
-			slog.Warn("proposals: decision failed", "id", id, "accept", accept, "err", err)
+			slog.Warn("proposals: decision failed", "id", decision.ID,
+				"user_id", userID, "accept", decision.Accept, "err", err)
 		}
 	})
 }

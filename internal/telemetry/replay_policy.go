@@ -20,7 +20,8 @@ var (
 	credentialAssignment = regexp.MustCompile(`(?i)["']?(password|passwd|api[_ -]?key|access[_ -]?token|auth[_ -]?token|client[_ -]?secret)["']?\s*(?:is|=|:)\s*["']?[^"'\s,}]+`)
 	bearerCredential     = regexp.MustCompile(`(?i)bearer\s+[a-z0-9._~+/=-]{8,}`)
 	providerCredential   = regexp.MustCompile(`\b(?:sk|xox[baprs]|gh[pousr])[-_][A-Za-z0-9_-]{8,}\b`)
-	secretSensitivity    = regexp.MustCompile(`(?i)["']?sensitivity["']?\s*[:=]\s*["']secret["']`)
+	secretSensitivity    = regexp.MustCompile(`(?i)["']?sensitivity["']?\s*[:=]\s*["']?secret["']?`)
+	privateSensitivity   = regexp.MustCompile(`(?i)["']?sensitivity["']?\s*[:=]\s*["']?private["']?`)
 	emailAddress         = regexp.MustCompile(`\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`)
 	userHomePath         = regexp.MustCompile(`(?:/Users/|/home/)[^/\s"']+`)
 )
@@ -42,7 +43,7 @@ func ClassifyReplayEvent(event agent.Event) DataClassification {
 		strings.Contains(text, "-----BEGIN PRIVATE KEY-----") {
 		return ClassificationSecret
 	}
-	if emailAddress.MatchString(text) || userHomePath.MatchString(text) {
+	if privateSensitivity.MatchString(text) || emailAddress.MatchString(text) || userHomePath.MatchString(text) {
 		return ClassificationPrivate
 	}
 	return ClassificationPublic

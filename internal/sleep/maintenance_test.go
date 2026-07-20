@@ -84,7 +84,7 @@ func TestIncrementalJobPersistsFailureAndHonorsBackoff(t *testing.T) {
 		t.Fatalf("backoff summary=%q runs=%d err=%v", summary, job.runs, err)
 	}
 	state, err := store.GetMaintenanceJobState(context.Background(), job.name, "")
-	if err != nil || state.ConsecutiveFailures != 1 || state.LastError != "llm offline" {
+	if err != nil || state.ConsecutiveFailures != 1 || state.LastError != "maintenance job failed" {
 		t.Fatalf("failure state=%+v err=%v", state, err)
 	}
 }

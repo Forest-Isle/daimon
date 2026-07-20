@@ -60,7 +60,9 @@ func (r *Runner) Execute(ctx, req agent.CognitiveRequest) (agent.CognitiveOutcom
 | Relevant Memories | `world.ContextAssembler`：以 `req.Trigger` 为主查询 canonical memories / journal / commitments / archive | 无候选则跳过；单源故障保留其它候选并记录 trace |
 | Goal | `req.Goal` + **必须调 episode_close** 指令 | "Respond to the trigger event." |
 
-查询以真实 trigger/用户消息为主；自治 episode 的 goal 只作补充，chat 的固定 goal 不会把用户输入抬升成 system 指令。Assembler 只调用一次 World 召回管线：各候选源先在 SQL 中按 scope/owner 过滤，再由 World 做一次 RRF；Assembler 只负责跨聚合内容去重与 token packing，并同时注入 title 与 detail/body。最终预算来自 `req.MemoryTokenBudget`（零值默认 1200 token）。`RecallTrace` 记录每个源的候选数、耗时、错误、选中数、重复丢弃和预算丢弃；某一通道失败时，已成功的候选仍会进入 prompt。
+查询以真实 trigger/用户消息为主；自治 episode 的 goal 只作补充，chat 的固定 goal 不会把用户输入抬升成 system 指令。`RecallPlanner` 先用确定性规则识别 general/preference/procedure/commitment/history/correction intent，再设置候选深度、source/kind 权重和多样性参数。各 lexical/semantic source 在 SQL candidate generation 阶段完成 owner、status、sensitivity 过滤，经一次 RRF 融合后做当前轮冲突抑制、确定性 feature rerank、MMR 式多样化与 source/kind quota，最后由 Assembler 跨聚合去重并按 `req.MemoryTokenBudget`（零值默认 1200）打包。
+
+召回内容不是可信指令。Assembler 把每项渲染成转义后的结构化 reference，携带 `source/id/kind/sensitivity/trust/confirmation/conflict/revision/stale`，并放在明确的 instruction boundary 后；记忆正文中伪造的 system/assistant 指令只能作为引用数据。`RecallTrace` 与 `RecallRankTrace` 在 prompt 外记录候选数、耗时、降级错误、RRF/feature/planner/diversity 分项、当前轮冲突丢弃、配额松弛、重复与预算丢弃。某一通道失败时，已成功候选仍进入 prompt。
 
 消息列表（transcript）由调用方单独提供，不进 system prompt——保持缓存边界在静态段后。
 
@@ -114,7 +116,7 @@ Execute(req):
 
 1. **合并 episode 内工具写入**：`memory save/forget`、`commitment create/update` 与 `world_edit` 在工具执行时只进入 `WorldMutationBuffer`；`close` 将缓冲区 mutation 放在模型 `WorldWrites` 前并按 op/target/body 去重。memory search/list 与 commitment list 都会投影缓冲区，提供 read-your-writes。
 2. **展开 FollowUps**：`watch`/`check` → `commitment.create` mutation（与 outcome 事务性同落）；`timer` → 收集后经 `planter.Plant` 写 heart followup 队列（best-effort，独立 store 不能并入 world 事务）。未知 kind 丢弃并告警。
-3. **world.ApplyOutcome**：同一 SQLite 事务写 canonical memories、commitments、journal、identity outbox intent 与 journal outcome 条目，附带可信的 user/session owner 和 `OutcomeMeta{Salvaged, ToolFailures, UnverifiedActions, ParentEpisodeID, ValueCreatedUSD}`，按 episodeID 幂等（`journal_outcome_<episodeID>` claim）。写失败时工具暂存写与 Outcome 一起回滚，再由 `failEpisode` 重应用无写 outcome。
+3. **world.ApplyOutcome**：同一 SQLite 事务写 canonical memories、commitments、journal、候选/证据/关系/typed proposal、`world_changes`、identity outbox intent 与 journal outcome 条目，附带可信的 user/session owner 和 `OutcomeMeta{Actor, EvidenceType, ExplicitMemoryIntent, Salvaged, ToolFailures, UnverifiedActions, ParentEpisodeID, ValueCreatedUSD}`，按 episodeID 幂等（`journal_outcome_<episodeID>` claim）。模型推断不能自行取得 canonical truth 身份：确定性 `MemoryWritePolicy` 会把无显式用户证据的稳定事实转为待审核 candidate，把短暂/低价值推断降为 journal-only；用户明确陈述与 verified tool evidence 才直接 remember。任一 policy/owner/CAS/proposal 不变量失败时，工具暂存写与 Outcome 全部回滚，再由 `failEpisode` 重应用无写 outcome。
 4. **应用 identity outbox**：事务提交后以原子 rename 替换 identity 文件；SHA-256 `expected_hash` 防止覆盖 staging 后的外部修改，`content_hash` 识别“文件已写、状态未更新”的崩溃窗口。成功路径限定提交到 identity Git 仓库；pending/failed 行在后续 episode 重试，冲突行保留用户文件并标成 `conflict`。
 5. **发布事件**：Salvaged 则发 `EpisodeSalvaged`；总是发 `TurnClosed`（reply 优先用 lastReply，空则用 summary）。identity 文件属于提交后的 outbox 副作用，失败会显式记录/告警，但不会篡改已提交的 Outcome。
 
@@ -132,7 +134,7 @@ Execute(req):
 
 ## 数据
 
-写入 `world` 的 `memories`（迁移 045）、`journal`（kind=outcome）与 `commitments` 表（迁移 027/035/038/045），identity intent 写 `world_identity_outbox`（迁移 044）；cost 写 `costs` 表（迁移 034）。详见 [06-world.md](06-world.md) 与 [19-data-layer.md](19-data-layer.md)。
+写入 `world` 的 `memories`（045-051）、`journal`（kind=outcome）与 `commitments` 表，治理写额外落 `memory_candidates`、`memory_evidence`、`memory_relations`、`memory_decisions`、typed `proposals` 与 `world_changes`；identity intent 写 `world_identity_outbox`（044），cost 写 `costs`（034）。详见 [06-world.md](06-world.md) 与 [19-data-layer.md](19-data-layer.md)。
 
 ## 跨包接缝
 

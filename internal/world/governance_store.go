@@ -3,8 +3,10 @@ package world
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -106,11 +108,11 @@ func applyMemoryWrite(ctx context.Context, exec sqlExecer, record MemoryRecord, 
 			return MemoryWriteResult{}, err
 		}
 	case WriteRequestConfirmation:
-		candidateID, err := proposeMemory(ctx, exec, policy.Record, policy.WriteContext, policy.ReasonCodes)
+		candidateID, created, err := proposeMemory(ctx, exec, policy.Record, policy.WriteContext, policy.ReasonCodes)
 		if err != nil {
 			return MemoryWriteResult{}, err
 		}
-		result.CandidateID, result.Created = candidateID, true
+		result.CandidateID, result.Created = candidateID, created
 	case WriteJournalOnly:
 		if err := journalMemoryCandidate(ctx, exec, policy.Record, policy.WriteContext, policy.ReasonCodes); err != nil {
 			return MemoryWriteResult{}, err
@@ -204,6 +206,8 @@ func appendMemoryRecordEvidence(ctx context.Context, exec sqlExecer, record Memo
 			return fmt.Errorf("secret memory %q has no blind index for evidence", record.ID)
 		}
 		evidence.PayloadHash = record.blindIndex
+		evidence.EvidenceRef = "protected_secret_evidence"
+		evidence.Metadata = nil
 	} else {
 		evidence.PayloadHash = memoryContentHash(record.Title, record.Content)
 	}
@@ -242,23 +246,30 @@ func proposeMemory(
 	record MemoryRecord,
 	write MemoryWriteContext,
 	reasons []string,
-) (string, error) {
+) (string, bool, error) {
 	record, err := NormalizeMemoryRecord(record)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	reasonJSON, err := json.Marshal(reasons)
 	if err != nil {
-		return "", fmt.Errorf("encode candidate reasons: %w", err)
+		return "", false, fmt.Errorf("encode candidate reasons: %w", err)
 	}
-	seed := strings.Join([]string{record.ID, write.SourceEpisode, record.contentHash}, "\x00")
+	seed := strings.Join([]string{
+		record.ID, ownerFromMemory(record).Key(), string(record.Kind),
+		string(record.Sensitivity), write.SourceEpisode, record.contentHash,
+	}, "\x00")
 	sum := sha256.Sum256([]byte(seed))
 	id := "candidate_" + hex.EncodeToString(sum[:16])
 	storage, storedMetadata, err := prepareMemoryStorage(ctx, record, "candidate:"+id)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	_, err = exec.ExecContext(ctx, `
+	evidenceRef := strings.TrimSpace(write.EvidenceRef)
+	if record.Sensitivity == MemorySecret {
+		evidenceRef = "protected_secret_evidence"
+	}
+	insertResult, err := exec.ExecContext(ctx, `
 		INSERT OR IGNORE INTO memory_candidates
 			(id, memory_id, kind, scope, user_id, session_id, title, content, content_hash,
 			 sensitivity, importance, confidence, evidence_type, evidence_ref,
@@ -267,23 +278,77 @@ func proposeMemory(
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`,
 		id, storage.ID, storage.Kind, storage.Scope, storage.UserID, storage.SessionID, storage.Title,
 		storage.Content, storage.contentHash, storage.Sensitivity, storage.Importance,
-		storage.Confidence, write.EvidenceType, strings.TrimSpace(write.EvidenceRef),
+		storage.Confidence, write.EvidenceType, evidenceRef,
 		write.Actor, strings.TrimSpace(write.SourceEpisode), string(reasonJSON), storedMetadata,
 		storage.encryptedPayload, storage.encryptionKeyID, storage.encryptionNonce,
 		storage.encryptionVersion, storage.blindIndex)
 	if err != nil {
-		return "", fmt.Errorf("propose memory: %w", err)
+		return "", false, fmt.Errorf("propose memory: %w", err)
+	}
+	created, err := insertResult.RowsAffected()
+	if err != nil {
+		return "", false, fmt.Errorf("read proposed memory result: %w", err)
+	}
+	if created == 0 {
+		return id, false, nil
+	}
+	if created != 1 {
+		return "", false, fmt.Errorf("propose memory %q affected %d rows", id, created)
+	}
+	if _, err := exec.ExecContext(ctx, `
+		UPDATE memory_candidates SET expires_at = datetime('now', '+30 days')
+		WHERE id = ? AND decision_state = 'pending' AND expires_at IS NULL`, id); err != nil {
+		return "", false, fmt.Errorf("set memory candidate expiry: %w", err)
 	}
 	if err := appendMemoryDecision(ctx, exec, "", id, WriteRequestConfirmation, reasons, write); err != nil {
-		return "", err
+		return "", false, err
 	}
 	if err := appendWorldChange(ctx, exec, WorldChange{
 		AggregateKind: "memory_candidate", AggregateID: id, Owner: ownerFromMemory(record),
 		ChangeKind: "proposed", Revision: 1, SourceEpisode: write.SourceEpisode,
 	}); err != nil {
-		return "", err
+		return "", false, err
 	}
-	return id, nil
+	if err := createCandidateReviewProposal(ctx, exec, id, record, write.SourceEpisode); err != nil {
+		return "", false, err
+	}
+	return id, true, nil
+}
+
+func createCandidateReviewProposal(
+	ctx context.Context,
+	exec sqlExecer,
+	candidateID string,
+	record MemoryRecord,
+	sourceEpisode string,
+) error {
+	proposalID := "proposal_" + candidateID
+	res, err := exec.ExecContext(ctx, `
+		INSERT INTO proposals
+			(id, title, body, action_plan, urgency, source_commitment, state,
+			 created_at, expires_at, decided_at, action_kind, action_ref,
+			 scope, user_id, session_id, sensitivity, source_kind, source_ref, revision)
+		VALUES (?, 'Review proposed memory',
+		        'Inspect it with /memory candidates. Accept stores the candidate; dismiss rejects it.',
+		        '', 1, '', 'pending', CAST(strftime('%s','now') AS INTEGER),
+		        CAST(strftime('%s','now','+30 days') AS INTEGER), 0,
+		        'memory_candidate', ?, ?, ?, ?, ?, 'memory_candidate', ?, 1)`,
+		proposalID, candidateID, record.Scope, record.UserID, record.SessionID,
+		record.Sensitivity, candidateID)
+	if err != nil {
+		return fmt.Errorf("create candidate review proposal: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("create candidate review proposal rows affected: %w", err)
+	}
+	if affected != 1 {
+		return fmt.Errorf("create candidate review proposal affected %d rows", affected)
+	}
+	return appendWorldChange(ctx, exec, WorldChange{
+		AggregateKind: "proposal", AggregateID: proposalID, Owner: ownerFromMemory(record),
+		ChangeKind: "candidate_review_requested", Revision: 1, SourceEpisode: sourceEpisode,
+	})
 }
 
 func journalMemoryCandidate(
@@ -330,7 +395,7 @@ func (s *Store) ListMemoryCandidates(ctx context.Context, state CandidateState, 
 		limit = 50
 	}
 	access := DataAccessFromContext(ctx, UseToolSearch)
-	if owner.UserID == "" && owner.SessionID == "" && !access.AllOwners {
+	if !access.AllOwners {
 		owner = access.Principal
 	}
 	where := "1=1"
@@ -341,12 +406,15 @@ func (s *Store) ListMemoryCandidates(ctx context.Context, state CandidateState, 
 	if !(DataHandlingPolicy{}).Allows(MemorySecret, access.Use, access.Principal, access.IncludeSecret) {
 		where += " AND sensitivity != 'secret'"
 	}
-	if !access.Principal.Authenticated() && !access.AllOwners {
+	if !(DataHandlingPolicy{}).Allows(MemoryPrivate, access.Use, access.Principal, false) {
 		where += " AND sensitivity != 'private'"
 	}
 	if state != "" {
 		where += " AND decision_state = ?"
 		args = append(args, state)
+		if state == CandidatePending {
+			where += " AND (expires_at IS NULL OR expires_at > datetime('now'))"
+		}
 	}
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
@@ -426,13 +494,30 @@ func (s *Store) DecideMemoryCandidate(ctx context.Context, id string, accept boo
 			_ = tx.Rollback()
 		}
 	}()
+	access := DataAccessFromContext(ctx, UseToolSearch)
+	where := []string{"id = ?"}
+	args := []any{strings.TrimSpace(id)}
+	if !access.AllOwners {
+		visibility, visibilityArgs := worldMemoryVisibility(nil,
+			access.Principal.SessionID, access.Principal.UserID, "")
+		where = append(where, visibility)
+		args = append(args, visibilityArgs...)
+	}
+	policy := DataHandlingPolicy{}
+	if !policy.Allows(MemoryPrivate, access.Use, access.Principal, false) {
+		where = append(where, "sensitivity != 'private'")
+	}
+	if !policy.Allows(MemorySecret, access.Use, access.Principal, access.IncludeSecret) {
+		where = append(where, "sensitivity != 'secret'")
+	}
 	row := tx.QueryRowContext(ctx, `
 		SELECT id, memory_id, kind, scope, user_id, session_id, title, content, sensitivity,
 		       importance, confidence, evidence_type, evidence_ref, actor_type,
 		       source_episode, decision_state, reason_codes_json, metadata_json,
 		       created_at, COALESCE(expires_at, ''), COALESCE(decided_at, ''),
 		       encrypted_payload, encryption_key_id, encryption_nonce, encryption_version, blind_index
-		FROM memory_candidates WHERE id = ?`, strings.TrimSpace(id))
+		FROM memory_candidates WHERE `+strings.Join(where, " AND ")+`
+		  AND (decision_state != 'pending' OR expires_at IS NULL OR expires_at > datetime('now'))`, args...)
 	candidate, err := scanMemoryCandidate(ctx, row)
 	if err != nil {
 		return "", fmt.Errorf("read memory candidate: %w", err)
@@ -440,15 +525,19 @@ func (s *Store) DecideMemoryCandidate(ctx context.Context, id string, accept boo
 	if candidate.Decision != CandidatePending {
 		return "", fmt.Errorf("memory candidate %q is already %s", id, candidate.Decision)
 	}
-	principal := MemoryOwnerFromContext(ctx)
-	if principal.UserID != "" || principal.SessionID != "" {
-		// Candidate ownership is checked directly to avoid broadening visibility
-		// through an accidental AllOwners-style flag.
-		if !recordVisibleToPrincipal(candidate.Record, principal) {
-			return "", fmt.Errorf("memory candidate %q not found in current owner scope", id)
+	var reviewState string
+	reviewErr := tx.QueryRowContext(ctx, `
+		SELECT state FROM proposals
+		WHERE source_kind = 'memory_candidate' AND source_ref = ?`, id).Scan(&reviewState)
+	if reviewErr != nil {
+		if errors.Is(reviewErr, sql.ErrNoRows) {
+			return "", fmt.Errorf("memory candidate %q has no pending review proposal", id)
 		}
+		return "", fmt.Errorf("read candidate proposal state: %w", reviewErr)
 	}
-
+	if reviewState != "pending" {
+		return "", fmt.Errorf("memory candidate %q proposal is already %s", id, reviewState)
+	}
 	state := CandidateRejected
 	memoryID := ""
 	write := MemoryWriteContext{
@@ -499,6 +588,32 @@ func (s *Store) DecideMemoryCandidate(ctx context.Context, id string, accept boo
 	if affected != 1 {
 		return "", fmt.Errorf("memory candidate %q changed during decision", id)
 	}
+	proposalState := "dismissed"
+	if accept {
+		proposalState = "accepted"
+	}
+	proposalResult, err := tx.ExecContext(ctx, `
+		UPDATE proposals SET state = ?, decided_at = CAST(strftime('%s','now') AS INTEGER),
+		       revision = revision + 1
+		WHERE source_kind = 'memory_candidate' AND source_ref = ? AND state = 'pending'`,
+		proposalState, id)
+	if err != nil {
+		return "", fmt.Errorf("decide candidate proposal: %w", err)
+	}
+	proposalAffected, err := proposalResult.RowsAffected()
+	if err != nil {
+		return "", fmt.Errorf("decide candidate proposal rows affected: %w", err)
+	}
+	if proposalAffected != 1 {
+		return "", fmt.Errorf("memory candidate %q proposal changed during decision", id)
+	}
+	if err := appendWorldChange(ctx, tx, WorldChange{
+		AggregateKind: "proposal", AggregateID: "proposal_" + id,
+		Owner: ownerFromMemory(candidate.Record), ChangeKind: "decided_" + proposalState,
+		Revision: 2, SourceEpisode: candidate.Record.SourceEpisode,
+	}); err != nil {
+		return "", err
+	}
 	decision := WriteReject
 	if accept {
 		decision = WriteRemember
@@ -522,6 +637,9 @@ func (s *Store) DecideMemoryCandidate(ctx context.Context, id string, accept boo
 // ListWorldChanges is the common incremental input for derived maintenance.
 func (s *Store) ListWorldChanges(ctx context.Context, after int64, limit int) ([]WorldChange, error) {
 	if err := s.ensure(); err != nil {
+		return nil, err
+	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
 		return nil, err
 	}
 	if limit <= 0 {
@@ -569,16 +687,20 @@ func appendMemoryRelation(ctx context.Context, exec sqlExecer, relation MemoryRe
 	if relation.Confidence < 0 || relation.Confidence > 1 {
 		return fmt.Errorf("memory relation confidence must be between 0 and 1")
 	}
-	left, err := memoryOwnerByID(ctx, exec, relation.LeftMemoryID)
+	left, err := memoryLifecycleRecordByID(ctx, exec, relation.LeftMemoryID)
 	if err != nil {
 		return fmt.Errorf("read left relation memory: %w", err)
 	}
-	right, err := memoryOwnerByID(ctx, exec, relation.RightMemoryID)
+	right, err := memoryLifecycleRecordByID(ctx, exec, relation.RightMemoryID)
 	if err != nil {
 		return fmt.Errorf("read right relation memory: %w", err)
 	}
 	if !sameMemoryOwner(left, right) {
 		return fmt.Errorf("cannot relate memories across owner scopes")
+	}
+	if left.Sensitivity == MemorySecret || right.Sensitivity == MemorySecret {
+		relation.Reason = "protected_secret_relation"
+		relation.Evidence = nil
 	}
 	if relation.LeftRevision == 0 {
 		relation.LeftRevision = left.Revision
@@ -589,9 +711,12 @@ func appendMemoryRelation(ctx context.Context, exec sqlExecer, relation MemoryRe
 	if relation.LeftRevision != left.Revision || relation.RightRevision != right.Revision {
 		return fmt.Errorf("memory relation snapshot is stale")
 	}
+	expectedID := relationID(relation.LeftMemoryID, relation.RightMemoryID, relation.RelationType,
+		relation.LeftRevision, relation.RightRevision)
 	if relation.ID == "" {
-		relation.ID = relationID(relation.LeftMemoryID, relation.RightMemoryID, relation.RelationType,
-			relation.LeftRevision, relation.RightRevision)
+		relation.ID = expectedID
+	} else if relation.ID != expectedID {
+		return fmt.Errorf("memory relation id does not match its endpoints and revisions")
 	}
 	if relation.DecisionState == "" {
 		relation.DecisionState = "proposed"
@@ -638,12 +763,12 @@ func (s *Store) RestoreMemory(ctx context.Context, id string, expectedRevision i
 			_ = tx.Rollback()
 		}
 	}()
-	record, err := memoryOwnerByID(ctx, tx, id)
+	record, err := memoryLifecycleRecordByID(ctx, tx, id)
 	if err != nil {
 		return err
 	}
-	owner := MemoryOwnerFromContext(ctx)
-	if (owner.UserID != "" || owner.SessionID != "") && !recordVisibleToPrincipal(record, owner) {
+	access := DataAccessFromContext(ctx, UseToolSearch)
+	if !access.AllOwners && !recordOwnedByPrincipal(record, access.Principal) {
 		return fmt.Errorf("memory %q not found in current owner scope", id)
 	}
 	restored, err := restoreMemoryAtRevision(ctx, tx, id, expectedRevision)
@@ -687,7 +812,7 @@ func restoreMemoryAtRevision(ctx context.Context, exec sqlExecer, id string, exp
 	if id == "" || expectedRevision <= 0 {
 		return MemoryRecord{}, fmt.Errorf("restore memory requires id and expected revision")
 	}
-	record, err := memoryOwnerByID(ctx, exec, id)
+	record, err := memoryLifecycleRecordByID(ctx, exec, id)
 	if err != nil {
 		return MemoryRecord{}, fmt.Errorf("read memory for restore: %w", err)
 	}
@@ -724,7 +849,7 @@ func recordVisibleToPrincipal(record MemoryRecord, principal MemoryOwner) bool {
 	case MemoryScopeGlobal:
 		return true
 	case MemoryScopeUser:
-		return record.UserID == "" || (principal.UserID != "" && record.UserID == principal.UserID)
+		return principal.UserID != "" && record.UserID == principal.UserID
 	case MemoryScopeSession:
 		if principal.SessionID == "" || record.SessionID != principal.SessionID {
 			return false

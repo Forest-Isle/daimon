@@ -35,6 +35,9 @@ func (s *Store) ImportLegacyDirectory(ctx context.Context, baseDir string) (Lega
 	if err := s.ensure(); err != nil {
 		return report, err
 	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
+		return report, err
+	}
 	ctx = s.withSecretCodec(ctx)
 	baseDir = strings.TrimSpace(baseDir)
 	if baseDir == "" {
@@ -311,6 +314,10 @@ func legacyRecord(relativePath, fileHash string, legacy legacyMemoryFile) Memory
 	if scope == MemoryScopeSession && strings.TrimSpace(legacy.SessionID) == "" {
 		metadata["legacy_scope"] = string(scope)
 		scope = MemoryScopeUser
+	}
+	if scope == MemoryScopeUser && strings.TrimSpace(legacy.UserID) == "" {
+		metadata["legacy_scope"] = string(scope)
+		scope = MemoryScopeGlobal
 	}
 	importance := legacy.Importance
 	if importance == 0 {

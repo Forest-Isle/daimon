@@ -23,6 +23,7 @@ type Query struct {
 	UserID          string
 	SessionID       string
 	IncludeSecret   bool
+	includePrivate  bool
 }
 
 // Hit is one retrieved world item, ranked across sources.
@@ -106,6 +107,7 @@ func (s *Store) RetrieveWithTrace(ctx context.Context, q Query) ([]Hit, Retrieva
 	if err := s.ensure(); err != nil {
 		return nil, trace, err
 	}
+	q = authorizeRetrievalQuery(ctx, q)
 	limit := q.Limit
 	if limit <= 0 {
 		limit = defaultRetrieveLimit
@@ -190,6 +192,19 @@ func (s *Store) RetrieveWithTrace(ctx context.Context, q Query) ([]Hit, Retrieva
 	}
 	return hits, trace, errors.Join(journalErr, commitErr, memoryErr, archiveErr,
 		embedErr, journalSemanticErr, memorySemanticErr, accessErr)
+}
+
+func authorizeRetrievalQuery(ctx context.Context, q Query) Query {
+	access := DataAccessFromContext(ctx, UseToolSearch)
+	if !access.AllOwners {
+		q.UserID = access.Principal.UserID
+		q.SessionID = access.Principal.SessionID
+	}
+	policy := DataHandlingPolicy{}
+	q.IncludeSecret = q.IncludeSecret &&
+		policy.Allows(MemorySecret, access.Use, access.Principal, access.IncludeSecret)
+	q.includePrivate = policy.Allows(MemoryPrivate, access.Use, access.Principal, false)
+	return q
 }
 
 func timedRetrieveSource(fn func() ([]rankedHit, error)) ([]rankedHit, error, time.Duration) {
@@ -379,7 +394,7 @@ func (s *Store) searchJournal(ctx context.Context, ftsText string, q Query, limi
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
 			SELECT j.id, j.kind, j.summary, j.detail, j.occurred_at,
-			       j.scope, j.user_id, j.session_id
+			       j.scope, j.user_id, j.session_id, j.sensitivity
 			FROM journal_fts f
 			JOIN journal j ON j.id = f.journal_id
 				WHERE journal_fts MATCH ?`+rolledUpClause(q.IncludeRolledUp, "j.rollup_id")+kindSQL+` AND `+visibilitySQL+`
@@ -413,7 +428,8 @@ func (s *Store) likeJournal(ctx context.Context, text string, q Query, limit int
 	args = append(args, visibilityArgs...)
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
-			SELECT id, kind, summary, detail, occurred_at, scope, user_id, session_id
+			SELECT id, kind, summary, detail, occurred_at, scope, user_id, session_id,
+			       sensitivity
 			FROM journal
 				WHERE (summary LIKE ? OR detail LIKE ?)`+rolledUpClause(q.IncludeRolledUp, "rollup_id")+kindSQL+` AND `+visibilitySQL+`
 		ORDER BY occurred_at DESC
@@ -440,7 +456,7 @@ func (s *Store) searchRolledJournal(ctx context.Context, text string, q Query, l
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT j.id, j.kind, j.summary, j.detail, j.occurred_at,
-		       j.scope, j.user_id, j.session_id
+		       j.scope, j.user_id, j.session_id, j.sensitivity
 		FROM journal_fts f
 		JOIN journal j ON j.id = f.journal_id
 		WHERE journal_fts MATCH ? AND COALESCE(j.rollup_id, '') != ''`+kindSQL+` AND `+visibilitySQL+`
@@ -473,7 +489,8 @@ func (s *Store) likeRolledJournal(ctx context.Context, text string, q Query, lim
 	args = append(args, visibilityArgs...)
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, kind, summary, detail, occurred_at, scope, user_id, session_id
+		SELECT id, kind, summary, detail, occurred_at, scope, user_id, session_id,
+		       sensitivity
 		FROM journal
 		WHERE (summary LIKE ? OR detail LIKE ?) AND COALESCE(rollup_id, '') != ''`+kindSQL+` AND `+visibilitySQL+`
 		ORDER BY occurred_at DESC, id DESC LIMIT ?`, args...)
@@ -488,7 +505,9 @@ func scanJournalHits(rows *sql.Rows, limit int, terms []string, source string) (
 	var out []rankedHit
 	for rows.Next() {
 		var id, kind, summary, detail, occurred, scope, userID, sessionID string
-		if err := rows.Scan(&id, &kind, &summary, &detail, &occurred, &scope, &userID, &sessionID); err != nil {
+		var sensitivity MemorySensitivity
+		if err := rows.Scan(&id, &kind, &summary, &detail, &occurred, &scope, &userID,
+			&sessionID, &sensitivity); err != nil {
 			return nil, err
 		}
 		out = append(out, rankedHit{
@@ -496,6 +515,7 @@ func scanJournalHits(rows *sql.Rows, limit int, terms []string, source string) (
 				Source: source, ID: id, Kind: kind,
 				Title: summary, Text: detail, OccurredAt: occurred,
 				Scope: scope, UserID: userID, SessionID: sessionID,
+				Sensitivity: sensitivity,
 			},
 			rank:      len(out),
 			relevance: matchFraction(terms, summary+" "+detail),
@@ -584,10 +604,8 @@ func journalVisibilityClause(q Query, prefix string) (string, []any) {
 				}
 			}
 		case MemoryScopeUser:
-			if q.UserID == "" {
-				clauses = append(clauses, "("+col("scope")+" = 'user' AND "+col("user_id")+" = '')")
-			} else {
-				clauses = append(clauses, "("+col("scope")+" = 'user' AND ("+col("user_id")+" = ? OR "+col("user_id")+" = ''))")
+			if q.UserID != "" {
+				clauses = append(clauses, "("+col("scope")+" = 'user' AND "+col("user_id")+" = ?)")
 				args = append(args, q.UserID)
 			}
 		case MemoryScopeGlobal:
@@ -601,7 +619,7 @@ func journalVisibilityClause(q Query, prefix string) (string, []any) {
 	if !q.IncludeSecret || strings.TrimSpace(q.UserID) == "" {
 		visibility += " AND " + col("sensitivity") + " != 'secret'"
 	}
-	if strings.TrimSpace(q.UserID) == "" {
+	if !q.includePrivate || strings.TrimSpace(q.UserID) == "" {
 		visibility += " AND " + col("sensitivity") + " != 'private'"
 	}
 	return visibility, args
@@ -612,7 +630,8 @@ func (s *Store) searchCommitments(ctx context.Context, ftsText string, q Query, 
 	args := append([]any{ftsOrExpr(ftsText)}, visibilityArgs...)
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT c.id, c.kind, c.title, c.body, c.scope, c.user_id, c.session_id
+		SELECT c.id, c.kind, c.title, c.body, c.scope, c.user_id, c.session_id,
+		       c.sensitivity
 		FROM commitments_fts f
 		JOIN commitments c ON c.id = f.commitment_id
 		WHERE commitments_fts MATCH ? AND `+visibilitySQL+`
@@ -640,7 +659,7 @@ func (s *Store) likeCommitments(ctx context.Context, text string, q Query, limit
 	args := append([]any{like, like}, visibilityArgs...)
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, kind, title, body, scope, user_id, session_id
+		SELECT id, kind, title, body, scope, user_id, session_id, sensitivity
 		FROM commitments
 		WHERE (title LIKE ? OR body LIKE ?) AND `+visibilitySQL+`
 		ORDER BY updated_at DESC
@@ -656,13 +675,16 @@ func scanCommitmentHits(rows *sql.Rows, limit int, terms []string) ([]rankedHit,
 	var out []rankedHit
 	for rows.Next() {
 		var id, kind, title, body, scope, userID, sessionID string
-		if err := rows.Scan(&id, &kind, &title, &body, &scope, &userID, &sessionID); err != nil {
+		var sensitivity MemorySensitivity
+		if err := rows.Scan(&id, &kind, &title, &body, &scope, &userID, &sessionID,
+			&sensitivity); err != nil {
 			return nil, err
 		}
 		out = append(out, rankedHit{
 			hit: Hit{
 				Source: "commitment", ID: id, Kind: kind,
 				Title: title, Text: body, Scope: scope, UserID: userID, SessionID: sessionID,
+				Sensitivity: sensitivity,
 			},
 			rank:      len(out),
 			relevance: matchFraction(terms, title+" "+body),
@@ -697,7 +719,8 @@ func (s *Store) recentJournal(ctx context.Context, q Query, limit int) ([]Hit, e
 	args := append(append([]any{}, kindArgs...), visibilityArgs...)
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, kind, summary, detail, occurred_at, scope, user_id, session_id
+		SELECT id, kind, summary, detail, occurred_at, scope, user_id, session_id,
+		       sensitivity
 		FROM journal`+where+`
 		ORDER BY occurred_at DESC
 		LIMIT ?`, args...)

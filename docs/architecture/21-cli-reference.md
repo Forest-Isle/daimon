@@ -16,8 +16,9 @@ daimon <command> [flags]
 | `version` | 版本 | `main.go` |
 | `tui` | 启动 TUI 控制台 | `tui.go` |
 | `skill` | 技能管理（list/install/remove/drafts/promote/demote/update）| `skill_promote.go` |
-| `memory` | 旧 Markdown 迁移 / 召回基准 | `memory.go`/`bench.go` |
-| `mcp serve` | 作为 MCP server 暴露能力 | `mcp_serve.go` |
+| `memory` | 迁移、状态、向量、GC、候选/冲突人工闭环、召回基准 | `memory.go`/`bench.go` |
+| `mcp serve` | 作为 owner-bound MCP server 暴露能力 | `mcp_serve.go` |
+| `soul` | 加密导出/导入整个状态目录 | `soul.go` |
 | `replay` | 离线回放评测（重打分/回归/金丝雀）| `replay.go` |
 | `correct <session-id>` | 标记回放 session 为已纠正（回归门控）| `correct.go` |
 | `proposals` | 提案队列查看 | `proposals.go` |
@@ -99,16 +100,57 @@ daimon skill demote <slug>       # 活跃技能降级（active→staging，可�
 daimon costs [...]   # 成本/ROI 月报：by-class $ + value_created + 节流建议
 ```
 
-### memory / proposals / correct
+### memory：治理运维
 ```bash
 daimon memory migrate-legacy [-c <config>] [--source <dir>]
 daimon memory bench
+daimon memory status [-c <config>] [--dev] [--maintenance-limit 500]
+daimon memory vector-rebuild [-c <config>] [--dev] [--model M] [--dimension D]
+daimon memory gc [-c <config>] [--dev] [--apply]
+  [--grace-days 30] [--max-active-per-owner-kind 10000] [--limit 1000]
+
+daimon memory candidates [--user U] [--session S] [--include-secret] [--limit 50]
+daimon memory accept-candidate <id> [owner flags]
+daimon memory reject-candidate <id> [owner flags]
+daimon memory conflicts [owner flags] [--limit 50]
+daimon memory resolve <relation-id> <left|right|keep-both>
+  [owner flags] [--reason TEXT]
+
 daimon proposals list
 daimon correct <session-id>      # 标记 session 已纠正 → 入回归 must-pass 集
 ```
 
 - `migrate-legacy`：幂等导入旧 Markdown 到 World `memories`；默认源为 `memory.storage_dir`，未配时用 `~/.daimon/memory`。损坏文件逐个报错，源文件保留。
 - `bench`：在临时 SQLite 中运行 lexical 与 semantic paraphrase 召回基准，输出 Recall/Precision/F1/MRR/Tokens-per-query/Store size，不修改用户数据。
+- `status`：读取 canonical storage count、hot/warm 与 sensitivity 分布、DB bytes、active vector generation、maintenance cursor/lease/backoff。只读。
+- `vector-rebuild`：从 canonical memory/journal embedding 构建 exact generation 并原子激活；没有 active generation 时必须显式给 model/dimension。它不会调用 embedding provider 补向量。
+- `gc`：默认 dry-run；只有 `--apply` 执行 TTL/quota forget、grace purge 与 candidate expiry。每项 mutation 仍做 revision CAS。
+- `candidates`/`accept-candidate`/`reject-candidate`：处理 policy 产生的 pending candidate。无 owner flags 的本地 CLI 使用显式 maintenance/admin view；生产按用户处理时应给 `--user`，secret 还必须给 `--include-secret`。
+- `conflicts`/`resolve`：列 needs-review relation；left 选择新事实、right 选择既有事实、keep-both 保留两条。
+- owner flags：`--user`、`--session`、`--include-secret`、`--config/-c`、`--dev`；`--include-secret` 要求 `--user`。
+
+### MCP owner binding
+
+```bash
+daimon mcp serve [-c config] [--http :8089]
+daimon mcp serve --user-id U [--session-id S]
+```
+
+- 不传 owner：memory tool 只能看 global public。
+- `--user-id`：可见 global public + 精确 user partition。
+- `--session-id`：再加入匹配 session partition，且必须同时传 `--user-id`。
+- owner 是 server process 的固定信任边界，不从单次 MCP tool payload 接受伪造覆盖。
+
+### Soul export/import
+
+```bash
+daimon soul export [-o archive.dsoul] [--dir ~/.daimon]
+daimon soul import <archive.dsoul> [--target ~/.daimon] [--force]
+```
+
+- 非交互环境用 `DAIMON_SOUL_PASSPHRASE`；否则 TTY 隐藏输入。
+- export 前必须停止 runtime，当前没有 SQLite + key 在线一致 snapshot。
+- manifest 标记是否包含 `world/memory.key`。若使用 `DAIMON_MEMORY_SECRET_KEY`，archive 不包含环境 key，必须另行保管。
 
 ## 全局约定
 

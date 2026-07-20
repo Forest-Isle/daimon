@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/Forest-Isle/daimon/internal/proposals"
+	"github.com/Forest-Isle/daimon/internal/world"
 )
 
 // proposalDeliverer pushes undelivered pending proposals to the user exactly the
@@ -41,11 +42,17 @@ func (d *proposalDeliverer) deliverPending(ctx context.Context) error {
 		return err
 	}
 	for _, p := range items {
-		if err := d.send(ctx, p); err != nil {
+		ownerCtx := ctx
+		if p.UserID != "" || p.SessionID != "" {
+			ownerCtx = world.WithPrincipal(ctx, world.Principal{
+				UserID: p.UserID, SessionID: p.SessionID,
+			})
+		}
+		if err := d.send(ownerCtx, p); err != nil {
 			slog.Warn("proposals: deliver failed; will retry next cycle", "id", p.ID, "err", err)
 			continue
 		}
-		if err := d.store.MarkDelivered(ctx, p.ID, now); err != nil {
+		if err := d.store.MarkDelivered(ownerCtx, p.ID, now); err != nil {
 			slog.Warn("proposals: delivered but mark failed; may re-deliver", "id", p.ID, "err", err)
 		}
 	}

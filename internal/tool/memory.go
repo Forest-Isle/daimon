@@ -95,6 +95,16 @@ func (t *MemoryTool) Execute(ctx context.Context, input []byte) (Result, error) 
 	if t == nil || t.store == nil {
 		return Result{Error: "memory: world store unavailable"}, nil
 	}
+	owner := world.MemoryOwnerFromContext(ctx)
+	ctx = world.WithDataAccess(ctx, world.DataAccess{
+		Principal: owner, Use: world.UseToolSearch,
+	})
+	write := world.MemoryWriteContextFromContext(ctx)
+	if write.Actor == world.ActorUnknown {
+		write.Actor = world.ActorModel
+		write.EvidenceType = world.EvidenceModelInference
+		ctx = world.WithMemoryWriteContext(ctx, write)
+	}
 	var in MemoryInput
 	if err := json.Unmarshal(input, &in); err != nil {
 		return Result{Error: "memory: invalid input: " + err.Error()}, nil
@@ -152,6 +162,17 @@ func (t *MemoryTool) save(ctx context.Context, in MemoryInput) (Result, error) {
 			record.Scope = world.MemoryScopeUser
 		} else {
 			record.Scope = world.MemoryScopeGlobal
+		}
+	}
+	// Authenticated model writes are always owned by that principal. Match the
+	// World command's owner stamping before duplicate lookup so a requested
+	// global scope cannot probe or collide with another canonical owner.
+	if owner.UserID != "" {
+		if record.Scope == world.MemoryScopeSession && owner.SessionID != "" {
+			record.UserID, record.SessionID = owner.UserID, owner.SessionID
+		} else {
+			record.Scope = world.MemoryScopeUser
+			record.UserID, record.SessionID = owner.UserID, ""
 		}
 	}
 	if in.Category != "" {
@@ -273,7 +294,11 @@ func (t *MemoryTool) supersede(ctx context.Context, in MemoryInput) (Result, err
 		return Result{Error: "memory supersede: replacement must keep the target owner scope"}, nil
 	}
 	if in.Sensitivity != "" {
-		replacement.Sensitivity = world.MemorySensitivity(strings.TrimSpace(in.Sensitivity))
+		requested := world.MemorySensitivity(strings.TrimSpace(in.Sensitivity))
+		if memorySensitivityRank(requested) < memorySensitivityRank(old.Sensitivity) {
+			return Result{Error: "memory supersede: replacement cannot lower target sensitivity"}, nil
+		}
+		replacement.Sensitivity = requested
 	}
 	if in.Category != "" {
 		replacement.Metadata = map[string]string{"category": strings.ToLower(strings.TrimSpace(in.Category))}
@@ -404,7 +429,7 @@ func (t *MemoryTool) delete(ctx context.Context, in MemoryInput) (Result, error)
 			return Result{Error: "memory delete: memory not active in current owner scope"}, nil
 		}
 		if record, ok := projection.records[id]; ok {
-			if record.Status != world.MemoryActive || !memoryVisible(record, owner) {
+			if record.Status != world.MemoryActive || !memoryWritable(record, owner) {
 				return Result{Error: "memory delete: memory not active in current owner scope"}, nil
 			}
 			expectedRevision := in.ExpectedRevision
@@ -425,7 +450,7 @@ func (t *MemoryTool) delete(ctx context.Context, in MemoryInput) (Result, error)
 	if err != nil {
 		return Result{Error: "memory delete: " + err.Error()}, nil
 	}
-	if record.Status != world.MemoryActive || !memoryVisible(record, owner) {
+	if record.Status != world.MemoryActive || !memoryWritable(record, owner) {
 		return Result{Error: "memory delete: memory not active in current owner scope"}, nil
 	}
 	expectedRevision := in.ExpectedRevision
@@ -535,7 +560,7 @@ func (t *MemoryTool) memoryForMutation(ctx context.Context, id string) (world.Me
 	}
 	projection := stagedMemories(ctx)
 	if record, ok := projection.records[id]; ok {
-		if !memoryVisible(record, world.MemoryOwnerFromContext(ctx)) {
+		if !memoryWritable(record, world.MemoryOwnerFromContext(ctx)) {
 			return world.MemoryRecord{}, fmt.Errorf("memory %q not found in current owner scope", id)
 		}
 		return record, nil
@@ -549,7 +574,7 @@ func (t *MemoryTool) memoryForMutation(ctx context.Context, id string) (world.Me
 		record.StorageTier = world.StorageWarm
 		record.Revision++
 	}
-	if !memoryVisible(record, world.MemoryOwnerFromContext(ctx)) {
+	if !memoryWritable(record, world.MemoryOwnerFromContext(ctx)) {
 		return world.MemoryRecord{}, fmt.Errorf("memory %q not found in current owner scope", id)
 	}
 	return record, nil
@@ -798,6 +823,18 @@ func memoryVisible(record world.MemoryRecord, owner world.MemoryOwner) bool {
 		return record.UserID == "" || record.UserID == owner.UserID
 	case world.MemoryScopeSession:
 		return owner.SessionID != "" && record.SessionID == owner.SessionID &&
+			(record.UserID == "" || record.UserID == owner.UserID)
+	default:
+		return false
+	}
+}
+
+func memoryWritable(record world.MemoryRecord, owner world.MemoryOwner) bool {
+	switch record.Scope {
+	case world.MemoryScopeUser:
+		return record.UserID != "" && record.UserID == owner.UserID
+	case world.MemoryScopeSession:
+		return record.SessionID != "" && record.SessionID == owner.SessionID &&
 			(record.UserID == "" || record.UserID == owner.UserID)
 	default:
 		return false

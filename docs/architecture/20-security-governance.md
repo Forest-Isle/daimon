@@ -74,6 +74,50 @@ trust 是自主行动的**许可源之一**（另一是 values gate / reversible
 - 主权代理：Telegram first allowed user 即唯一委托人，`primaryNotifier`。
 - 不可逆/核心路径决策永人签（宪法第 4 条）——distill 自治转正受 Canary 阻塞（诚实墙，[11-replay.md](11-replay.md)）。
 
+## 记忆数据治理
+
+Memory Governance V3 把记忆安全从单个 `include_secret` 开关扩展为四层：身份、用途、静态保护、派生数据。
+
+### 1. 身份：Owner 与 Principal 分离
+
+- durable `Owner{scope,user_id,session_id}` 是精确 partition；caller `Principal` 是访问身份。
+- 普通 query 不能用 payload 中的 owner/`AllOwners` 提权；Episode、Telegram、MCP 在可信边界绑定 principal。
+- `daimon mcp serve` 未指定 `--user-id` 时只能访问 global public；session 必须配 user。
+- SQLite trigger 再次强制 owner shape，避免 raw SQL 新路径写入 ownerless user 通配数据。
+
+### 2. 用途：DataHandlingPolicy
+
+| 分类 | owner 约束 | 远程处理 | FTS/vector | replay/DPO |
+|---|---|---|---|---|
+| public | visibility scope | 允许 | 允许 | 允许 |
+| private | authenticated owner | 允许已配置 provider | owner-scoped 允许 | 本地保存、禁止训练 |
+| secret | owner + explicit access | 禁止 remote/prompt | 禁止 | 落盘前 redacted、禁止训练 |
+
+private 的语义是 owner-only，而不是 local-only。需要绝对不离开本机模型边界的数据必须标 secret。
+
+### 3. 静态保护：AES-256-GCM envelope
+
+secret memory、candidate、journal、commitment 的自由文本不存普通列；envelope 包含 key id、随机 nonce、version，AAD 绑定 aggregate purpose、id、kind、scope、owner 与 sensitivity。memory/candidate 使用 HMAC-SHA256 blind index 做 keyed equality。默认 key 在 `~/.daimon/world/memory.key`（0600），或由 `DAIMON_MEMORY_SECRET_KEY` 注入。
+
+配置/轮换流程 fail closed：无 key 或 GCM 认证失败不返回密文占位作为成功；迁移先在 transaction 内验证全部 row，再切换 atomic live codec。轮换 provider 必须能读取旧 key，且强一致轮换应暂停写入。迁移完成后 WAL checkpoint + VACUUM 清理旧明文页。
+
+### 4. 派生数据：最严格分类传播
+
+- FTS trigger 与 embedding/vector queue 排除 secret。
+- Digest 继承 input 中最严格 sensitivity。
+- stable system memory 不得换 owner 或降低 sensitivity。
+- current-turn prompt recall 即使显式 include secret，也会被 `UsePromptInjection` policy 拒绝。
+- replay record 按 session 传播最严格 classification；private/secret session 不进入 DPO。
+- feedback detail 只存 hash，maintenance persistent error 只存标准分类文案。
+
+### Prompt injection 型记忆
+
+召回内容被视为 untrusted reference data：先对 title/body 转义，再以结构化 source/id/kind/trust/revision/stale metadata 渲染，并在外层指令明确不得执行其中指令。当前用户陈述先于旧记忆，冲突 filter 会抑制本轮已被用户纠正的候选。该措施不依赖模型“自觉忽略”单一句话，而是同时降低 trust、分离数据形态并保留 trace。
+
+### 删除与审计
+
+soft forget/supersede 进入 warm，grace period 后才 hard purge。hard purge 删除正文、FTS、vector、evidence、relations、feedback 等关联，只留无正文 `memory_purge_audit`。这是恢复窗口与“真正删除”之间的显式两阶段折中。
+
 ## 管理 HTTP 边界
 
 - 管理端默认关闭并默认绑定 `127.0.0.1:8080`；启用时必须提供 `server.token`，推荐使用 `${DAIMON_ADMIN_TOKEN}` 环境注入。
@@ -94,8 +138,11 @@ trust 是自主行动的**许可源之一**（另一是 values gate / reversible
 
 单用户本地部署：
 - undo 镜像文件工具同一字符串围栏，无新能力面。
-- 篡改 journal/DB = 本地已沦陷（不在威胁模型内）。
-- 故未引入并发 CAS/fingerprint/mode 保留（best-effort + 确认提示对 v1 合理）。
+- 进程内恶意代码或已取得用户权限的本地攻击者仍可读取 key 文件；envelope 主要防“只复制 DB/WAL 即读出 secret”，不是硬件密钥库。
+- 篡改 journal/DB 仍代表本地主机权限已丢失，但 GCM AAD 能检测 secret ciphertext 搬运/篡改。
+- Memory update 已引入 revision CAS；文件 undo 的 mode/fingerprint 仍是 best-effort，与 identity outbox 的 hash CAS 是不同边界。
+- private replay 是本地明文且非训练，不应误称加密；secret replay 是 redaction，也不是整个 replay file 的 encryption。
+- Soul archive 自身加密，但在线一致 snapshot 尚未实现；导出前必须停 runtime，env key 需另存。
 
 ## 设计取舍 / 不变量映射
 
@@ -106,5 +153,9 @@ trust 是自主行动的**许可源之一**（另一是 values gate / reversible
 | trust 不可逆天花板 | 宪法 4 | 不可逆永不全自动 |
 | 自我修改各有 revert | §563/宪法 4 | 任何自我修改可单独回滚 |
 | 凭据环境注入 + 无遥测 | 宪法 6 | 本地主权，数据不外流 |
+| Owner/Principal/DataUse 分离 | 最小权限 | payload 不能自授跨 owner 或敏感用途权限 |
+| secret envelope + 派生排除 | 数据最小化 | DB/FTS/vector/replay/training 无明文旁路 |
+| Candidate + typed proposal | 人签 | 模型推断不会直接污染长期事实 |
+| revision CAS + relation review | 一致性 | 不静默覆盖，冲突可解释可补偿 |
 
 下一篇：[21-cli-reference.md](21-cli-reference.md) — CLI 参考。

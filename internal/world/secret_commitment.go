@@ -8,8 +8,9 @@ import (
 )
 
 type secretCommitmentPayload struct {
-	Title string `json:"title"`
-	Body  string `json:"body,omitempty"`
+	Title   string `json:"title"`
+	Body    string `json:"body,omitempty"`
+	Horizon string `json:"horizon,omitempty"`
 }
 
 func prepareCommitmentStorage(ctx context.Context, commitment Commitment) (Commitment, error) {
@@ -22,8 +23,7 @@ func prepareCommitmentStorage(ctx context.Context, commitment Commitment) (Commi
 		return commitment, nil
 	}
 	plaintext, err := json.Marshal(secretCommitmentPayload{
-		Title: commitment.Title,
-		Body:  commitment.Body,
+		Title: commitment.Title, Body: commitment.Body, Horizon: commitment.Horizon,
 	})
 	if err != nil {
 		return Commitment{}, fmt.Errorf("encode secret commitment payload: %w", err)
@@ -32,7 +32,7 @@ func prepareCommitmentStorage(ctx context.Context, commitment Commitment) (Commi
 	if err != nil {
 		return Commitment{}, fmt.Errorf("encrypt secret commitment %q: %w", commitment.ID, err)
 	}
-	commitment.Title, commitment.Body = "", ""
+	commitment.Title, commitment.Body, commitment.Horizon = "", "", ""
 	commitment.encryptedPayload = sealed.payload
 	commitment.encryptionKeyID = sealed.keyID
 	commitment.encryptionNonce = sealed.nonce
@@ -54,7 +54,7 @@ func openCommitmentStorage(ctx context.Context, commitment Commitment) (Commitme
 	if err := json.Unmarshal(plaintext, &payload); err != nil {
 		return Commitment{}, fmt.Errorf("decode secret commitment %q: %w", commitment.ID, err)
 	}
-	commitment.Title, commitment.Body = payload.Title, payload.Body
+	commitment.Title, commitment.Body, commitment.Horizon = payload.Title, payload.Body, payload.Horizon
 	return commitment, nil
 }
 

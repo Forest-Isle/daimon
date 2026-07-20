@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -161,15 +162,19 @@ func rememberWithConflictResolution(
 
 func findWriteConflict(ctx context.Context, exec sqlExecer, record MemoryRecord, write MemoryWriteContext) (MemoryRecord, RelationType, error) {
 	if relatedID := strings.TrimSpace(write.RelatedMemoryID); relatedID != "" {
-		existing, err := memoryOwnerByID(ctx, exec, relatedID)
+		metadata, err := memoryLifecycleRecordByID(ctx, exec, relatedID)
 		if err != nil {
 			return MemoryRecord{}, "", fmt.Errorf("read related memory: %w", err)
 		}
-		if existing.Status != MemoryActive || !sameMemoryOwner(existing, record) {
+		if metadata.Status != MemoryActive || !sameMemoryOwner(metadata, record) {
 			return MemoryRecord{}, "", fmt.Errorf("related memory must be active and have the same owner")
 		}
-		if write.ExpectedRevision > 0 && existing.Revision != write.ExpectedRevision {
-			return MemoryRecord{}, "", fmt.Errorf("memory %q changed since revision %d", existing.ID, write.ExpectedRevision)
+		if write.ExpectedRevision > 0 && metadata.Revision != write.ExpectedRevision {
+			return MemoryRecord{}, "", fmt.Errorf("memory %q changed since revision %d", metadata.ID, write.ExpectedRevision)
+		}
+		existing, err := memoryOwnerByID(ctx, exec, relatedID)
+		if err != nil {
+			return MemoryRecord{}, "", fmt.Errorf("open related memory: %w", err)
 		}
 		relation := write.RelationHint
 		if relation == "" {
@@ -260,7 +265,7 @@ func conflictReason(write MemoryWriteContext, fallback string) string {
 }
 
 func markMemoryConflict(ctx context.Context, exec sqlExecer, id string, state ConflictState) (MemoryRecord, error) {
-	record, err := memoryOwnerByID(ctx, exec, id)
+	record, err := memoryLifecycleRecordByID(ctx, exec, id)
 	if err != nil {
 		return MemoryRecord{}, err
 	}
@@ -278,7 +283,9 @@ func markMemoryConflict(ctx context.Context, exec sqlExecer, id string, state Co
 	if affected != 1 {
 		return MemoryRecord{}, fmt.Errorf("memory %q changed during conflict resolution", id)
 	}
-	return memoryOwnerByID(ctx, exec, id)
+	record.ConflictState = state
+	record.Revision++
+	return record, nil
 }
 
 func createConflictReviewProposal(ctx context.Context, exec sqlExecer, relation MemoryRelation, left, right MemoryRecord) error {
@@ -286,18 +293,47 @@ func createConflictReviewProposal(ctx context.Context, exec sqlExecer, relation 
 		return fmt.Errorf("cannot create cross-owner conflict proposal")
 	}
 	id := "proposal_" + relation.ID
-	_, err := exec.ExecContext(ctx, `
-		INSERT OR IGNORE INTO proposals
+	desiredSensitivity := stricterMemorySensitivity(left.Sensitivity, right.Sensitivity)
+	result, err := exec.ExecContext(ctx, `
+		INSERT INTO proposals
 			(id, title, body, action_plan, urgency, source_commitment, state,
 			 created_at, expires_at, decided_at, action_kind, action_ref,
 			 scope, user_id, session_id, sensitivity, source_kind, source_ref, revision)
 		VALUES (?, ?, ?, '', 2, '', 'pending', CAST(strftime('%s','now') AS INTEGER),
-		        0, 0, 'episode', '', ?, ?, ?, ?, 'memory_relation', ?, 1)`,
-		id, "Review conflicting memories", "Choose which memory is current; stored content is not copied into this proposal.",
+		        0, 0, 'memory_relation', ?, ?, ?, ?, ?, 'memory_relation', ?, 1)
+		ON CONFLICT(id) DO NOTHING`,
+		id, "Review conflicting memories",
+		"Accept selects the newly proposed memory; dismiss keeps both active. Stored content is not copied into this proposal.",
+		relation.ID,
 		left.Scope, left.UserID, left.SessionID,
-		stricterMemorySensitivity(left.Sensitivity, right.Sensitivity), relation.ID)
+		desiredSensitivity, relation.ID)
 	if err != nil {
 		return fmt.Errorf("create conflict review proposal: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("create conflict review proposal rows affected: %w", err)
+	}
+	if affected == 0 {
+		var actionKind, actionRef, state, scope, userID, sessionID, sensitivity, sourceKind, sourceRef string
+		if err := queryRowContext(ctx, exec, `
+			SELECT action_kind, action_ref, state, scope, user_id, session_id,
+			       sensitivity, source_kind, source_ref
+			FROM proposals WHERE id = ?`, id).Scan(
+			&actionKind, &actionRef, &state, &scope, &userID, &sessionID,
+			&sensitivity, &sourceKind, &sourceRef); err != nil {
+			return fmt.Errorf("read existing conflict review proposal: %w", err)
+		}
+		if actionKind != "memory_relation" || actionRef != relation.ID ||
+			state != "pending" || sourceKind != "memory_relation" || sourceRef != relation.ID ||
+			MemoryScope(scope) != left.Scope || userID != left.UserID || sessionID != left.SessionID ||
+			MemorySensitivity(sensitivity) != desiredSensitivity {
+			return fmt.Errorf("proposal id %q is not the pending review for memory relation %q", id, relation.ID)
+		}
+		return nil
+	}
+	if affected != 1 {
+		return fmt.Errorf("create conflict review proposal affected %d rows", affected)
 	}
 	return appendWorldChange(ctx, exec, WorldChange{
 		AggregateKind: "proposal", AggregateID: id, Owner: ownerFromMemory(left),
@@ -323,17 +359,17 @@ func (s *Store) RelateMemories(ctx context.Context, relation MemoryRelation) (st
 			_ = tx.Rollback()
 		}
 	}()
-	left, err := memoryOwnerByID(ctx, tx, relation.LeftMemoryID)
+	left, err := memoryLifecycleRecordByID(ctx, tx, relation.LeftMemoryID)
 	if err != nil {
 		return "", err
 	}
-	right, err := memoryOwnerByID(ctx, tx, relation.RightMemoryID)
+	right, err := memoryLifecycleRecordByID(ctx, tx, relation.RightMemoryID)
 	if err != nil {
 		return "", err
 	}
 	access := DataAccessFromContext(ctx, UseToolSearch)
-	if !access.AllOwners && (!recordVisibleToPrincipal(left, access.Principal) || !recordVisibleToPrincipal(right, access.Principal)) {
-		return "", fmt.Errorf("memory relation targets are not visible to current owner")
+	if !access.AllOwners && (!recordOwnedByPrincipal(left, access.Principal) || !recordOwnedByPrincipal(right, access.Principal)) {
+		return "", fmt.Errorf("memory relation targets are not writable by current owner")
 	}
 	relation.LeftRevision, relation.RightRevision = left.Revision, right.Revision
 	if relation.DecisionState == "" {
@@ -367,7 +403,7 @@ func (s *Store) ListMemoryRelations(ctx context.Context, memoryID, decisionState
 		limit = 50
 	}
 	if strings.TrimSpace(memoryID) != "" {
-		if _, err := s.GetMemory(ctx, memoryID); err != nil {
+		if _, err := s.visibleRelationMemory(ctx, memoryID); err != nil {
 			return nil, fmt.Errorf("read relation memory: %w", err)
 		}
 	}
@@ -398,17 +434,62 @@ func (s *Store) ListMemoryRelations(ctx context.Context, memoryID, decisionState
 		if err != nil {
 			return nil, fmt.Errorf("scan memory relation: %w", err)
 		}
-		left, err := s.GetMemory(ctx, relation.LeftMemoryID)
+		left, err := s.visibleRelationMemory(ctx, relation.LeftMemoryID)
 		if err != nil {
 			continue
 		}
-		right, err := s.GetMemory(ctx, relation.RightMemoryID)
+		right, err := s.visibleRelationMemory(ctx, relation.RightMemoryID)
 		if err != nil || !sameMemoryOwner(left, right) {
 			continue
 		}
 		relations = append(relations, relation)
 	}
 	return relations, rows.Err()
+}
+
+// GetMemoryRelation returns one relation only when both endpoints are visible to
+// the current caller. Endpoint checks use ownership and sensitivity metadata, so
+// deciding whether a protected relation is visible never decrypts either memory.
+func (s *Store) GetMemoryRelation(ctx context.Context, id string) (MemoryRelation, error) {
+	if err := s.ensure(); err != nil {
+		return MemoryRelation{}, err
+	}
+	relation, err := scanMemoryRelation(s.db.QueryRowContext(ctx, `
+		SELECT id, left_memory_id, right_memory_id, relation_type, decision_state,
+		       confidence, reason, evidence_json, model, prompt_version,
+		       left_revision, right_revision, created_at, COALESCE(resolved_at, '')
+		FROM memory_relations WHERE id = ?`, strings.TrimSpace(id)))
+	if err != nil {
+		return MemoryRelation{}, err
+	}
+	left, err := s.visibleRelationMemory(ctx, relation.LeftMemoryID)
+	if err != nil {
+		return MemoryRelation{}, err
+	}
+	right, err := s.visibleRelationMemory(ctx, relation.RightMemoryID)
+	if err != nil || !sameMemoryOwner(left, right) {
+		if err != nil {
+			return MemoryRelation{}, err
+		}
+		return MemoryRelation{}, sql.ErrNoRows
+	}
+	return relation, nil
+}
+
+func (s *Store) visibleRelationMemory(ctx context.Context, id string) (MemoryRecord, error) {
+	record, err := memoryLifecycleRecordByID(ctx, s.db, id)
+	if err != nil {
+		return MemoryRecord{}, err
+	}
+	access := DataAccessFromContext(ctx, UseToolSearch)
+	if !access.AllOwners && !recordVisibleToPrincipal(record, access.Principal) {
+		return MemoryRecord{}, sql.ErrNoRows
+	}
+	if !(DataHandlingPolicy{}).Allows(record.Sensitivity, access.Use,
+		access.Principal, access.IncludeSecret) {
+		return MemoryRecord{}, sql.ErrNoRows
+	}
+	return record, nil
 }
 
 // ResolveMemoryRelation applies a human decision to a proposed/needs-review
@@ -441,20 +522,40 @@ func (s *Store) ResolveMemoryRelation(ctx context.Context, id string, accept boo
 	if relation.DecisionState != "proposed" && relation.DecisionState != "needs_review" {
 		return fmt.Errorf("memory relation %q is already %s", id, relation.DecisionState)
 	}
-	left, err := memoryOwnerByID(ctx, tx, relation.LeftMemoryID)
+	var reviewState string
+	reviewErr := tx.QueryRowContext(ctx, `
+		SELECT state FROM proposals
+		WHERE source_kind = 'memory_relation' AND source_ref = ?`, id).Scan(&reviewState)
+	hasReviewProposal := reviewErr == nil
+	if reviewErr != nil {
+		if !errors.Is(reviewErr, sql.ErrNoRows) {
+			return fmt.Errorf("read conflict proposal state: %w", reviewErr)
+		}
+		if relation.DecisionState == "needs_review" {
+			return fmt.Errorf("memory relation %q has no pending review proposal", id)
+		}
+	}
+	if hasReviewProposal && reviewState != "pending" {
+		return fmt.Errorf("memory relation %q proposal is already %s", id, reviewState)
+	}
+	left, err := memoryLifecycleRecordByID(ctx, tx, relation.LeftMemoryID)
 	if err != nil {
 		return err
 	}
-	right, err := memoryOwnerByID(ctx, tx, relation.RightMemoryID)
+	right, err := memoryLifecycleRecordByID(ctx, tx, relation.RightMemoryID)
 	if err != nil {
 		return err
 	}
 	access := DataAccessFromContext(ctx, UseToolSearch)
-	if !access.AllOwners && (!recordVisibleToPrincipal(left, access.Principal) || !recordVisibleToPrincipal(right, access.Principal)) {
+	if !access.AllOwners && (!recordOwnedByPrincipal(left, access.Principal) || !recordOwnedByPrincipal(right, access.Principal)) {
 		return fmt.Errorf("memory relation not found in current owner scope")
 	}
 	if left.Revision != relation.LeftRevision || right.Revision != relation.RightRevision {
 		return fmt.Errorf("memory relation %q is stale", id)
+	}
+	resolutionReason := compactLine(reason)
+	if left.Sensitivity == MemorySecret || right.Sensitivity == MemorySecret {
+		resolutionReason = "protected_secret_relation"
 	}
 	decision := "rejected"
 	if accept {
@@ -473,13 +574,13 @@ func (s *Store) ResolveMemoryRelation(ctx context.Context, id string, accept boo
 		if err != nil {
 			return err
 		}
-		stale, err = forgetMemoryAtRevision(ctx, tx, stale.ID, MemorySuperseded, stale.Revision)
+		stale, err = retireLifecycleRecord(ctx, tx, stale, MemorySuperseded, stale.Revision)
 		if err != nil {
 			return err
 		}
 		supersedes := MemoryRelation{
 			LeftMemoryID: canonical.ID, RightMemoryID: stale.ID, RelationType: RelationSupersedes,
-			DecisionState: "accepted", Confidence: 1, Reason: compactLine(reason),
+			DecisionState: "accepted", Confidence: 1, Reason: resolutionReason,
 			LeftRevision: canonical.Revision, RightRevision: stale.Revision,
 		}
 		if err := appendMemoryRelation(ctx, tx, supersedes); err != nil {
@@ -505,7 +606,7 @@ func (s *Store) ResolveMemoryRelation(ctx context.Context, id string, accept boo
 	}
 	res, err := tx.ExecContext(ctx, `
 		UPDATE memory_relations SET decision_state = ?, reason = ?, resolved_at = datetime('now')
-		WHERE id = ? AND decision_state IN ('proposed', 'needs_review')`, decision, compactLine(reason), id)
+		WHERE id = ? AND decision_state IN ('proposed', 'needs_review')`, decision, resolutionReason, id)
 	if err != nil {
 		return fmt.Errorf("resolve memory relation: %w", err)
 	}
@@ -517,11 +618,30 @@ func (s *Store) ResolveMemoryRelation(ctx context.Context, id string, accept boo
 	if accept {
 		proposalState = "accepted"
 	}
-	if _, err := tx.ExecContext(ctx, `
+	proposalResult, err := tx.ExecContext(ctx, `
 		UPDATE proposals SET state = ?, decided_at = CAST(strftime('%s','now') AS INTEGER),
 		       revision = revision + 1
-		WHERE source_kind = 'memory_relation' AND source_ref = ? AND state = 'pending'`, proposalState, id); err != nil {
+		WHERE source_kind = 'memory_relation' AND source_ref = ? AND state = 'pending'`, proposalState, id)
+	if err != nil {
 		return fmt.Errorf("resolve conflict proposal: %w", err)
+	}
+	proposalAffected, err := proposalResult.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("resolve conflict proposal rows affected: %w", err)
+	}
+	if hasReviewProposal && proposalAffected != 1 {
+		return fmt.Errorf("memory relation %q proposal changed during resolution", id)
+	}
+	if !hasReviewProposal && proposalAffected != 0 {
+		return fmt.Errorf("memory relation %q unexpectedly changed %d proposals", id, proposalAffected)
+	}
+	if proposalAffected == 1 {
+		if err := appendWorldChange(ctx, tx, WorldChange{
+			AggregateKind: "proposal", AggregateID: "proposal_" + id,
+			Owner: ownerFromMemory(left), ChangeKind: "decided_" + proposalState, Revision: 2,
+		}); err != nil {
+			return err
+		}
 	}
 	if err := appendWorldChange(ctx, tx, WorldChange{
 		AggregateKind: "memory_relation", AggregateID: id, Owner: ownerFromMemory(left),
@@ -551,7 +671,9 @@ func clearMemoryConflict(ctx context.Context, exec sqlExecer, record MemoryRecor
 	if affected != 1 {
 		return MemoryRecord{}, fmt.Errorf("memory %q changed during conflict resolution", record.ID)
 	}
-	return memoryOwnerByID(ctx, exec, record.ID)
+	record.ConflictState = ConflictNone
+	record.Revision++
+	return record, nil
 }
 
 func scanMemoryRelation(row rowScanner) (MemoryRelation, error) {

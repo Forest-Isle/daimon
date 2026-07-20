@@ -176,7 +176,7 @@ func buildSessions(records []telemetry.ReplayRecord) []Session {
 				continue
 			}
 			s := get(ev.SessionID)
-			applyReplayRecordPolicy(s, rec)
+			applyReplayRecordPolicy(s, rec, ev)
 			s.Exchanges = append(s.Exchanges, ev)
 		case typeToolRoundTrip:
 			var ev agent.ToolRoundTrip
@@ -184,7 +184,7 @@ func buildSessions(records []telemetry.ReplayRecord) []Session {
 				continue
 			}
 			s := get(ev.SessionID)
-			applyReplayRecordPolicy(s, rec)
+			applyReplayRecordPolicy(s, rec, ev)
 			s.Tools = append(s.Tools, ev)
 		case typeTurnClosed:
 			var ev agent.TurnClosed
@@ -192,7 +192,7 @@ func buildSessions(records []telemetry.ReplayRecord) []Session {
 				continue
 			}
 			s := get(ev.SessionID)
-			applyReplayRecordPolicy(s, rec)
+			applyReplayRecordPolicy(s, rec, ev)
 			s.FinalReply = ev.FinalReply
 		case typeEpisodeSalvaged:
 			var ev agent.EpisodeSalvaged
@@ -200,7 +200,7 @@ func buildSessions(records []telemetry.ReplayRecord) []Session {
 				continue
 			}
 			s := get(ev.SessionID)
-			applyReplayRecordPolicy(s, rec)
+			applyReplayRecordPolicy(s, rec, ev)
 			s.Salvaged = true
 		default:
 			// Unknown record type: ignore (forward-compatible with new events).
@@ -214,10 +214,10 @@ func buildSessions(records []telemetry.ReplayRecord) []Session {
 	return sessions
 }
 
-func applyReplayRecordPolicy(session *Session, record telemetry.ReplayRecord) {
+func applyReplayRecordPolicy(session *Session, record telemetry.ReplayRecord, event agent.Event) {
 	classification := record.Classification
 	if classification == "" {
-		classification = telemetry.ClassificationPublic
+		classification = telemetry.ClassifyReplayEvent(event)
 	}
 	if replayClassificationRank(classification) > replayClassificationRank(session.Classification) {
 		session.Classification = classification

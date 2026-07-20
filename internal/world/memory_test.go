@@ -13,7 +13,7 @@ import (
 
 func TestMemoryLifecycleAndExactDeduplication(t *testing.T) {
 	store := NewStore(openWorldTestDB(t).DB)
-	ctx := context.Background()
+	ctx := WithPrincipal(context.Background(), Principal{UserID: "u1"})
 	base := MemoryRecord{
 		ID: "memory_pref_v1", Kind: MemoryProfile, Scope: MemoryScopeUser, UserID: "u1",
 		Title: "Editor preference", Content: "User prefers Neovim for Go.",
@@ -79,7 +79,10 @@ func TestExactDuplicateOnlyStrengthensMemoryPolicy(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	record, err := store.GetMemory(ctx, base.ID)
+	secretCtx := WithDataAccess(ctx, DataAccess{
+		Principal: Principal{UserID: "admin"}, Use: UseToolSearch, IncludeSecret: true,
+	})
+	record, err := store.GetMemory(secretCtx, base.ID)
 	if err != nil || record.Sensitivity != MemorySecret || record.Importance != 9 || record.Confidence != 0.8 {
 		t.Fatalf("merged policy=%+v err=%v", record, err)
 	}
@@ -114,7 +117,6 @@ func TestMemoryVisibilityMatrix(t *testing.T) {
 		{ID: "global-secret", Scope: MemoryScopeGlobal, Content: "global secret", Sensitivity: MemorySecret},
 		{ID: "user-u1", Scope: MemoryScopeUser, UserID: "u1", Content: "u1 private", Sensitivity: MemoryPrivate},
 		{ID: "user-u2", Scope: MemoryScopeUser, UserID: "u2", Content: "u2 public"},
-		{ID: "user-unowned", Scope: MemoryScopeUser, Content: "legacy unowned"},
 		{ID: "session-u1", Scope: MemoryScopeSession, UserID: "u1", SessionID: "shared-session", Content: "u1 session"},
 		{ID: "session-u2", Scope: MemoryScopeSession, UserID: "u2", SessionID: "s2", Content: "u2 session"},
 	}
@@ -125,18 +127,101 @@ func TestMemoryVisibilityMatrix(t *testing.T) {
 	}
 
 	assertMemoryIDs(t, store, MemoryQuery{UserID: "u1", SessionID: "shared-session"},
-		"global", "user-u1", "user-unowned", "session-u1")
+		"global", "user-u1", "session-u1")
 	assertMemoryIDs(t, store, MemoryQuery{UserID: "u2", SessionID: "shared-session"},
-		"global", "user-u2", "user-unowned")
+		"global", "user-u2")
 	assertMemoryIDs(t, store, MemoryQuery{SessionID: "shared-session"},
-		"global", "user-unowned")
+		"global")
 	assertMemoryIDs(t, store, MemoryQuery{UserID: "u1", SessionID: "shared-session", IncludeSecret: true},
-		"global", "global-secret", "user-u1", "user-unowned", "session-u1")
+		"global", "global-secret", "user-u1", "session-u1")
+	if _, _, err := store.Remember(ctx, MemoryRecord{
+		ID: "invalid-user-owner", Scope: MemoryScopeUser, Content: "must reject",
+	}); err == nil || !strings.Contains(err.Error(), "user owner requires user_id") {
+		t.Fatalf("ownerless user memory err=%v", err)
+	}
+}
+
+func TestMemoryReadsCannotEscalateOwnerOrSensitivityThroughQueryFlags(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	for _, record := range []MemoryRecord{
+		{ID: "u1-public", Scope: MemoryScopeUser, UserID: "u1", Content: "u1 public"},
+		{ID: "u1-private", Scope: MemoryScopeUser, UserID: "u1", Content: "u1 private", Sensitivity: MemoryPrivate},
+		{ID: "u1-secret", Scope: MemoryScopeUser, UserID: "u1", Content: "u1 secret", Sensitivity: MemorySecret},
+		{ID: "u2-public", Scope: MemoryScopeUser, UserID: "u2", Content: "u2 public"},
+	} {
+		if _, _, err := store.Remember(context.Background(), record); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	u1ctx := WithPrincipal(context.Background(), Principal{UserID: "u1", SessionID: "s1"})
+	records, err := store.ListMemories(u1ctx, MemoryQuery{
+		Scopes: []MemoryScope{MemoryScopeUser}, UserID: "u2",
+		AllOwners: true, IncludeSecret: true, Limit: 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := memoryIDSet(records); len(got) != 2 || !got["u1-public"] || !got["u1-private"] {
+		t.Fatalf("query flags escaped principal boundary: %v", got)
+	}
+	for _, id := range []string{"u1-secret", "u2-public"} {
+		if _, err := store.GetMemory(u1ctx, id); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("GetMemory(%q) err=%v, want sql.ErrNoRows", id, err)
+		}
+	}
+
+	trainingCtx := WithDataAccess(context.Background(), DataAccess{
+		Principal: Principal{UserID: "u1"}, Use: UseTraining, IncludeSecret: true,
+	})
+	records, err = store.ListMemories(trainingCtx, MemoryQuery{
+		Scopes: []MemoryScope{MemoryScopeUser}, IncludeSecret: true, Limit: 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := memoryIDSet(records); len(got) != 1 || !got["u1-public"] {
+		t.Fatalf("training policy records=%v", got)
+	}
+
+	secretCtx := WithDataAccess(context.Background(), DataAccess{
+		Principal: Principal{UserID: "u1"}, Use: UseToolSearch, IncludeSecret: true,
+	})
+	records, err = store.ListMemories(secretCtx, MemoryQuery{
+		Scopes: []MemoryScope{MemoryScopeUser}, IncludeSecret: true, Limit: 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := memoryIDSet(records); len(got) != 3 || !got["u1-secret"] {
+		t.Fatalf("explicit secret records=%v", got)
+	}
+	records, err = store.ListMemories(secretCtx, MemoryQuery{
+		Scopes: []MemoryScope{MemoryScopeUser}, IncludeSecret: false, Limit: 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := memoryIDSet(records); len(got) != 2 || got["u1-secret"] {
+		t.Fatalf("query did not narrow explicit secret access: %v", got)
+	}
+}
+
+func memoryIDSet(records []MemoryRecord) map[string]bool {
+	ids := make(map[string]bool, len(records))
+	for _, record := range records {
+		ids[record.ID] = true
+	}
+	return ids
 }
 
 func assertMemoryIDs(t *testing.T, store *Store, query MemoryQuery, want ...string) {
 	t.Helper()
-	records, err := store.ListMemories(context.Background(), query)
+	ctx := WithDataAccess(context.Background(), DataAccess{
+		Principal: Principal{UserID: query.UserID, SessionID: query.SessionID},
+		Use:       UseToolSearch, IncludeSecret: query.IncludeSecret,
+	})
+	records, err := store.ListMemories(ctx, query)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +354,11 @@ A superseded indexed fact.
 	if err != nil || report.Skipped != 3 || len(report.Failed) != 1 {
 		t.Fatalf("second import = %+v err=%v", report, err)
 	}
-	records, err := store.ListMemories(ctx, MemoryQuery{
+	exportCtx := WithDataAccess(ctx, DataAccess{
+		Principal: Principal{UserID: "admin"}, Use: UseExport,
+		IncludeSecret: true, AllOwners: true,
+	})
+	records, err := store.ListMemories(exportCtx, MemoryQuery{
 		AllOwners: true, IncludeHistorical: true, IncludeSecret: true, Limit: 10,
 	})
 	if err != nil || len(records) != 3 {
@@ -414,6 +503,36 @@ func TestLegacyImportNeverRetiresNativeDeduplicationTarget(t *testing.T) {
 	native, err := store.GetMemory(ctx, "native-memory")
 	if err != nil || native.Status != MemoryActive {
 		t.Fatalf("native deduplication target was retired: %+v err=%v", native, err)
+	}
+}
+
+func TestStableSystemMemoryCannotMoveOwnerOrLowerSensitivity(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	ctx := WithMaintenanceAccess(context.Background())
+	base := MemoryRecord{
+		ID: "stable-policy", Kind: MemoryAutobiographical, Scope: MemoryScopeUser,
+		UserID: "u1", Content: "private derived state", Sensitivity: MemoryPrivate,
+		Source: "test_system_state",
+	}
+	if err := store.PutSystemMemory(ctx, base); err != nil {
+		t.Fatal(err)
+	}
+	base.Content = "refreshed derived state"
+	base.Sensitivity = MemoryPublic
+	if err := store.PutSystemMemory(ctx, base); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := store.GetMemory(WithPrincipal(context.Background(), Principal{UserID: "u1"}), base.ID)
+	if err != nil || stored.Sensitivity != MemoryPrivate || stored.Content != base.Content {
+		t.Fatalf("stable memory=%+v err=%v", stored, err)
+	}
+	base.UserID = "u2"
+	if err := store.PutSystemMemory(ctx, base); err == nil || !strings.Contains(err.Error(), "cannot move between owners") {
+		t.Fatalf("cross-owner stable upsert err=%v", err)
+	}
+	stored, err = store.GetMemory(WithPrincipal(context.Background(), Principal{UserID: "u1"}), base.ID)
+	if err != nil || stored.UserID != "u1" || stored.Sensitivity != MemoryPrivate {
+		t.Fatalf("stable memory changed after rejected move: %+v err=%v", stored, err)
 	}
 }
 

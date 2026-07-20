@@ -8,7 +8,7 @@
 
 ## 录制
 
-每个情节全量落盘。`episode.Runner` 经 EventBus 发布事件，`telemetry` 子系统订阅并写 `~/.daimon/replays/YYYY-MM-DD.jsonl`：
+每个情节产生 replay 事件，但落盘前必须经过数据分类。`episode.Runner` 经 EventBus 发布事件，`telemetry` 子系统分类/脱敏后写 `~/.daimon/replays/YYYY-MM-DD.jsonl`：
 
 | 事件 | 内容 |
 |---|---|
@@ -17,7 +17,19 @@
 | `TurnClosed` | 情节完成（final reply） |
 | `EpisodeSalvaged` | 框架兜底标记 |
 
-`telemetry/jsonl.go` 是录制器的导出端。录制是回放保真的前提——[04-episode.md](04-episode.md) 的"上下文逐字节可复现"保证回放喂的是真实历史上下文。
+每条 `ReplayRecord` 携带 `classification`、`redacted`、`training_eligible`。录制是回放保真的前提，但隐私策略高于逐字节保真：secret event 只留下可运维 metadata，不能用于行为重放或训练。
+
+## 数据分类与脱敏
+
+```text
+public  -> 原始 replay payload，可进入回放与训练候选
+private -> 本地保存原始 payload，可做人工/离线诊断，不可训练
+secret  -> 写盘前清空 prompt/messages/tool args/results/reply，只留 redacted metadata，不可训练
+```
+
+`ClassifyReplayEvent` 保守识别显式 sensitivity、credential assignment、Bearer/provider token、private key、email 与用户 home path。同 session 的分类只会升级不会降级；因此任何 private/secret record 会把重建出的整个 session 标为 `TrainingExcluded`。这避免一条敏感 exchange 与同 session 的公开 exchange 被错误拆开用于 DPO。
+
+边界：private 仍以明文存在本地 replay 文件，只是被训练门禁排除；如需“本地也不可见”，必须把内容标 secret。secret redaction 不是 replay 文件加密。
 
 ## 核心类型
 
@@ -29,6 +41,8 @@ type Session struct {
     Tools      []ToolRoundTrip
     FinalReply string
     Salvaged   bool
+    Classification telemetry.DataClassification
+    Redacted, TrainingExcluded bool
 }
 type SessionMetrics struct {
     Exchanges, ToolCalls, ToolFailures, AbnormalStops, MaxTokenStops int
@@ -76,6 +90,15 @@ type CorrectionStore struct { ... }  // 用户标记的纠正会话，按录制 
 - 用户纠正过的情节（`journal.kind=correction` 关联）自动入回归集，改动必须全过。
 - `regression_corrections` 表（迁移 037）按录制 session id 键控，绕过 episode→session 映射（`EpisodeID=idempotencyKey ≠ SessionID=sess.ID`）。
 
+## DPO 隐私门禁
+
+- `OutcomePairs` 在 group-by-prompt 前跳过 `Session.TrainingExcluded`。
+- 在线 canary trajectory recorder 对每个 ProviderExchange 重新分类，非 public session 标为 excluded。
+- `TrajectoryPairs` 在 task bucket 前丢弃 excluded rollout。
+- secret event 已在 telemetry 层 redacted；DPO 层仍做第二道 eligibility gate，避免仅依赖 payload 是否看起来为空。
+
+这条改动只控制数据资格，不改变 DPO 的质量提升统计或 pair 生成逻辑。任务结果配对仍要求 chosen/rejected 共享 byte-identical prompt key。
+
 ## 数据
 
 `agent_replays`（迁移 021，扩列）+ `execution_events`（020）+ `regression_corrections`（037）；录制文件 `~/.daimon/replays/*.jsonl`。
@@ -91,10 +114,11 @@ type CorrectionStore struct { ... }  // 用户标记的纠正会话，按录制 
 
 | 设计 | 对应 | 为什么 |
 |---|---|---|
-| 全量录制 | 宪法 2 判据 | 换脑回归数靠真实历史上下文重放裁决 |
+| public 全量录制、敏感分级 | 宪法 2 + 隐私边界 | 可回放性不能凌驾于 secret 最小暴露 |
 | 重打分 action dry-run | §706 墙 | 读候选工具决策不执行，绕过副作用 |
 | 回归集随纠正增长 | 免疫 | 用户纠正过的情节改动必须全过 |
 | Canary fail-closed | 安全 | 自我修改转正前必须过金丝雀 |
+| DPO eligibility 双门禁 | 数据治理 | private/secret session 不参与训练，即便 payload 可解析 |
 
 蓝图验收：`daimon replay --against <config>` 产出可对比报告（质量分/成本/回归数）；回归集随纠正自动增长。
 

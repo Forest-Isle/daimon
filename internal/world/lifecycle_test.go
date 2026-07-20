@@ -71,6 +71,13 @@ func TestMemoryPurgeCascadesAndBulkForgetRespectsOwner(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := store.SetEmbedding(context.Background(), EmbeddingTargetMemory,
+		"u1_a", []float32{1, 0}, "purge-model"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RebuildVectorIndex(context.Background(), "purge-model", 2); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.RelateMemories(context.Background(), MemoryRelation{
 		LeftMemoryID: "u1_a", RightMemoryID: "u1_b", RelationType: RelationSupports,
 		DecisionState: "accepted", Confidence: 1,
@@ -97,7 +104,7 @@ func TestMemoryPurgeCascadesAndBulkForgetRespectsOwner(t *testing.T) {
 	}
 	for table, column := range map[string]string{
 		"memory_evidence": "memory_id", "memory_access_stats": "memory_id",
-		"memory_feedback": "memory_id",
+		"memory_feedback": "memory_id", "vector_index_entries": "aggregate_id",
 	} {
 		var count int
 		if err := store.db.QueryRow(`SELECT COUNT(*) FROM ` + table + ` WHERE ` + column + `='u1_a'`).Scan(&count); err != nil || count != 0 {
@@ -128,6 +135,184 @@ func TestMemoryPurgeCascadesAndBulkForgetRespectsOwner(t *testing.T) {
 	storage, err := store.MemoryStorageReport(context.Background())
 	if err != nil || storage.Total != 2 || storage.Forgotten != 1 || storage.Active != 1 {
 		t.Fatalf("storage=%+v err=%v", storage, err)
+	}
+}
+
+func TestBulkForgetErasesExactOwnerIncludingSecretWithoutContentKey(t *testing.T) {
+	db := openWorldTestDB(t)
+	writer := NewStore(db.DB)
+	for _, record := range []MemoryRecord{
+		{ID: "erase-public", Scope: MemoryScopeUser, UserID: "u1", Content: "public"},
+		{ID: "erase-private", Scope: MemoryScopeUser, UserID: "u1", Content: "private", Sensitivity: MemoryPrivate},
+		{ID: "erase-secret", Scope: MemoryScopeUser, UserID: "u1", Content: "secret", Sensitivity: MemorySecret},
+		{ID: "keep-other", Scope: MemoryScopeUser, UserID: "u2", Content: "other"},
+		{ID: "keep-global", Scope: MemoryScopeGlobal, Content: "global"},
+	} {
+		if _, _, err := writer.Remember(context.Background(), record); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Setenv("DAIMON_MEMORY_SECRET_KEY", "")
+	eraser := NewStore(db.DB)
+	u1ctx := WithPrincipal(context.Background(), Principal{UserID: "u1"})
+	ids, err := eraser.BulkForgetMemories(u1ctx, BulkForgetRequest{
+		Owner: Owner{Scope: MemoryScopeUser, UserID: "u1"}, Reason: "account reset",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"erase-private", "erase-public", "erase-secret"}
+	if len(ids) != len(want) {
+		t.Fatalf("ids=%v want=%v", ids, want)
+	}
+	for i := range want {
+		if ids[i] != want[i] {
+			t.Fatalf("ids=%v want=%v", ids, want)
+		}
+	}
+	for id, wantStatus := range map[string]MemoryStatus{
+		"erase-public": MemoryForgotten, "erase-private": MemoryForgotten,
+		"erase-secret": MemoryForgotten, "keep-other": MemoryActive,
+		"keep-global": MemoryActive,
+	} {
+		var status MemoryStatus
+		if err := db.QueryRow(`SELECT status FROM memories WHERE id = ?`, id).Scan(&status); err != nil {
+			t.Fatal(err)
+		}
+		if status != wantStatus {
+			t.Fatalf("%s status=%s want=%s", id, status, wantStatus)
+		}
+	}
+}
+
+func TestLifecycleGCHandlesSecretMetadataWithoutDecryptingContent(t *testing.T) {
+	db := openWorldTestDB(t)
+	writer := NewStore(db.DB)
+	now := time.Date(2035, 6, 1, 0, 0, 0, 0, time.UTC)
+	for _, record := range []MemoryRecord{
+		{ID: "secret-expired", Scope: MemoryScopeUser, UserID: "u1", Content: "expired secret",
+			Sensitivity: MemorySecret, ExpiresAt: now.Add(-time.Hour).Format(time.RFC3339)},
+		{ID: "secret-grace-elapsed", Scope: MemoryScopeUser, UserID: "u1", Content: "old secret",
+			Sensitivity: MemorySecret, Status: MemoryForgotten,
+			ValidTo: now.Add(-40 * 24 * time.Hour).Format(time.RFC3339)},
+	} {
+		if _, _, err := writer.Remember(context.Background(), record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("DAIMON_MEMORY_SECRET_KEY", "")
+	keyless := NewStore(db.DB)
+	report, err := keyless.RunMemoryGC(WithMaintenanceAccess(context.Background()), MemoryGCOptions{
+		Now: now, GracePeriod: 30 * 24 * time.Hour, Limit: 10,
+	})
+	if err != nil || report.Forgotten != 1 || report.Purged != 1 {
+		t.Fatalf("report=%+v err=%v", report, err)
+	}
+	var status MemoryStatus
+	if err := db.QueryRow(`SELECT status FROM memories WHERE id = 'secret-expired'`).Scan(&status); err != nil || status != MemoryForgotten {
+		t.Fatalf("expired status=%s err=%v", status, err)
+	}
+	var remaining int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM memories WHERE id = 'secret-grace-elapsed'`).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("purged remaining=%d err=%v", remaining, err)
+	}
+}
+
+func TestMemoryLifecycleExpiresCandidateAndReviewProposalTogether(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	ctx := WithMemoryWriteContext(context.Background(), MemoryWriteContext{
+		Actor: ActorModel, EvidenceType: EvidenceModelInference,
+	})
+	result, err := store.SubmitMemory(ctx, MemoryRecord{
+		ID: "candidate-expiry-memory", Content: "inferred candidate awaiting review",
+	})
+	if err != nil || result.CandidateID == "" {
+		t.Fatalf("candidate=%+v err=%v", result, err)
+	}
+	now := time.Date(2036, 1, 2, 12, 0, 0, 0, time.UTC)
+	if _, err := store.db.Exec(`UPDATE memory_candidates SET expires_at = ? WHERE id = ?`,
+		now.Add(-time.Hour).Format(time.RFC3339), result.CandidateID); err != nil {
+		t.Fatal(err)
+	}
+	maintenance := WithMaintenanceAccess(context.Background())
+	report, err := store.RunMemoryGC(maintenance, MemoryGCOptions{Now: now, DryRun: true})
+	if err != nil || report.ExpiredCandidates != 1 {
+		t.Fatalf("dry-run report=%+v err=%v", report, err)
+	}
+	var candidateState, proposalState string
+	if err := store.db.QueryRow(`SELECT decision_state FROM memory_candidates WHERE id = ?`,
+		result.CandidateID).Scan(&candidateState); err != nil || candidateState != "pending" {
+		t.Fatalf("dry-run candidate state=%q err=%v", candidateState, err)
+	}
+	report, err = store.RunMemoryGC(maintenance, MemoryGCOptions{Now: now})
+	if err != nil || report.ExpiredCandidates != 1 {
+		t.Fatalf("apply report=%+v err=%v", report, err)
+	}
+	var candidateDecidedAt string
+	if err := store.db.QueryRow(`
+		SELECT decision_state, COALESCE(decided_at, '')
+		FROM memory_candidates WHERE id = ?`, result.CandidateID).
+		Scan(&candidateState, &candidateDecidedAt); err != nil {
+		t.Fatal(err)
+	}
+	var proposalDecidedAt int64
+	if err := store.db.QueryRow(`SELECT state, decided_at FROM proposals WHERE source_ref = ?`,
+		result.CandidateID).Scan(&proposalState, &proposalDecidedAt); err != nil {
+		t.Fatal(err)
+	}
+	if candidateState != "expired" || proposalState != "expired" {
+		t.Fatalf("candidate=%q proposal=%q", candidateState, proposalState)
+	}
+	if candidateDecidedAt != maintenanceTime(now) || proposalDecidedAt != now.Unix() {
+		t.Fatalf("candidate decided_at=%q proposal decided_at=%d", candidateDecidedAt, proposalDecidedAt)
+	}
+	if _, err := store.DecideMemoryCandidate(context.Background(), result.CandidateID, true); err == nil {
+		t.Fatal("expired candidate was accepted")
+	}
+	if _, err := store.GetMemory(context.Background(), "candidate-expiry-memory"); !isNoRows(err) {
+		t.Fatalf("expired candidate produced canonical memory: %v", err)
+	}
+}
+
+func TestBulkForgetRollsBackEveryMemoryWhenOneCASUpdateFails(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	for _, id := range []string{"rollback-a", "rollback-b"} {
+		if _, _, err := store.Remember(context.Background(), MemoryRecord{
+			ID: id, Scope: MemoryScopeUser, UserID: "u1", Content: id,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.db.Exec(`
+		CREATE TRIGGER fail_second_bulk_forget
+		BEFORE UPDATE OF status ON memories
+		WHEN OLD.id = 'rollback-b' AND NEW.status = 'forgotten'
+		BEGIN
+			SELECT RAISE(ABORT, 'forced bulk failure');
+		END`); err != nil {
+		t.Fatal(err)
+	}
+
+	u1ctx := WithPrincipal(context.Background(), Principal{UserID: "u1"})
+	if _, err := store.BulkForgetMemories(u1ctx, BulkForgetRequest{
+		Owner: Owner{Scope: MemoryScopeUser, UserID: "u1"}, Reason: "rollback test",
+	}); err == nil {
+		t.Fatal("bulk forget unexpectedly succeeded")
+	}
+	var active, changes int
+	if err := store.db.QueryRow(`
+		SELECT COUNT(*) FROM memories
+		WHERE id IN ('rollback-a', 'rollback-b') AND status = 'active'`).Scan(&active); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRow(`
+		SELECT COUNT(*) FROM world_changes
+		WHERE aggregate_id IN ('rollback-a', 'rollback-b') AND change_kind = 'bulk_forgotten'`).Scan(&changes); err != nil {
+		t.Fatal(err)
+	}
+	if active != 2 || changes != 0 {
+		t.Fatalf("partial bulk transaction persisted: active=%d changes=%d", active, changes)
 	}
 }
 

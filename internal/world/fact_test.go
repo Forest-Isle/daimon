@@ -97,3 +97,66 @@ func TestFactUpsert_ForcesFactKind(t *testing.T) {
 		t.Fatalf("fact.upsert canonical kind/source = %q/%q", kind, source)
 	}
 }
+
+func TestFactUpsertPreservesSensitivityOwnerAndRevision(t *testing.T) {
+	db := openWorldTestDB(t)
+	s := NewStore(db.DB)
+	u1 := OutcomeMeta{
+		Scope: MemoryScopeUser, UserID: "u1", Actor: ActorUser,
+		EvidenceType: EvidenceUserExplicit, ExplicitMemoryIntent: true,
+	}
+	secret := JournalEntry{
+		ID: "fact_secret_profile", Summary: "vault alias is cobalt-927",
+		Sensitivity: MemorySecret,
+	}
+	if err := s.ApplyOutcome(context.Background(), "fact-secret-create", []Mutation{{
+		Op: "fact.upsert", Body: mustJSON(t, secret),
+	}}, "stored secret fact", u1); err != nil {
+		t.Fatal(err)
+	}
+	var sensitivity MemorySensitivity
+	var title, content string
+	var revision int
+	if err := db.QueryRow(`SELECT sensitivity, title, content, revision FROM memories WHERE id = ?`, secret.ID).
+		Scan(&sensitivity, &title, &content, &revision); err != nil {
+		t.Fatal(err)
+	}
+	if sensitivity != MemorySecret || title != "" || content != "" || revision != 1 {
+		t.Fatalf("stored secret fact sensitivity=%q title=%q content=%q revision=%d",
+			sensitivity, title, content, revision)
+	}
+
+	// A compatibility caller that omits sensitivity cannot downgrade an existing
+	// secret row while replacing its content.
+	update := JournalEntry{ID: secret.ID, Summary: "vault alias is amber-318"}
+	if err := s.ApplyOutcome(context.Background(), "fact-secret-update", []Mutation{{
+		Op: "fact.upsert", Body: mustJSON(t, update), ExpectedRevision: revision,
+	}}, "updated secret fact", u1); err != nil {
+		t.Fatal(err)
+	}
+	secretCtx := WithDataAccess(context.Background(), DataAccess{
+		Principal: Principal{UserID: "u1"}, Use: UseToolSearch, IncludeSecret: true,
+	})
+	stored, err := s.GetMemory(secretCtx, secret.ID)
+	if err != nil || stored.Sensitivity != MemorySecret || stored.Content != update.Summary || stored.Revision != 2 {
+		t.Fatalf("updated secret fact=%+v err=%v", stored, err)
+	}
+
+	u2 := u1
+	u2.UserID = "u2"
+	foreign := JournalEntry{ID: secret.ID, Summary: "cross-owner overwrite"}
+	if err := s.ApplyOutcome(context.Background(), "fact-cross-owner", []Mutation{{
+		Op: "fact.upsert", Body: mustJSON(t, foreign), ExpectedRevision: 2,
+	}}, "cross-owner", u2); err == nil {
+		t.Fatal("cross-owner fact.upsert succeeded")
+	}
+	if err := s.ApplyOutcome(context.Background(), "fact-stale-cas", []Mutation{{
+		Op: "fact.upsert", Body: mustJSON(t, foreign), ExpectedRevision: 1,
+	}}, "stale", u1); err == nil {
+		t.Fatal("stale fact.upsert CAS succeeded")
+	}
+	stored, err = s.GetMemory(secretCtx, secret.ID)
+	if err != nil || stored.Content != update.Summary || stored.Revision != 2 {
+		t.Fatalf("failed writes changed fact=%+v err=%v", stored, err)
+	}
+}

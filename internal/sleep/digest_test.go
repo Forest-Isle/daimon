@@ -195,6 +195,36 @@ func TestDigestJobNeverCombinesOwnerPartitions(t *testing.T) {
 	}
 }
 
+func TestDigestInheritsStrictestPartitionSensitivity(t *testing.T) {
+	ws := openWorldStore(t)
+	ctx := context.Background()
+	if _, _, err := ws.Remember(ctx, world.MemoryRecord{
+		ID: "private-digest-source", Scope: world.MemoryScopeUser, UserID: "u1",
+		Content: "private launch planning", Sensitivity: world.MemoryPrivate,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.CreateCommitment(ctx, world.Commitment{
+		ID: "private-digest-commitment", Kind: "project", State: "active",
+		Scope: world.MemoryScopeUser, UserID: "u1", Title: "private milestone",
+		Sensitivity: world.MemoryPrivate,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewDigestJob(ws, &stubSummarizer{out: "private synthesized digest"}).Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	partition := world.MemoryPartition{Scope: world.MemoryScopeUser, UserID: "u1"}
+	record, err := ws.GetMemory(world.WithPrincipal(context.Background(), world.Principal{UserID: "u1"}),
+		digestID(partition))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Source != "sleep_digest" || record.Sensitivity != world.MemoryPrivate {
+		t.Fatalf("digest=%+v", record)
+	}
+}
+
 func TestDigestJobKeepsCommitmentsInTheirExactOwnerPartition(t *testing.T) {
 	ws := openWorldStore(t)
 	ctx := context.Background()

@@ -15,11 +15,12 @@ func (s *Store) searchMemories(ctx context.Context, text string, q Query, limit 
 		return nil, nil
 	}
 	where, args := memoryQueryWhere(MemoryQuery{
-		Kinds:         memoryKinds,
-		Scopes:        q.Scopes,
-		UserID:        q.UserID,
-		SessionID:     q.SessionID,
-		IncludeSecret: q.IncludeSecret,
+		Kinds:          memoryKinds,
+		Scopes:         q.Scopes,
+		UserID:         q.UserID,
+		SessionID:      q.SessionID,
+		IncludeSecret:  q.IncludeSecret,
+		includePrivate: q.includePrivate,
 	}, "m.")
 	args = append([]any{ftsOrExpr(text)}, args...)
 	args = append(args, limit)
@@ -54,11 +55,12 @@ func (s *Store) likeMemories(ctx context.Context, text string, q Query, limit in
 		return nil, nil
 	}
 	where, args := memoryQueryWhere(MemoryQuery{
-		Kinds:         memoryKinds,
-		Scopes:        q.Scopes,
-		UserID:        q.UserID,
-		SessionID:     q.SessionID,
-		IncludeSecret: q.IncludeSecret,
+		Kinds:          memoryKinds,
+		Scopes:         q.Scopes,
+		UserID:         q.UserID,
+		SessionID:      q.SessionID,
+		IncludeSecret:  q.IncludeSecret,
+		includePrivate: q.includePrivate,
 	}, "")
 	like := "%" + strings.ReplaceAll(text, " ", "%") + "%"
 	args = append([]any{like, like}, args...)
@@ -124,11 +126,12 @@ func (s *Store) searchSemanticMemories(ctx context.Context, queryVec []float32, 
 		return nil, nil
 	}
 	where, args := memoryQueryWhere(MemoryQuery{
-		Kinds:         memoryKinds,
-		Scopes:        q.Scopes,
-		UserID:        q.UserID,
-		SessionID:     q.SessionID,
-		IncludeSecret: q.IncludeSecret,
+		Kinds:          memoryKinds,
+		Scopes:         q.Scopes,
+		UserID:         q.UserID,
+		SessionID:      q.SessionID,
+		IncludeSecret:  q.IncludeSecret,
+		includePrivate: q.includePrivate,
 	}, "")
 	model, dimension := embedderVersion(s.embedder)
 	if dimension <= 0 {
@@ -238,7 +241,7 @@ func (s *Store) searchIndexedMemories(
 	}
 	where, policyArgs := memoryQueryWhere(MemoryQuery{
 		Kinds: kinds, Scopes: q.Scopes, UserID: q.UserID, SessionID: q.SessionID,
-		IncludeSecret: q.IncludeSecret,
+		IncludeSecret: q.IncludeSecret, includePrivate: q.includePrivate,
 	}, "")
 	result := make([]rankedHit, 0, min(len(matches), limit))
 	for _, match := range matches {

@@ -31,8 +31,10 @@ const (
 // ActionPlan as an episode goal. promote_skill accepts by deterministically
 // promoting the staged skill draft named in ActionRef.
 const (
-	ActionKindEpisode      = "episode"
-	ActionKindPromoteSkill = "promote_skill"
+	ActionKindEpisode         = "episode"
+	ActionKindPromoteSkill    = "promote_skill"
+	ActionKindMemoryCandidate = "memory_candidate"
+	ActionKindMemoryRelation  = "memory_relation"
 )
 
 const (
@@ -432,21 +434,25 @@ func (s *Store) normalizeOwner(ctx context.Context, p *Proposal) error {
 		return fmt.Errorf("proposal is required")
 	}
 	access := world.DataAccessFromContext(ctx, world.UseToolSearch)
-	if strings.TrimSpace(p.SourceCommitment) != "" && p.Scope == "" {
+	if strings.TrimSpace(p.SourceCommitment) != "" {
 		var sourceScope world.MemoryScope
 		var sourceUserID, sourceSessionID string
 		var sourceSensitivity world.MemorySensitivity
+		visibility, visibilityArgs := proposalVisibility(ctx, "")
+		args := append([]any{strings.TrimSpace(p.SourceCommitment)}, visibilityArgs...)
 		err := s.db.QueryRowContext(ctx, `
 			SELECT scope, user_id, session_id, sensitivity
-			FROM commitments WHERE id = ?`, strings.TrimSpace(p.SourceCommitment)).Scan(
+			FROM commitments WHERE id = ? AND `+visibility, args...).Scan(
 			&sourceScope, &sourceUserID, &sourceSessionID, &sourceSensitivity)
-		if err != nil && err != sql.ErrNoRows {
+		if err != nil {
+			if err == sql.ErrNoRows {
+				return fmt.Errorf("proposal source commitment %q not found in current owner scope",
+					strings.TrimSpace(p.SourceCommitment))
+			}
 			return fmt.Errorf("read proposal source commitment: %w", err)
 		}
-		if err == nil {
-			p.Scope, p.UserID, p.SessionID = sourceScope, sourceUserID, sourceSessionID
-			p.Sensitivity = stricterSensitivity(p.Sensitivity, sourceSensitivity)
-		}
+		p.Scope, p.UserID, p.SessionID = sourceScope, sourceUserID, sourceSessionID
+		p.Sensitivity = stricterSensitivity(p.Sensitivity, sourceSensitivity)
 	}
 	if !access.AllOwners {
 		switch p.Scope {
@@ -516,10 +522,8 @@ func proposalVisibility(ctx context.Context, prefix string) (string, []any) {
 				args = append(args, principal.SessionID, principal.UserID)
 			}
 		}
-		if principal.UserID == "" {
-			clauses = append(clauses, "("+col("scope")+" = 'user' AND "+col("user_id")+" = '')")
-		} else {
-			clauses = append(clauses, "("+col("scope")+" = 'user' AND ("+col("user_id")+" = ? OR "+col("user_id")+" = ''))")
+		if principal.UserID != "" {
+			clauses = append(clauses, "("+col("scope")+" = 'user' AND "+col("user_id")+" = ?)")
 			args = append(args, principal.UserID)
 		}
 		clauses = append(clauses, "("+col("scope")+" = 'global')")

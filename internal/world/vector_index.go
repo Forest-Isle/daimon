@@ -1,6 +1,7 @@
 package world
 
 import (
+	"container/heap"
 	"context"
 	"database/sql"
 	"errors"
@@ -156,12 +157,22 @@ func (i *ExactVectorIndex) BuildGeneration(ctx context.Context, spec VectorGener
 		buildErr = fmt.Errorf("retire vector generation: %w", err)
 		return VectorGeneration{}, buildErr
 	}
-	if _, err := tx.ExecContext(ctx, `
+	activateResult, err := tx.ExecContext(ctx, `
 		UPDATE vector_index_generations
 		SET status = 'active', indexed_count = ?, activated_at = datetime('now'),
 		    updated_at = datetime('now'), last_error = ''
-		WHERE id = ? AND status = 'building'`, len(documents), spec.ID); err != nil {
+		WHERE id = ? AND status = 'building'`, len(documents), spec.ID)
+	if err != nil {
 		buildErr = fmt.Errorf("activate vector generation: %w", err)
+		return VectorGeneration{}, buildErr
+	}
+	activated, err := activateResult.RowsAffected()
+	if err != nil {
+		buildErr = fmt.Errorf("read vector generation activation result: %w", err)
+		return VectorGeneration{}, buildErr
+	}
+	if activated != 1 {
+		buildErr = fmt.Errorf("activate vector generation %q affected %d rows", spec.ID, activated)
 		return VectorGeneration{}, buildErr
 	}
 	if err := tx.Commit(); err != nil {
@@ -233,7 +244,7 @@ func (i *ExactVectorIndex) Delete(ctx context.Context, generationID string, sour
 }
 
 func (i *ExactVectorIndex) Advance(ctx context.Context, generationID string, cursor int64) error {
-	_, err := i.db.ExecContext(ctx, `
+	result, err := i.db.ExecContext(ctx, `
 		UPDATE vector_index_generations
 		SET built_through_seq = CASE WHEN built_through_seq > ? THEN built_through_seq ELSE ? END,
 		    indexed_count = (SELECT COUNT(*) FROM vector_index_entries WHERE generation_id = ?),
@@ -241,6 +252,13 @@ func (i *ExactVectorIndex) Advance(ctx context.Context, generationID string, cur
 		WHERE id = ? AND status = 'active'`, cursor, cursor, generationID, generationID)
 	if err != nil {
 		return fmt.Errorf("advance vector generation: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read vector generation advance result: %w", err)
+	}
+	if affected != 1 {
+		return fmt.Errorf("advance vector generation %q affected %d rows", generationID, affected)
 	}
 	return nil
 }
@@ -281,34 +299,62 @@ func (i *ExactVectorIndex) Search(ctx context.Context, generationID string, quer
 		return nil, fmt.Errorf("search exact vector index: %w", err)
 	}
 	defer rows.Close()
-	var matches []VectorMatch
+	limit := query.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	matches := make(vectorMatchHeap, 0, limit)
+	heap.Init(&matches)
 	for rows.Next() {
 		var match VectorMatch
 		var blob []byte
 		if err := rows.Scan(&match.Source, &match.ID, &blob); err != nil {
 			return nil, fmt.Errorf("scan exact vector entry: %w", err)
 		}
-		match.Similarity = cosineSimilarity(query.Vector, deserializeEmbedding(blob))
-		if match.Similarity > 0 {
-			matches = append(matches, match)
+		match.Similarity = cosineSimilaritySerialized(query.Vector, blob)
+		if match.Similarity <= 0 {
+			continue
+		}
+		if len(matches) < limit {
+			heap.Push(&matches, match)
+		} else if vectorMatchBetter(match, matches[0]) {
+			heap.Pop(&matches)
+			heap.Push(&matches, match)
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	sort.SliceStable(matches, func(a, b int) bool {
-		if matches[a].Similarity != matches[b].Similarity {
-			return matches[a].Similarity > matches[b].Similarity
-		}
-		if matches[a].Source != matches[b].Source {
-			return matches[a].Source < matches[b].Source
-		}
-		return matches[a].ID < matches[b].ID
-	})
-	if query.Limit > 0 && len(matches) > query.Limit {
-		matches = matches[:query.Limit]
+	result := []VectorMatch(matches)
+	sort.SliceStable(result, func(a, b int) bool { return vectorMatchBetter(result[a], result[b]) })
+	return result, nil
+}
+
+type vectorMatchHeap []VectorMatch
+
+func (h vectorMatchHeap) Len() int { return len(h) }
+func (h vectorMatchHeap) Less(a, b int) bool {
+	// The heap root is the worst retained match so a better candidate can replace
+	// it in O(log K) without retaining and sorting every vector in the generation.
+	return vectorMatchBetter(h[b], h[a])
+}
+func (h vectorMatchHeap) Swap(a, b int)   { h[a], h[b] = h[b], h[a] }
+func (h *vectorMatchHeap) Push(value any) { *h = append(*h, value.(VectorMatch)) }
+func (h *vectorMatchHeap) Pop() any {
+	old := *h
+	last := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return last
+}
+
+func vectorMatchBetter(left, right VectorMatch) bool {
+	if left.Similarity != right.Similarity {
+		return left.Similarity > right.Similarity
 	}
-	return matches, nil
+	if left.Source != right.Source {
+		return left.Source < right.Source
+	}
+	return left.ID < right.ID
 }
 
 func (i *ExactVectorIndex) Health(ctx context.Context) (VectorIndexHealth, error) {

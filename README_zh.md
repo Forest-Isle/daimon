@@ -16,8 +16,11 @@ Agent 的身份、价值观、技能、信任、世界模型和审计历史都�
 - **认知必须交账** — 每个有界 episode 都以结构化 Outcome 收尾，并写入 world journal。
 - **行动受控** — 工具副作用统一经过价值检查、信任等级、可逆性分类、hold 窗口、undo、验证和审计。
 - **本地持久状态** — SQLite 与 `~/.daimon` 保存身份、承诺、记忆、技能、行动回执和运行历史。
-- **Canonical 混合召回** — 唯一的 World 管线围绕实际 trigger，对带 scope 的 memories、journal、commitments 和低权重历史归档做 lexical/semantic 排名，再统一去重并按 token 预算打包。
-- **Episode 记忆原子化** — episode 内产生的 memory、commitment、journal 与 identity 写入和 Outcome 一起提交；identity 文件通过可幂等重试、可检测冲突的 outbox 落盘。
+- **长期记忆写入治理** — 确定性写策略把已验证事实与模型推断分开；证据、待确认候选、typed proposal、冲突关系、revision CAS 与变更事件都在同一 World 事务内可审计。
+- **可解释混合召回** — intent planner 对 owner 过滤后的 lexical/semantic 候选做 RRF、确定性特征重排、当前轮冲突抑制、MMR 式多样化、source/kind 配额和 token packing，并保留逐结果分数轨迹。
+- **策略化隐私存储** — 精确 owner 分区与 `public`/`private`/`secret` 策略统一约束 prompt、embedding、replay、训练和导出；secret 正文使用 AES-256-GCM envelope，绝不进入 FTS/向量索引。
+- **Episode 记忆原子化** — episode 内产生的 memory、commitment、journal、proposal 与 identity 写入和 Outcome 一起提交；identity 文件通过可幂等重试、可检测冲突的 outbox 落盘。
+- **有界生命周期与维护** — TTL/配额/grace-period GC、批量遗忘、永久删除审计、候选过期、持久化 cursor/lease/backoff 与原子向量 generation 切换，让长期运行状态可运维。
 - **离线持续改进** — sleep 作业整固状态、蒸馏重复工作流、生成提案并维护运行时。
 - **模型回归门控** — replay 与确定性 canary 套件在模型晋升前比较行为变化。
 
@@ -118,6 +121,11 @@ daimon world history identity.md            # 查看自我修改历史
 daimon soul export                          # 导出可迁移的身份状态
 daimon memory migrate-legacy                # 幂等导入旧版 Markdown 记忆
 daimon memory bench                         # 运行召回基准
+daimon memory status                        # 查看存储、向量 generation 与维护 cursor
+daimon memory gc                            # 默认预演保留策略；加 --apply 才执行
+daimon memory candidates --user <id>        # 查看等待审核的治理候选
+daimon memory conflicts --user <id>         # 查看未解决的记忆关系
+daimon mcp serve --user-id <id>              # 暴露 owner-scoped MCP 记忆工具
 ```
 
 精确参数以 `daimon <command> --help` 为准，完整命令地图见 [CLI 参考](docs/architecture/21-cli-reference.md)。
@@ -126,7 +134,9 @@ daimon memory bench                         # 运行召回基准
 
 [configs/daimon.example.yaml](configs/daimon.example.yaml) 是权威配置地图。配置依次来自内置默认值、显式 `-c` 文件或自动发现文件、环境变量展开，以及持久化 feature 覆盖。
 
-`memory.context_token_budget` 限制每个 episode prompt 中召回记忆段的估算 token 数，默认值为 `1200`；`memory.semantic_retrieval` 控制可选的 embedding 通道。每条向量都记录 model 与 dimension，切换 Provider 后由 Sleep 自动重建。被 rollup 覆盖的原始 journal 行仍以低权重归档源参与召回，不会变成“存着但想不起来”。
+`memory.context_token_budget` 限制每个 episode prompt 中召回记忆段的估算 token 数，默认值为 `1200`；`memory.semantic_retrieval` 控制可选的 embedding 通道。每条向量都记录 model 与 dimension，切换 Provider 后通过可重建 generation 维护。生产后端当前仍是 exact `O(N)` cosine scan；`VectorIndex` 是未来替换 SQLite ANN 后端的稳定接缝。被 rollup 覆盖的原始 journal 行仍以低权重归档源参与召回，不会变成“存着但想不起来”。
+
+secret 记忆默认使用 `~/.daimon/world/memory.key`，也可通过 `DAIMON_MEMORY_SECRET_KEY` 注入 32-byte hex key。轮换期间必须保留旧 key，执行 `daimon soul export` 前应停止 runtime；若使用环境 key，还要单独保管它。`private` 表示仅 owner 可见且不可用于训练，本地 replay 文件仍可能保存其事件，并不等价于“只能由本地模型处理”；`secret` 还会被排除在 prompt injection、FTS、embedding、remote LLM 与普通 replay/DPO payload 之外，只保留脱敏运维元数据。
 
 World SQLite 中的 `memories` 聚合是唯一运行时长期记忆后端。`memory.storage_dir` 只用于迁移：启动时或执行 `daimon memory migrate-legacy` 会幂等导入旧 Markdown，逐文件报告失败，并保留原文件作为恢复副本。
 

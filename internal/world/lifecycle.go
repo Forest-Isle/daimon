@@ -28,10 +28,11 @@ type MemoryGCOptions struct {
 }
 
 type MemoryGCReport struct {
-	DryRun    bool
-	Forgotten int
-	Purged    int
-	Actions   []MemoryLifecycleAction
+	DryRun            bool
+	Forgotten         int
+	Purged            int
+	ExpiredCandidates int
+	Actions           []MemoryLifecycleAction
 }
 
 // PlanMemoryGC creates deterministic retention actions. Expiry and quota only
@@ -153,12 +154,26 @@ func (s *Store) PlanMemoryGC(ctx context.Context, options MemoryGCOptions) ([]Me
 }
 
 func (s *Store) RunMemoryGC(ctx context.Context, options MemoryGCOptions) (MemoryGCReport, error) {
+	if options.Now.IsZero() {
+		options.Now = time.Now().UTC()
+	} else {
+		options.Now = options.Now.UTC()
+	}
+	if options.Limit <= 0 {
+		options.Limit = 1000
+	}
 	actions, err := s.PlanMemoryGC(ctx, options)
 	if err != nil {
 		return MemoryGCReport{}, err
 	}
-	report := MemoryGCReport{DryRun: options.DryRun, Actions: actions}
-	if options.DryRun || len(actions) == 0 {
+	expiredCandidates, err := s.listExpiredMemoryCandidates(ctx, options.Now, options.Limit)
+	if err != nil {
+		return MemoryGCReport{}, err
+	}
+	report := MemoryGCReport{
+		DryRun: options.DryRun, Actions: actions, ExpiredCandidates: len(expiredCandidates),
+	}
+	if options.DryRun || (len(actions) == 0 && len(expiredCandidates) == 0) {
 		return report, nil
 	}
 	ctx = s.withSecretCodec(ctx)
@@ -175,7 +190,11 @@ func (s *Store) RunMemoryGC(ctx context.Context, options MemoryGCOptions) (Memor
 	for _, action := range actions {
 		switch action.Action {
 		case "forget":
-			record, err := forgetMemoryAtRevision(ctx, tx, action.MemoryID, MemoryForgotten, action.ExpectedRevision)
+			record, err := memoryLifecycleRecordByID(ctx, tx, action.MemoryID)
+			if err != nil {
+				return MemoryGCReport{}, err
+			}
+			record, err = forgetLifecycleRecord(ctx, tx, record, action.ExpectedRevision)
 			if err != nil {
 				return MemoryGCReport{}, err
 			}
@@ -195,11 +214,93 @@ func (s *Store) RunMemoryGC(ctx context.Context, options MemoryGCOptions) (Memor
 			return MemoryGCReport{}, fmt.Errorf("unknown lifecycle action %q", action.Action)
 		}
 	}
+	for _, candidate := range expiredCandidates {
+		result, err := tx.ExecContext(ctx, `
+			UPDATE memory_candidates SET decision_state = 'expired', decided_at = ?
+			WHERE id = ? AND decision_state = 'pending'
+			  AND expires_at IS NOT NULL AND julianday(expires_at) <= julianday(?)`,
+			maintenanceTime(options.Now), candidate.ID,
+			options.Now.Format(time.RFC3339Nano))
+		if err != nil {
+			return MemoryGCReport{}, fmt.Errorf("expire memory candidate %q: %w", candidate.ID, err)
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return MemoryGCReport{}, fmt.Errorf("expire memory candidate rows: %w", err)
+		}
+		if affected != 1 {
+			return MemoryGCReport{}, fmt.Errorf("memory candidate %q changed during expiry", candidate.ID)
+		}
+		proposalResult, err := tx.ExecContext(ctx, `
+			UPDATE proposals SET state = 'expired', decided_at = ?,
+			       revision = revision + 1
+			WHERE source_kind = 'memory_candidate' AND source_ref = ? AND state = 'pending'`,
+			options.Now.Unix(), candidate.ID)
+		if err != nil {
+			return MemoryGCReport{}, fmt.Errorf("expire candidate proposal: %w", err)
+		}
+		proposalAffected, err := proposalResult.RowsAffected()
+		if err != nil {
+			return MemoryGCReport{}, fmt.Errorf("expire candidate proposal rows: %w", err)
+		}
+		if proposalAffected != 1 {
+			return MemoryGCReport{}, fmt.Errorf("memory candidate %q review proposal changed during expiry", candidate.ID)
+		}
+		for _, change := range []WorldChange{{
+			AggregateKind: "memory_candidate", AggregateID: candidate.ID,
+			Owner: candidate.Owner, ChangeKind: "expired", Revision: 1,
+			SourceEpisode: candidate.SourceEpisode,
+		}} {
+			if err := appendWorldChange(ctx, tx, change); err != nil {
+				return MemoryGCReport{}, err
+			}
+		}
+		if err := appendWorldChange(ctx, tx, WorldChange{
+			AggregateKind: "proposal", AggregateID: "proposal_" + candidate.ID,
+			Owner: candidate.Owner, ChangeKind: "decided_expired", Revision: 2,
+			SourceEpisode: candidate.SourceEpisode,
+		}); err != nil {
+			return MemoryGCReport{}, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return MemoryGCReport{}, fmt.Errorf("commit memory GC: %w", err)
 	}
 	committed = true
 	return report, nil
+}
+
+type expiringMemoryCandidate struct {
+	ID            string
+	Owner         Owner
+	SourceEpisode string
+}
+
+func (s *Store) listExpiredMemoryCandidates(
+	ctx context.Context,
+	now time.Time,
+	limit int,
+) ([]expiringMemoryCandidate, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, scope, user_id, session_id, source_episode
+		FROM memory_candidates
+		WHERE decision_state = 'pending' AND expires_at IS NOT NULL
+		  AND julianday(expires_at) <= julianday(?)
+		ORDER BY expires_at ASC, id ASC LIMIT ?`, now.Format(time.RFC3339Nano), limit)
+	if err != nil {
+		return nil, fmt.Errorf("list expired memory candidates: %w", err)
+	}
+	defer rows.Close()
+	var result []expiringMemoryCandidate
+	for rows.Next() {
+		var candidate expiringMemoryCandidate
+		if err := rows.Scan(&candidate.ID, &candidate.Owner.Scope, &candidate.Owner.UserID,
+			&candidate.Owner.SessionID, &candidate.SourceEpisode); err != nil {
+			return nil, fmt.Errorf("scan expired memory candidate: %w", err)
+		}
+		result = append(result, candidate)
+	}
+	return result, rows.Err()
 }
 
 // PurgeMemory permanently removes an already-inactive memory and all derived
@@ -223,7 +324,7 @@ func (s *Store) PurgeMemory(ctx context.Context, id string, expectedRevision int
 			_ = tx.Rollback()
 		}
 	}()
-	record, err := memoryOwnerByID(ctx, tx, id)
+	record, err := memoryLifecycleRecordByID(ctx, tx, id)
 	if err != nil {
 		return err
 	}
@@ -247,7 +348,7 @@ func (s *Store) PurgeMemory(ctx context.Context, id string, expectedRevision int
 }
 
 func hardPurgeMemory(ctx context.Context, exec sqlExecer, id string, expectedRevision int, reason string, actor ActorType) error {
-	record, err := memoryOwnerByID(ctx, exec, id)
+	record, err := memoryLifecycleRecordByID(ctx, exec, id)
 	if err != nil {
 		return fmt.Errorf("read memory for purge: %w", err)
 	}
@@ -257,18 +358,23 @@ func hardPurgeMemory(ctx context.Context, exec sqlExecer, id string, expectedRev
 	if record.Revision != expectedRevision {
 		return fmt.Errorf("memory %q changed since revision %d", id, expectedRevision)
 	}
+	auditReason := compactLine(reason)
+	if record.Sensitivity == MemorySecret {
+		auditReason = "protected_secret_purge"
+	}
 	auditID := "memory_purge_" + uuid.NewString()
 	if _, err := exec.ExecContext(ctx, `
 		INSERT INTO memory_purge_audit
 			(id, memory_id, scope, user_id, session_id, sensitivity, reason, actor_type, prior_revision)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, auditID, record.ID, record.Scope,
-		record.UserID, record.SessionID, record.Sensitivity, compactLine(reason), actor,
+		record.UserID, record.SessionID, record.Sensitivity, auditReason, actor,
 		record.Revision); err != nil {
 		return fmt.Errorf("audit memory purge: %w", err)
 	}
 	for _, statement := range []string{
 		`DELETE FROM memory_feedback WHERE memory_id = ?`,
 		`DELETE FROM memory_candidates WHERE memory_id = ?`,
+		`DELETE FROM vector_index_entries WHERE source_kind = 'memory' AND aggregate_id = ?`,
 	} {
 		if _, err := exec.ExecContext(ctx, statement, id); err != nil {
 			return fmt.Errorf("clean memory purge dependency: %w", err)
@@ -295,7 +401,6 @@ type MemoryStorageReport struct {
 	Superseded     int
 	Hot            int
 	Warm           int
-	Cold           int
 	Public         int
 	Private        int
 	Secret         int
@@ -312,10 +417,10 @@ func (s *Store) MemoryStorageReport(ctx context.Context) (MemoryStorageReport, e
 	if err := s.db.QueryRowContext(ctx, `
 		SELECT COUNT(*),
 		       COALESCE(SUM(status = 'active'), 0), COALESCE(SUM(status = 'forgotten'), 0), COALESCE(SUM(status = 'superseded'), 0),
-		       COALESCE(SUM(storage_tier = 'hot'), 0), COALESCE(SUM(storage_tier = 'warm'), 0), COALESCE(SUM(storage_tier = 'cold'), 0),
+		       COALESCE(SUM(storage_tier = 'hot'), 0), COALESCE(SUM(storage_tier = 'warm'), 0),
 		       COALESCE(SUM(sensitivity = 'public'), 0), COALESCE(SUM(sensitivity = 'private'), 0), COALESCE(SUM(sensitivity = 'secret'), 0)
 		FROM memories WHERE `+where, args...).Scan(&report.Total, &report.Active, &report.Forgotten, &report.Superseded,
-		&report.Hot, &report.Warm, &report.Cold, &report.Public, &report.Private, &report.Secret); err != nil {
+		&report.Hot, &report.Warm, &report.Public, &report.Private, &report.Secret); err != nil {
 		return MemoryStorageReport{}, fmt.Errorf("read memory storage report: %w", err)
 	}
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_candidates WHERE `+where, args...).Scan(&report.CandidateCount); err != nil {
@@ -358,51 +463,10 @@ func (s *Store) BulkForgetMemories(ctx context.Context, request BulkForgetReques
 		}
 		request.Owner = owner
 	}
-	ctx = s.withSecretCodec(ctx)
 	access := DataAccessFromContext(ctx, UseToolSearch)
-	ids := make([]string, 0)
-	if len(request.IDs) > 0 {
-		allowedKinds := make(map[MemoryKind]bool, len(request.Kinds))
-		for _, kind := range request.Kinds {
-			allowedKinds[kind] = true
-		}
-		seen := make(map[string]bool)
-		for _, rawID := range request.IDs {
-			id := strings.TrimSpace(rawID)
-			if id == "" || seen[id] {
-				continue
-			}
-			record, err := s.GetMemory(ctx, id)
-			if err != nil {
-				return nil, err
-			}
-			if !access.AllOwners && !recordOwnedByPrincipal(record, access.Principal) {
-				return nil, sql.ErrNoRows
-			}
-			if record.Status == MemoryActive && (len(allowedKinds) == 0 || allowedKinds[record.Kind]) {
-				ids = append(ids, id)
-				seen[id] = true
-			}
-		}
-	} else {
-		if !access.AllOwners && !ownerWritableByPrincipal(request.Owner, access.Principal) {
-			return nil, fmt.Errorf("bulk forget owner is not writable by current principal")
-		}
-		records, err := s.ListMemories(ctx, MemoryQuery{
-			Kinds: request.Kinds, Scopes: []MemoryScope{request.Owner.Scope},
-			UserID: request.Owner.UserID, SessionID: request.Owner.SessionID,
-			Statuses: []MemoryStatus{MemoryActive}, IncludeSecret: true, Limit: 100000,
-		})
-		if err != nil {
-			return nil, err
-		}
-		for _, record := range records {
-			ids = append(ids, record.ID)
-		}
-	}
-	sort.Strings(ids)
-	if request.DryRun || len(ids) == 0 {
-		return ids, nil
+	if len(request.IDs) == 0 && !access.AllOwners &&
+		!ownerWritableByPrincipal(request.Owner, access.Principal) {
+		return nil, fmt.Errorf("bulk forget owner is not writable by current principal")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -414,18 +478,26 @@ func (s *Store) BulkForgetMemories(ctx context.Context, request BulkForgetReques
 			_ = tx.Rollback()
 		}
 	}()
-	for _, id := range ids {
-		record, err := memoryOwnerByID(ctx, tx, id)
-		if err != nil {
-			return nil, err
-		}
-		forgotten, err := forgetMemoryAtRevision(ctx, tx, id, MemoryForgotten, record.Revision)
+	records, err := selectBulkForgetRecords(ctx, tx, request, access)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(records, func(i, j int) bool { return records[i].ID < records[j].ID })
+	ids := make([]string, len(records))
+	for i := range records {
+		ids[i] = records[i].ID
+	}
+	if request.DryRun || len(records) == 0 {
+		return ids, nil
+	}
+	for _, record := range records {
+		record, err := forgetLifecycleRecord(ctx, tx, record, record.Revision)
 		if err != nil {
 			return nil, err
 		}
 		if err := appendWorldChange(ctx, tx, WorldChange{
-			AggregateKind: "memory", AggregateID: id, Owner: ownerFromMemory(forgotten),
-			ChangeKind: "bulk_forgotten", Revision: forgotten.Revision,
+			AggregateKind: "memory", AggregateID: record.ID, Owner: ownerFromMemory(record),
+			ChangeKind: "bulk_forgotten", Revision: record.Revision,
 		}); err != nil {
 			return nil, err
 		}
@@ -435,6 +507,143 @@ func (s *Store) BulkForgetMemories(ctx context.Context, request BulkForgetReques
 	}
 	committed = true
 	return ids, nil
+}
+
+// selectBulkForgetRecords reads only ownership and CAS metadata. In particular,
+// it never decrypts secret payloads, so an authorized erasure remains possible
+// when content access is intentionally unavailable or key custody is offline.
+func selectBulkForgetRecords(
+	ctx context.Context,
+	tx *sql.Tx,
+	request BulkForgetRequest,
+	access DataAccess,
+) ([]MemoryRecord, error) {
+	allowedKinds := make(map[MemoryKind]bool, len(request.Kinds))
+	for _, kind := range request.Kinds {
+		allowedKinds[kind] = true
+	}
+	const columns = `id, kind, scope, user_id, session_id, status, revision, source_episode`
+	scan := func(row rowScanner) (MemoryRecord, error) {
+		var record MemoryRecord
+		err := row.Scan(&record.ID, &record.Kind, &record.Scope, &record.UserID,
+			&record.SessionID, &record.Status, &record.Revision, &record.SourceEpisode)
+		return record, err
+	}
+
+	if len(request.IDs) > 0 {
+		seen := make(map[string]bool, len(request.IDs))
+		records := make([]MemoryRecord, 0, len(request.IDs))
+		for _, rawID := range request.IDs {
+			id := strings.TrimSpace(rawID)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			record, err := scan(tx.QueryRowContext(ctx,
+				`SELECT `+columns+` FROM memories WHERE id = ?`, id))
+			if err != nil {
+				return nil, err
+			}
+			if !access.AllOwners && !recordOwnedByPrincipal(record, access.Principal) {
+				return nil, sql.ErrNoRows
+			}
+			if record.Status == MemoryActive &&
+				(len(allowedKinds) == 0 || allowedKinds[record.Kind]) {
+				records = append(records, record)
+			}
+		}
+		return records, nil
+	}
+
+	where := []string{"scope = ?", "user_id = ?", "session_id = ?", "status = 'active'"}
+	args := []any{request.Owner.Scope, request.Owner.UserID, request.Owner.SessionID}
+	if len(request.Kinds) > 0 {
+		clause, values := stringInClause("kind", memoryKinds(request.Kinds))
+		where = append(where, clause)
+		args = append(args, values...)
+	}
+	rows, err := tx.QueryContext(ctx,
+		`SELECT `+columns+` FROM memories WHERE `+strings.Join(where, " AND "), args...)
+	if err != nil {
+		return nil, fmt.Errorf("list memories for bulk forget: %w", err)
+	}
+	defer rows.Close()
+	records := make([]MemoryRecord, 0)
+	for rows.Next() {
+		record, err := scan(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan memory for bulk forget: %w", err)
+		}
+		records = append(records, record)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate memories for bulk forget: %w", err)
+	}
+	return records, nil
+}
+
+func memoryLifecycleRecordByID(ctx context.Context, exec sqlExecer, id string) (MemoryRecord, error) {
+	var record MemoryRecord
+	err := queryRowContext(ctx, exec, `
+			SELECT id, kind, scope, user_id, session_id, status, sensitivity, revision,
+			       source_episode, storage_tier, conflict_state
+			FROM memories WHERE id = ?`, strings.TrimSpace(id)).Scan(
+		&record.ID, &record.Kind, &record.Scope, &record.UserID, &record.SessionID,
+		&record.Status, &record.Sensitivity, &record.Revision, &record.SourceEpisode,
+		&record.StorageTier, &record.ConflictState)
+	return record, err
+}
+
+func forgetLifecycleRecord(
+	ctx context.Context,
+	exec sqlExecer,
+	record MemoryRecord,
+	expectedRevision int,
+) (MemoryRecord, error) {
+	return retireLifecycleRecord(ctx, exec, record, MemoryForgotten, expectedRevision)
+}
+
+func retireLifecycleRecord(
+	ctx context.Context,
+	exec sqlExecer,
+	record MemoryRecord,
+	status MemoryStatus,
+	expectedRevision int,
+) (MemoryRecord, error) {
+	if record.Status != MemoryActive {
+		return record, nil
+	}
+	if status != MemoryForgotten && status != MemorySuperseded {
+		return MemoryRecord{}, fmt.Errorf("invalid retired memory status %q", status)
+	}
+	if expectedRevision <= 0 {
+		expectedRevision = record.Revision
+	}
+	if record.Revision != expectedRevision {
+		return MemoryRecord{}, fmt.Errorf("memory %q changed since revision %d", record.ID, expectedRevision)
+	}
+	res, err := exec.ExecContext(ctx, `
+		UPDATE memories
+		SET status = ?, storage_tier = 'warm',
+		    conflict_state = 'none',
+		    valid_to = COALESCE(valid_to, datetime('now')),
+		    revision = revision + 1, updated_at = datetime('now')
+		WHERE id = ? AND status = 'active' AND revision = ?`, status, record.ID, expectedRevision)
+	if err != nil {
+		return MemoryRecord{}, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return MemoryRecord{}, fmt.Errorf("forget memory %q rows affected: %w", record.ID, err)
+	}
+	if affected != 1 {
+		return MemoryRecord{}, fmt.Errorf("memory %q changed since revision %d", record.ID, expectedRevision)
+	}
+	record.Status = status
+	record.StorageTier = StorageWarm
+	record.ConflictState = ConflictNone
+	record.Revision++
+	return record, nil
 }
 
 func lifecycleReadPolicy(ctx context.Context, prefix string) (string, []any) {

@@ -178,3 +178,75 @@ func TestContextAssemblerRendersMemoryAsUntrustedQuotedReference(t *testing.T) {
 		t.Fatalf("memory provenance missing:\n%s", pack.Text)
 	}
 }
+
+func TestContextAssemblerNeverInjectsSecretAndLabelsPrivateReferences(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	for _, record := range []MemoryRecord{
+		{ID: "context-private", Scope: MemoryScopeUser, UserID: "u1",
+			Content: "private project codename atlas", Sensitivity: MemoryPrivate},
+		{ID: "context-secret", Scope: MemoryScopeUser, UserID: "u1",
+			Content: "secret project codename atlas", Sensitivity: MemorySecret},
+	} {
+		if _, _, err := store.Remember(context.Background(), record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := WithDataAccess(context.Background(), DataAccess{
+		Principal: Principal{UserID: "u1"}, Use: UseToolSearch, IncludeSecret: true,
+	})
+	pack, err := NewContextAssembler(store).AssembleContext(ctx, RecallRequest{
+		QueryText: "project codename atlas", UserID: "u1", IncludeSecret: true,
+		TokenBudget: 200,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(pack.Text, "secret project") {
+		t.Fatalf("secret memory entered prompt context:\n%s", pack.Text)
+	}
+	if !strings.Contains(pack.Text, "private project") || !strings.Contains(pack.Text, "sensitivity=private") {
+		t.Fatalf("private reference missing classification:\n%s", pack.Text)
+	}
+}
+
+func TestContextAssemblerPreservesPrivateJournalAndCommitmentClassification(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	if err := store.AppendJournal(context.Background(), JournalEntry{
+		ID: "context-private-journal", Kind: "decision", Scope: "user", UserID: "u1",
+		Summary: "orion journal verdict", Detail: "selected durable queue semantics",
+		Sensitivity: MemoryPrivate,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateCommitment(context.Background(), Commitment{
+		ID: "context-private-commitment", Kind: "project", Scope: MemoryScopeUser,
+		UserID: "u1", Title: "zephyr commitment deadline", Body: "finish migration review tomorrow",
+		State: "active", Sensitivity: MemoryPrivate,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithPrincipal(context.Background(), Principal{UserID: "u1"})
+	pack, err := NewContextAssembler(store).AssembleContext(ctx, RecallRequest{
+		QueryText: "orion journal verdict zephyr commitment deadline", TokenBudget: 300,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"context-private-journal", "context-private-commitment"} {
+		found := false
+		for _, item := range pack.Items {
+			if item.ID == id {
+				found = true
+				if item.Sensitivity != MemoryPrivate {
+					t.Fatalf("%s sensitivity=%q", id, item.Sensitivity)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("private aggregate %s not recalled: %+v", id, pack.Items)
+		}
+	}
+	if got := strings.Count(pack.Text, "sensitivity=private"); got < 2 {
+		t.Fatalf("private classifications=%d:\n%s", got, pack.Text)
+	}
+}

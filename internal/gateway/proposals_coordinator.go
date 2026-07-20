@@ -7,7 +7,14 @@ import (
 
 	"github.com/Forest-Isle/daimon/internal/attention"
 	"github.com/Forest-Isle/daimon/internal/proposals"
+	"github.com/Forest-Isle/daimon/internal/world"
 )
+
+type memoryProposalGovernance interface {
+	DecideMemoryCandidate(ctx context.Context, id string, accept bool) (string, error)
+	GetMemoryRelation(ctx context.Context, id string) (world.MemoryRelation, error)
+	ResolveMemoryRelation(ctx context.Context, id string, accept bool, canonicalID, reason string) error
+}
 
 // proposalCoordinator closes the §4.9 anticipation loop: it turns a user's
 // decision on a queued proposal into action. Accept fires the proposal's action
@@ -15,7 +22,8 @@ import (
 // anticipation engine learns the proposal was unwanted. It is dependency-injected
 // (closures, not the whole gateway) so each branch is unit-testable in isolation.
 type proposalCoordinator struct {
-	store *proposals.Store
+	store      *proposals.Store
+	governance memoryProposalGovernance
 	// fire runs an accepted proposal's action plan as an autonomous episode. The
 	// proposal id is the idempotency key so a re-delivered or double-tapped accept
 	// cannot fire the plan twice.
@@ -36,6 +44,9 @@ func (c *proposalCoordinator) loadLive(ctx context.Context, id string) (proposal
 	p, err := c.store.Get(ctx, id)
 	if err != nil {
 		return proposals.Proposal{}, err
+	}
+	if p.State != proposals.StatePending {
+		return proposals.Proposal{}, fmt.Errorf("proposal %q is already %s", id, p.State)
 	}
 	if p.ExpiresAt != 0 && p.ExpiresAt <= c.now() {
 		return proposals.Proposal{}, fmt.Errorf("proposal %q has expired", id)
@@ -66,6 +77,30 @@ func (c *proposalCoordinator) Accept(ctx context.Context, id string) error {
 		return err
 	}
 	switch p.ActionKind {
+	case proposals.ActionKindMemoryCandidate:
+		ref := strings.TrimSpace(p.ActionRef)
+		if ref == "" {
+			return fmt.Errorf("memory candidate proposal %q has no action_ref", id)
+		}
+		if c.governance == nil {
+			return fmt.Errorf("memory candidate proposal %q has no governance handler", id)
+		}
+		_, err := c.governance.DecideMemoryCandidate(ctx, ref, true)
+		return err
+	case proposals.ActionKindMemoryRelation:
+		ref := strings.TrimSpace(p.ActionRef)
+		if ref == "" {
+			return fmt.Errorf("memory relation proposal %q has no action_ref", id)
+		}
+		if c.governance == nil {
+			return fmt.Errorf("memory relation proposal %q has no governance handler", id)
+		}
+		relation, err := c.governance.GetMemoryRelation(ctx, ref)
+		if err != nil {
+			return err
+		}
+		return c.governance.ResolveMemoryRelation(ctx, ref, true,
+			relation.LeftMemoryID, "accepted conflict review proposal")
 	case proposals.ActionKindPromoteSkill:
 		ref := strings.TrimSpace(p.ActionRef)
 		if ref == "" {
@@ -79,10 +114,13 @@ func (c *proposalCoordinator) Accept(ctx context.Context, id string) error {
 		}
 		return c.promote(ctx, ref)
 	case proposals.ActionKindEpisode, "":
+		goal := strings.TrimSpace(p.ActionPlan)
+		if goal != "" && c.fire == nil {
+			return fmt.Errorf("episode proposal %q has no fire handler", id)
+		}
 		if err := c.store.Decide(ctx, id, proposals.StateAccepted, c.now()); err != nil {
 			return err
 		}
-		goal := strings.TrimSpace(p.ActionPlan)
 		if goal == "" {
 			return nil
 		}
@@ -102,8 +140,33 @@ func (c *proposalCoordinator) Dismiss(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	switch p.ActionKind {
+	case proposals.ActionKindMemoryCandidate:
+		ref := strings.TrimSpace(p.ActionRef)
+		if ref == "" {
+			return fmt.Errorf("memory candidate proposal %q has no action_ref", id)
+		}
+		if c.governance == nil {
+			return fmt.Errorf("memory candidate proposal %q has no governance handler", id)
+		}
+		_, err := c.governance.DecideMemoryCandidate(ctx, ref, false)
+		return err
+	case proposals.ActionKindMemoryRelation:
+		ref := strings.TrimSpace(p.ActionRef)
+		if ref == "" {
+			return fmt.Errorf("memory relation proposal %q has no action_ref", id)
+		}
+		if c.governance == nil {
+			return fmt.Errorf("memory relation proposal %q has no governance handler", id)
+		}
+		return c.governance.ResolveMemoryRelation(ctx, ref, false, "",
+			"dismissed conflict review proposal")
+	}
 	if err := c.store.Decide(ctx, id, proposals.StateDismissed, c.now()); err != nil {
 		return err
+	}
+	if c.feedback == nil {
+		return nil
 	}
 	return c.feedback(ctx, attention.Feedback{
 		EventID:        id,

@@ -22,6 +22,7 @@ func (gw *Gateway) handleMemory(ctx context.Context, _ channel.Channel, msg chan
 			owner.SessionID = sess.ID
 		}
 	}
+	ctx = world.WithPrincipal(ctx, owner)
 	args := strings.Fields(strings.TrimSpace(strings.TrimPrefix(msg.Text, "/memory")))
 	if len(args) == 0 || args[0] == "list" {
 		entries, err := gw.memory.Store().ListMemories(ctx, world.MemoryQuery{
@@ -47,6 +48,87 @@ func (gw *Gateway) handleMemory(ctx context.Context, _ channel.Channel, msg chan
 	}
 
 	switch args[0] {
+	case "candidates":
+		candidates, err := gw.memory.Store().ListMemoryCandidates(ctx,
+			world.CandidatePending, owner, 20)
+		if err != nil {
+			return "", fmt.Errorf("list memory candidates: %w", err)
+		}
+		if len(candidates) == 0 {
+			return "No pending memory candidates.", nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "**Pending Memory Candidates** — %d\n\n", len(candidates))
+		for _, candidate := range candidates {
+			content := candidate.Record.Content
+			if candidate.Record.Title != "" {
+				content = strings.TrimSpace(candidate.Record.Title + " — " + content)
+			}
+			fmt.Fprintf(&b, "- `%s` [%s] %s\n", candidate.ID,
+				candidate.Record.Sensitivity, compactLine(content, 180))
+		}
+		b.WriteString("\nUse `/memory accept-candidate <id>` or `/memory reject-candidate <id>`. ")
+		return strings.TrimSpace(b.String()), nil
+
+	case "accept-candidate", "reject-candidate":
+		if len(args) != 2 {
+			return "Usage: /memory " + args[0] + " <candidate-id>", nil
+		}
+		accept := args[0] == "accept-candidate"
+		memoryID, err := gw.memory.Store().DecideMemoryCandidate(ctx, args[1], accept)
+		if err != nil {
+			return "", fmt.Errorf("decide memory candidate: %w", err)
+		}
+		if !accept {
+			return "Memory candidate rejected.", nil
+		}
+		return fmt.Sprintf("Memory candidate accepted as `%s`.", memoryID), nil
+
+	case "conflicts":
+		relations, err := gw.memory.Store().ListMemoryRelations(ctx, "", "needs_review", 20)
+		if err != nil {
+			return "", fmt.Errorf("list memory conflicts: %w", err)
+		}
+		if len(relations) == 0 {
+			return "No memory conflicts need review.", nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "**Memory Conflicts** — %d\n\n", len(relations))
+		for _, relation := range relations {
+			fmt.Fprintf(&b, "- `%s` [%s] left=`%s` right=`%s`\n",
+				relation.ID, relation.RelationType, relation.LeftMemoryID, relation.RightMemoryID)
+		}
+		b.WriteString("\nUse `/memory resolve <relation-id> <left|right|keep-both>`. ")
+		return strings.TrimSpace(b.String()), nil
+
+	case "resolve":
+		if len(args) != 3 {
+			return "Usage: /memory resolve <relation-id> <left|right|keep-both>", nil
+		}
+		relation, err := gw.memory.Store().GetMemoryRelation(ctx, args[1])
+		if err != nil {
+			return "", fmt.Errorf("read memory conflict: %w", err)
+		}
+		choice := strings.ToLower(args[2])
+		if choice == "keep-both" {
+			if err := gw.memory.Store().ResolveMemoryRelation(ctx, relation.ID, false, "",
+				"user kept both memories"); err != nil {
+				return "", fmt.Errorf("resolve memory conflict: %w", err)
+			}
+			return "Memory conflict dismissed; both memories remain active.", nil
+		}
+		canonicalID := relation.LeftMemoryID
+		if choice == "right" {
+			canonicalID = relation.RightMemoryID
+		} else if choice != "left" {
+			return "Usage: /memory resolve <relation-id> <left|right|keep-both>", nil
+		}
+		if err := gw.memory.Store().ResolveMemoryRelation(ctx, relation.ID, true, canonicalID,
+			"user selected canonical memory"); err != nil {
+			return "", fmt.Errorf("resolve memory conflict: %w", err)
+		}
+		return fmt.Sprintf("Memory conflict resolved; `%s` is canonical.", canonicalID), nil
+
 	case "search":
 		query := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(strings.TrimPrefix(msg.Text, "/memory")), "search"))
 		if query == "" {
@@ -74,22 +156,17 @@ func (gw *Gateway) handleMemory(ctx context.Context, _ channel.Channel, msg chan
 		return b.String(), nil
 
 	case "clear":
-		entries, err := gw.memory.Store().ListMemories(ctx, world.MemoryQuery{
-			Scopes: []world.MemoryScope{world.MemoryScopeUser}, UserID: owner.UserID,
-			SessionID: owner.SessionID, IncludeSecret: true, Limit: 10000,
+		ids, err := gw.memory.Store().BulkForgetMemories(ctx, world.BulkForgetRequest{
+			Owner:  world.Owner{Scope: world.MemoryScopeUser, UserID: owner.UserID},
+			Reason: "user requested memory reset",
 		})
 		if err != nil {
-			return "", fmt.Errorf("list memories: %w", err)
+			return "", fmt.Errorf("clear memories: %w", err)
 		}
-		for _, e := range entries {
-			if err := gw.memory.Store().ForgetMemory(ctx, e.ID); err != nil {
-				return "", fmt.Errorf("delete memory %s: %w", e.ID, err)
-			}
-		}
-		return fmt.Sprintf("Cleared %d user memories.", len(entries)), nil
+		return fmt.Sprintf("Cleared %d user memories.", len(ids)), nil
 	}
 
-	return "Usage: /memory [list|search|clear] [query]", nil
+	return "Usage: /memory [list|search|clear|candidates|accept-candidate|reject-candidate|conflicts|resolve]", nil
 }
 
 func canonicalMemoryKinds() []string {

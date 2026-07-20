@@ -92,6 +92,10 @@ type worldReadInput struct {
 }
 
 func (t *WorldReadTool) Execute(ctx context.Context, input []byte) (Result, error) {
+	owner := world.MemoryOwnerFromContext(ctx)
+	ctx = world.WithDataAccess(ctx, world.DataAccess{
+		Principal: owner, Use: world.UseToolSearch,
+	})
 	var in worldReadInput
 	if err := json.Unmarshal(input, &in); err != nil {
 		return Result{Error: "world_read: invalid input: " + err.Error()}, nil
@@ -204,6 +208,10 @@ func (t *CommitmentTool) InputSchema() map[string]any {
 				"type":        "string",
 				"description": "Planning horizon",
 			},
+			"sensitivity": map[string]any{
+				"type": "string", "enum": []string{"public", "private", "secret"},
+				"description": "Privacy classification for a new commitment",
+			},
 			"id": map[string]any{
 				"type":        "string",
 				"description": "Commitment ID (required for update)",
@@ -227,18 +235,23 @@ func (t *CommitmentTool) InputSchema() map[string]any {
 }
 
 type commitmentInput struct {
-	Action  string   `json:"action"`
-	Kind    string   `json:"kind"`
-	Title   string   `json:"title"`
-	Body    string   `json:"body"`
-	DueAt   string   `json:"due_at"`
-	Horizon string   `json:"horizon"`
-	ID      string   `json:"id"`
-	State   string   `json:"state"`
-	States  []string `json:"states"`
+	Action      string   `json:"action"`
+	Kind        string   `json:"kind"`
+	Title       string   `json:"title"`
+	Body        string   `json:"body"`
+	DueAt       string   `json:"due_at"`
+	Horizon     string   `json:"horizon"`
+	Sensitivity string   `json:"sensitivity"`
+	ID          string   `json:"id"`
+	State       string   `json:"state"`
+	States      []string `json:"states"`
 }
 
 func (t *CommitmentTool) Execute(ctx context.Context, input []byte) (Result, error) {
+	owner := world.MemoryOwnerFromContext(ctx)
+	ctx = world.WithDataAccess(ctx, world.DataAccess{
+		Principal: owner, Use: world.UseToolSearch,
+	})
 	var in commitmentInput
 	if err := json.Unmarshal(input, &in); err != nil {
 		return Result{Error: "commitment: invalid input: " + err.Error()}, nil
@@ -272,13 +285,14 @@ func (t *CommitmentTool) handleCreate(ctx context.Context, in commitmentInput) (
 	}
 	id := "commitment_" + uuid.NewString()
 	commitment := world.Commitment{
-		ID:      id,
-		Kind:    kind,
-		Title:   title,
-		Body:    in.Body,
-		State:   "active",
-		DueAt:   in.DueAt,
-		Horizon: in.Horizon,
+		ID:          id,
+		Kind:        kind,
+		Title:       title,
+		Body:        in.Body,
+		State:       "active",
+		DueAt:       in.DueAt,
+		Horizon:     in.Horizon,
+		Sensitivity: world.MemorySensitivity(strings.TrimSpace(in.Sensitivity)),
 	}
 	if buffer := WorldMutationBufferFromContext(ctx); buffer != nil {
 		body, err := json.Marshal(commitment)

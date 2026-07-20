@@ -39,6 +39,9 @@ func (s *Store) ListPendingEmbeddings(ctx context.Context, model string, dimensi
 	if err := s.ensure(); err != nil {
 		return nil, err
 	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
+		return nil, err
+	}
 	model = strings.TrimSpace(model)
 	if model == "" {
 		return nil, fmt.Errorf("embedding model is required")
@@ -101,6 +104,9 @@ func (s *Store) ListPendingEmbeddings(ctx context.Context, model string, dimensi
 
 func (s *Store) SetEmbedding(ctx context.Context, kind EmbeddingTargetKind, id string, vector []float32, model string) error {
 	if err := s.ensure(); err != nil {
+		return err
+	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
 		return err
 	}
 	id, model = strings.TrimSpace(id), strings.TrimSpace(model)

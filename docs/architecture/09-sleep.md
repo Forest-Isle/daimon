@@ -4,7 +4,7 @@
 
 ## 职责
 
-空闲时段的离线作业群。在没人等待时（timer 触发或 `/sleep` 按需）跑维护作业，保持世界模型连贯——重算 digest、折叠 journal、蒸馏技能、检测价值漂移。**蒸馏闭环是本模块的灵魂：情节（贵）→ 技能（便宜）→ 反射（免费）。** 每个转正技能把一类认知成本永久清零。
+空闲时段的离线作业群。在没人等待时（timer 触发或 `/sleep` 按需）跑维护作业，保持世界模型连贯——补齐 embedding、同步向量 generation、重算 digest、折叠 journal、在线冲突兜底、执行 lifecycle、蒸馏技能、检测价值漂移。Memory Governance V3 把高成本 World 作业改成 `world_changes` 驱动的持久化增量任务；进程重启、单 owner 失败或 cycle 取消都不会丢 cursor。
 
 ## 调度器
 
@@ -27,7 +27,28 @@ func (r *Runner) Run(ctx) Report  // 顺序跑、逐 job 错误/panic 隔离、T
 
 - **顺序 + 逐 job 隔离**：一个 job 失败/panic 绝不中止 cycle，坏 job 不饿死其它（`runJob` 把 panic 转 error）。
 - **cycle 互斥**：`TryLock` 门控——已有 cycle 在跑则立即返回 "skipped"，绝不重叠 clobber 彼此从陈旧快照的写入。
-- **确定性（无内部时钟）**：jobs 不读内部时钟，`Summarizer` 与 `now func()` 在 gateway 边界注入，保证可测、可回放。
+- **确定性时钟**：lifecycle/maintenance 的 `now func()` 在 gateway 边界注入；GC 的 candidate/proposal expiry 全部使用同一 `MemoryGCOptions.Now`。
+
+## 增量维护包装器
+
+`IncrementalJob` 与 `OwnerIncrementalJob` 包装原有 Job，不把调度状态塞进业务实现：
+
+```text
+AcquireMaintenanceLease(job, partition)
+  -> fetch world_changes after persisted cursor (default batch 500)
+  -> keep relevant changes, advance scanned high-watermark
+  -> first run OR relevant change OR explicit backlog ? run : no-op
+  -> Complete(cursor/source_revision/stats)
+     or Fail(next_run_at = exponential backoff)
+```
+
+- `(job_name, partition_key)` 各有 cursor、source revision、lease、failure count 与 next-run。
+- lease 默认 3 分钟；配置 timeout 时默认 lease=2×timeout。崩溃 worker 到期后由下个 cycle 接管，旧 running run 标 cancelled。
+- failure backoff 默认 1 分钟指数增长，最大 1 小时；持久化 error 只使用 `failed/timed out/cancelled` 标准文案，不复制 provider 可能含用户内容的错误。
+- completion/failure 同事务要求 state row 与 running run row 各恰好更新一行；丢 lease/run 时整体回滚。
+- job effects 与 cursor 各自幂等：崩溃窗口会重放同 batch，而不是跳过未完成工作。
+- maintenance run history 每 job/partition 保留最近 200 条。
+- OwnerIncrementalJob 为每个 exact owner 单独运行；一个 owner 的失败不会阻塞其它 partition。
 
 ## 作业清单
 
@@ -35,11 +56,13 @@ gateway 在 `New()` 里按序注册（`gateway.go:145-180`，+ heart 启用时�
 
 | 作业 | 做什么 | 依赖 |
 |---|---|---|
-| `EmbedJob` | 按最旧优先批量补齐 memories + journal 向量；model/dimension 变化自动重建 | world + embedding provider |
-| `DigestJob` | 按精确 owner partition 重算 autobiographical 自摘要（稳定 id，原位更新），通过 canonical memory 召回 | world + summarizer |
+| `EmbedJob`（增量） | 按最旧优先批量补齐 memories + journal 向量；secret 排除，model/dimension 变化视为 backlog | world_changes + embedding provider |
+| `VectorIndexJob`（增量） | 建立/选择 exact generation，按 change upsert/delete 派生 entry，单调推进 built-through cursor | world + VectorIndex |
+| `DigestJob`（owner 增量） | 按精确 owner 重算 autobiographical 自摘要（稳定 id + CAS），继承输入最严格 sensitivity | world + summarizer |
 | `DriftJob` | 检测 active 价值被近期活动矛盾 → `MarkDrifting` 撤销自治（[07-values.md](07-values.md)）| values + world + summarizer |
-| `RollupJob` | 折叠旧 journal（保留近期窗口 raw，折叠 ≥3 更老批次）→ 非破坏性 `rollup` 条目 | world + summarizer |
-| `ReconcileJob` | 按 owner partition 和解 semantic memories：检测矛盾/重复，软 supersede 陈旧者并追加 correction 审计 | world + summarizer |
+| `RollupJob`（owner 增量） | 折叠旧 journal（保留近期窗口 raw，折叠 ≥3 更老批次）→ 非破坏性 `rollup` 条目 | world + summarizer |
+| `ReconcileJob`（owner 增量） | 在线 resolver 的离线兜底：同 owner semantic memories 检测矛盾/重复，CAS supersede 并审计 | world + summarizer |
+| `LifecycleJob`（增量） | TTL/quota soft-forget、grace-period purge、pending candidate/proposal expiry | world + injected clock |
 | `DistillJob` | 扫 journal 重复 ≥3 次且全 verified 的情节模式 → append-only `"distill candidate: "` decision（**仅检测，不生成/转正技能**）| world + summarizer |
 | `PromoteJob` | 候选 → 生成惰性 `SKILL.md` 草稿入 `skills-staging`（窗口无关 SQL）| world + summarizer + fileDraftSink |
 | `ProposalsJob` | 扫 72h 内 commitments → 生成预期提案队列（[10-proposals.md](10-proposals.md)）| commitmentSource + proposalsSink + summarizer + now |
@@ -72,9 +95,15 @@ sleep 原仅 `/sleep` 按需同步。自治调度（镜像 daily-brief/selfops t
 - 手动 `/sleep` 与自治 cycle 共享同一守卫（不可重叠双写 world/proposals）。
 - 默认 off（interval 0 → 无 timer 注册，逐字节同旧行为）。
 
+## 无变化 no-op 与 backlog
+
+包装器不能只看 change feed：首次运行必须建立基线；Embed/Vector/Lifecycle 还实现 `HasMaintenanceBacklog`，即使 cursor 已追平，也会继续排空旧版本 embedding、缺失 vector entry、已到期 lifecycle target。只有“不是首次、无 relevant change、也无 backlog”时才完成 no-op，避免每次 sleep 都调用远程 embedding/summarizer。
+
+Gateway 当前 relevant predicate 会过滤派生写回，防自激循环：embedding job 忽略 `embedding_updated`，digest 忽略自己的稳定 digest ID，rollup 忽略 `rollup_created`，reconcile 忽略 embedding/evidence-only/digest change。
+
 ## 数据
 
-读写 world（memories/journal/commitments）；写 proposals（迁移 033）；写 `rules.yaml`（文件）；写 `skills-staging`（文件）。
+读写 world（memories/journal/commitments/world_changes/vector/maintenance）；写 proposals；写 `rules.yaml` 与 `skills-staging`。持久化调度表来自迁移 046/049，owner 修复迁移 051 会清空这些可重建 cursor/generation，确保升级后按新 partition 重建。
 
 ## 跨包接缝
 
@@ -91,6 +120,9 @@ sleep 原仅 `/sleep` 按需同步。自治调度（镜像 daily-brief/selfops t
 |---|---|---|
 | 离线作业群 | 复利 | 让代理跑得越久越便宜，不阻塞事件处理 |
 | 逐 job 隔离 + cycle 互斥 | 鲁棒性 | 坏 job 不饿死其它；不重叠 clobber |
+| world_changes + cursor/lease | 可恢复 | 从全表轮询变为有界增量，崩溃可重放 |
+| owner 独立状态 | 隔离 | 坏 owner 不阻塞健康 owner，也不跨 owner summarization |
+| no-change no-op | 成本 | 没有输入变化时不调用昂贵 provider |
 | 蒸馏不自动转正 | 宪法 4 + §706 墙 | 自治执行技能需行为 canary，懒加载无法行为验证 → 人签 |
 | 确定性（时钟外注入）| 可回放 | jobs 可测、可金丝雀回放 |
 

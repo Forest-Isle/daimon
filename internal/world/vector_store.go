@@ -13,6 +13,9 @@ func (s *Store) RebuildVectorIndex(ctx context.Context, model string, dimension 
 	if err := s.ensure(); err != nil {
 		return VectorGeneration{}, err
 	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
+		return VectorGeneration{}, err
+	}
 	if s.vectorIndex == nil {
 		return VectorGeneration{}, fmt.Errorf("vector index disabled")
 	}
@@ -37,6 +40,9 @@ func (s *Store) EnsureVectorGeneration(ctx context.Context, model string, dimens
 	if err := s.ensure(); err != nil {
 		return VectorGeneration{}, false, err
 	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
+		return VectorGeneration{}, false, err
+	}
 	if s.vectorIndex == nil {
 		return VectorGeneration{}, false, fmt.Errorf("vector index disabled")
 	}
@@ -53,6 +59,9 @@ func (s *Store) EnsureVectorGeneration(ctx context.Context, model string, dimens
 
 func (s *Store) SyncVectorIndexChanges(ctx context.Context, model string, dimension int, changes []WorldChange) (int, error) {
 	if err := s.ensure(); err != nil {
+		return 0, err
+	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
 		return 0, err
 	}
 	if s.vectorIndex == nil {

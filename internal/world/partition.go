@@ -22,6 +22,9 @@ func (s *Store) ListMemoryPartitions(ctx context.Context) ([]MemoryPartition, er
 	if err := s.ensure(); err != nil {
 		return nil, err
 	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
+		return nil, err
+	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT scope, user_id, session_id FROM memories WHERE status = 'active'
 		UNION
@@ -53,6 +56,9 @@ func (s *Store) ListWorldChangesPartition(ctx context.Context, partition MemoryP
 	if err := s.ensure(); err != nil {
 		return nil, err
 	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
+		return nil, err
+	}
 	if limit <= 0 {
 		limit = 100
 	}
@@ -81,12 +87,19 @@ func (s *Store) ListWorldChangesPartition(ctx context.Context, partition MemoryP
 	return changes, rows.Err()
 }
 
-func (s *Store) CommitmentsDigestPartition(ctx context.Context, partition MemoryPartition, dueWithin string) (string, error) {
+func (s *Store) CommitmentsDigestPartition(
+	ctx context.Context,
+	partition MemoryPartition,
+	dueWithin string,
+) (string, MemorySensitivity, error) {
 	if err := s.ensure(); err != nil {
-		return "", err
+		return "", MemoryPublic, err
+	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
+		return "", MemoryPublic, err
 	}
 	query := `
-		SELECT kind, title, state, COALESCE(due_at, '')
+		SELECT kind, title, state, COALESCE(due_at, ''), sensitivity
 		FROM commitments
 		WHERE scope = ? AND user_id = ? AND session_id = ?
 		  AND state = 'active' AND sensitivity != 'secret'
@@ -99,15 +112,18 @@ func (s *Store) CommitmentsDigestPartition(ctx context.Context, partition Memory
 	query += ` ORDER BY due_at IS NULL, due_at ASC, updated_at DESC, id ASC LIMIT 20`
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return "", fmt.Errorf("list commitment partition: %w", err)
+		return "", MemoryPublic, fmt.Errorf("list commitment partition: %w", err)
 	}
 	defer rows.Close()
 	var lines []string
+	sensitivity := MemoryPublic
 	for rows.Next() {
 		var kind, title, state, due string
-		if err := rows.Scan(&kind, &title, &state, &due); err != nil {
-			return "", fmt.Errorf("scan commitment partition: %w", err)
+		var rowSensitivity MemorySensitivity
+		if err := rows.Scan(&kind, &title, &state, &due, &rowSensitivity); err != nil {
+			return "", MemoryPublic, fmt.Errorf("scan commitment partition: %w", err)
 		}
+		sensitivity = stricterMemorySensitivity(sensitivity, rowSensitivity)
 		if due == "" {
 			due = "no due"
 		}
@@ -115,13 +131,16 @@ func (s *Store) CommitmentsDigestPartition(ctx context.Context, partition Memory
 			compactLine(title), compactLine(state), compactLine(due)))
 	}
 	if err := rows.Err(); err != nil {
-		return "", err
+		return "", MemoryPublic, err
 	}
-	return strings.Join(lines, "\n"), nil
+	return strings.Join(lines, "\n"), sensitivity, nil
 }
 
 func (s *Store) ListJournalPartition(ctx context.Context, partition MemoryPartition, limit int) ([]JournalEntry, error) {
 	if err := s.ensure(); err != nil {
+		return nil, err
+	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
 		return nil, err
 	}
 	if limit <= 0 {
@@ -159,6 +178,9 @@ func (s *Store) ListMemoriesPartition(ctx context.Context, partition MemoryParti
 	if err := s.ensure(); err != nil {
 		return nil, err
 	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
+		return nil, err
+	}
 	if limit <= 0 {
 		limit = 30
 	}
@@ -188,6 +210,9 @@ func (s *Store) ListMemoriesPartition(ctx context.Context, partition MemoryParti
 
 func (s *Store) UnrolledBeyondPartition(ctx context.Context, partition MemoryPartition, keepRecent, limit int) ([]JournalEntry, error) {
 	if err := s.ensure(); err != nil {
+		return nil, err
+	}
+	if err := requirePartitionMaintenance(ctx); err != nil {
 		return nil, err
 	}
 	if keepRecent < 0 {
@@ -227,4 +252,12 @@ func (s *Store) UnrolledBeyondPartition(ctx context.Context, partition MemoryPar
 		entries = append(entries, entry)
 	}
 	return entries, rows.Err()
+}
+
+func requirePartitionMaintenance(ctx context.Context) error {
+	access := DataAccessFromContext(ctx, UseMaintenance)
+	if access.Use != UseMaintenance || !access.AllOwners {
+		return fmt.Errorf("owner-partition access requires all-owner maintenance access")
+	}
+	return nil
 }

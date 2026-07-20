@@ -39,7 +39,7 @@ func InitMemorySystem(
 		return ms
 	}
 	keyPath := filepath.Join(appdir.BaseDir(), "world", "memory.key")
-	provider, keyErr := world.OpenFileSecretKeyProvider(keyPath)
+	provider, keyErr := world.OpenConfiguredSecretKeyProvider(keyPath)
 	if keyErr != nil {
 		slog.Error("memory: secret key unavailable; secret operations will fail closed", "path", keyPath, "err", keyErr)
 	} else if report, configureErr := store.ConfigureSecretStorage(ctx, provider); configureErr != nil {

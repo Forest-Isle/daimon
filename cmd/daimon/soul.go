@@ -45,6 +45,9 @@ func newSoulExportCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if !manifest.SecretKeyIncluded {
+				fmt.Fprintln(os.Stderr, "Warning: this archive does not include world/memory.key; preserve DAIMON_MEMORY_SECRET_KEY separately or secret memories will be unrecoverable.")
+			}
 			fmt.Printf("Exported %d files from %s to %s\n", manifest.FileCount, srcDir, outPath)
 			return nil
 		},
@@ -69,6 +72,9 @@ func newSoulImportCmd() *cobra.Command {
 			manifest, err := soul.Import(args[0], targetDir, passphrase, force)
 			if err != nil {
 				return err
+			}
+			if !manifest.SecretKeyIncluded {
+				fmt.Fprintln(os.Stderr, "Warning: the archive has no memory key; configure the original DAIMON_MEMORY_SECRET_KEY before reading secret memories.")
 			}
 			fmt.Printf("Imported %d files (exported %s) into %s\n", manifest.FileCount, manifest.CreatedAt, targetDir)
 			return nil

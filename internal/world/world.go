@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 )
@@ -68,10 +70,11 @@ type Mutation struct {
 }
 
 type Store struct {
-	db          *sql.DB
-	embedder    Embedder
-	vectorIndex VectorIndex
-	secretCodec *SecretCodec
+	db                  *sql.DB
+	embedder            Embedder
+	vectorIndex         VectorIndex
+	secretCodec         atomic.Pointer[SecretCodec]
+	secretConfigureLock sync.Mutex
 }
 
 func NewStore(db *sql.DB) *Store {
@@ -82,24 +85,20 @@ func NewStore(db *sql.DB) *Store {
 	return store
 }
 
-func NewStoreWithSecretKey(db *sql.DB, provider SecretKeyProvider) *Store {
-	store := NewStore(db)
-	store.SetSecretKeyProvider(provider)
-	return store
-}
-
 func (s *Store) SetSecretKeyProvider(provider SecretKeyProvider) {
 	if s == nil || provider == nil {
 		return
 	}
-	s.secretCodec = NewSecretCodec(provider)
+	s.secretConfigureLock.Lock()
+	defer s.secretConfigureLock.Unlock()
+	s.secretCodec.Store(NewSecretCodec(provider))
 }
 
 func (s *Store) withSecretCodec(ctx context.Context) context.Context {
 	if s == nil {
 		return ctx
 	}
-	return withSecretCodec(ctx, s.secretCodec)
+	return withSecretCodec(ctx, s.secretCodec.Load())
 }
 
 // SetEmbedder configures the optional semantic retrieval channel. Passing nil
@@ -133,7 +132,8 @@ func (s *Store) Apply(ctx context.Context, episodeID string, muts []Mutation) er
 		}
 	}()
 
-	if err := applyMutations(ctx, tx, episodeID, muts, OutcomeMeta{Scope: MemoryScopeGlobal}); err != nil {
+	meta := OutcomeMeta{Scope: MemoryScopeGlobal, Sensitivity: SensitivityForMutations(muts)}
+	if err := applyMutations(ctx, tx, episodeID, muts, meta); err != nil {
 		return err
 	}
 
@@ -192,6 +192,11 @@ func (s *Store) ApplyOutcome(ctx context.Context, episodeID string, muts []Mutat
 			_ = tx.Rollback()
 		}
 	}()
+	resolvedSensitivity, err := resolveOutcomeSensitivity(ctx, tx, muts, meta.Sensitivity)
+	if err != nil {
+		return err
+	}
+	meta.Sensitivity = resolvedSensitivity
 
 	// Claim the outcome marker first: its row id is deterministic in episodeID, so
 	// a second ApplyOutcome for the same episode (a re-delivery the kernel's
@@ -286,7 +291,7 @@ func (s *Store) UpdateCommitmentCAS(ctx context.Context, id string, expectedRevi
 	}()
 	access := DataAccessFromContext(ctx, UseToolSearch)
 	if !access.AllOwners {
-		if err := commitmentVisibleToOwner(ctx, tx, id, OutcomeMeta{UserID: principal.UserID, SessionID: principal.SessionID}); err != nil {
+		if err := commitmentWritableToPrincipal(ctx, tx, id, principal); err != nil {
 			return err
 		}
 	}
@@ -336,9 +341,11 @@ func (s *Store) OutcomeExists(ctx context.Context, episodeID string) (bool, erro
 	if err := s.ensure(); err != nil {
 		return false, err
 	}
+	visibility, visibilityArgs := journalOwnerVisibility(ctx, "")
+	args := append([]any{"journal_outcome_" + episodeID}, visibilityArgs...)
 	var n int
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(1) FROM journal WHERE id = ?`, "journal_outcome_"+episodeID).Scan(&n); err != nil {
+		`SELECT COUNT(1) FROM journal WHERE id = ? AND `+visibility, args...).Scan(&n); err != nil {
 		return false, fmt.Errorf("check outcome exists: %w", err)
 	}
 	return n > 0, nil
@@ -352,9 +359,11 @@ func (s *Store) OutcomeParentEpisodeID(ctx context.Context, episodeID string) (s
 	if err := s.ensure(); err != nil {
 		return "", err
 	}
+	visibility, visibilityArgs := journalOwnerVisibility(ctx, "")
+	args := append([]any{"journal_outcome_" + episodeID}, visibilityArgs...)
 	var parentEpisodeID string
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT parent_episode_id FROM journal WHERE id = ?`, "journal_outcome_"+episodeID).Scan(&parentEpisodeID); err != nil {
+		`SELECT parent_episode_id FROM journal WHERE id = ? AND `+visibility, args...).Scan(&parentEpisodeID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", nil
 		}
@@ -374,9 +383,11 @@ func (s *Store) JournalExists(ctx context.Context, id string) (bool, error) {
 	if id == "" {
 		return false, nil
 	}
+	visibility, visibilityArgs := journalOwnerVisibility(ctx, "")
+	args := append([]any{id}, visibilityArgs...)
 	var n int
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(1) FROM journal WHERE id = ?`, id).Scan(&n); err != nil {
+		`SELECT COUNT(1) FROM journal WHERE id = ? AND `+visibility, args...).Scan(&n); err != nil {
 		return false, fmt.Errorf("check journal exists: %w", err)
 	}
 	return n > 0, nil
@@ -790,7 +801,7 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 			}
 			delete(set, "id")
 			delete(set, "ID")
-			if err := commitmentVisibleToOwner(ctx, exec, id, owner); err != nil {
+			if err := commitmentWritableToOutcomeOwner(ctx, exec, id, owner); err != nil {
 				return err
 			}
 			expectedRevision := intFromUpdate(set, "expected_revision", "expectedRevision", "ExpectedRevision")
@@ -878,7 +889,7 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 				replacement.Source = "episode"
 			}
 			oldID := strings.TrimSpace(mut.Target)
-			if err := memoryVisibleToOwner(ctx, exec, oldID, owner); err != nil {
+			if err := memoryWritableToOutcomeOwner(ctx, exec, oldID, owner); err != nil {
 				return err
 			}
 			write := MemoryWriteContext{
@@ -964,7 +975,7 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 			if mut.ExpectedRevision <= 0 {
 				return fmt.Errorf("memory.restore requires expected_revision")
 			}
-			if err := memoryVisibleToOwner(ctx, exec, id, owner); err != nil {
+			if err := memoryWritableToOutcomeOwner(ctx, exec, id, owner); err != nil {
 				return err
 			}
 			restored, err := restoreMemoryAtRevision(ctx, exec, id, mut.ExpectedRevision)
@@ -998,7 +1009,7 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 			if mut.ExpectedRevision <= 0 || compactLine(mut.Reason) == "" {
 				return fmt.Errorf("memory.purge requires expected_revision and reason")
 			}
-			if err := memoryVisibleToOwner(ctx, exec, id, owner); err != nil {
+			if err := memoryWritableToOutcomeOwner(ctx, exec, id, owner); err != nil {
 				return err
 			}
 			actor := owner.Actor
@@ -1010,7 +1021,7 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 			}
 		case "memory.forget":
 			id := strings.TrimSpace(mut.Target)
-			if err := memoryVisibleToOwner(ctx, exec, id, owner); err != nil {
+			if err := memoryWritableToOutcomeOwner(ctx, exec, id, owner); err != nil {
 				return err
 			}
 			if _, err := forgetMemoryAtRevision(ctx, exec, id, MemoryForgotten, mut.ExpectedRevision); err != nil {
@@ -1050,7 +1061,8 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 			record := MemoryRecord{
 				ID: entry.ID, Kind: MemorySemantic,
 				Title: entry.Summary, Content: content, Source: "fact_compat",
-				SourceEpisode: episodeID,
+				SourceEpisode: episodeID, Sensitivity: entry.Sensitivity,
+				ActorType: owner.Actor,
 			}
 			stampMemoryOwner(&record, owner)
 			write := MemoryWriteContext{
@@ -1084,7 +1096,28 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 					return fmt.Errorf("fact.upsert id %q belongs to an append-only journal row", entry.ID)
 				}
 			}
-			if err := upsertMemoryByID(ctx, exec, record); err != nil {
+			expectedRevision := mut.ExpectedRevision
+			if entry.ID != "" {
+				var existing int
+				if err := queryRowContext(ctx, exec,
+					`SELECT COUNT(1) FROM memories WHERE id = ?`, entry.ID).Scan(&existing); err != nil {
+					return fmt.Errorf("check fact.upsert memory target: %w", err)
+				}
+				if existing > 0 {
+					if err := memoryWritableToOutcomeOwner(ctx, exec, entry.ID, owner); err != nil {
+						return err
+					}
+					current, err := memoryLifecycleRecordByID(ctx, exec, entry.ID)
+					if err != nil {
+						return err
+					}
+					if expectedRevision == 0 {
+						expectedRevision = current.Revision
+					}
+					record.Sensitivity = stricterMemorySensitivity(current.Sensitivity, record.Sensitivity)
+				}
+			}
+			if err := upsertMemoryByIDAtRevision(ctx, exec, record, expectedRevision); err != nil {
 				return err
 			}
 			stored, err := memoryOwnerByID(ctx, exec, record.ID)
@@ -1118,7 +1151,7 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 				return fmt.Errorf("check fact.delete target: %w", err)
 			}
 			if n > 0 {
-				if err := memoryVisibleToOwner(ctx, exec, id, owner); err != nil {
+				if err := memoryWritableToOutcomeOwner(ctx, exec, id, owner); err != nil {
 					return err
 				}
 				forgotten, err := forgetMemoryAtRevision(ctx, exec, id, MemoryForgotten, 0)
@@ -1146,6 +1179,9 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 func stampMemoryOwner(record *MemoryRecord, owner OutcomeMeta) {
 	if record == nil {
 		return
+	}
+	if owner.Sensitivity != "" {
+		record.Sensitivity = stricterMemorySensitivity(record.Sensitivity, owner.Sensitivity)
 	}
 	if owner.UserID != "" && owner.Actor != ActorAdmin && owner.Actor != ActorSystem {
 		if record.Scope == MemoryScopeSession && owner.SessionID != "" {
@@ -1183,6 +1219,9 @@ func stampMemoryOwner(record *MemoryRecord, owner OutcomeMeta) {
 func stampJournalOwner(entry *JournalEntry, owner OutcomeMeta) {
 	if entry == nil {
 		return
+	}
+	if owner.Sensitivity != "" {
+		entry.Sensitivity = stricterMemorySensitivity(entry.Sensitivity, owner.Sensitivity)
 	}
 	if owner.UserID != "" && owner.Actor != ActorAdmin && owner.Actor != ActorSystem {
 		if MemoryScope(entry.Scope) == MemoryScopeSession && owner.SessionID != "" {
@@ -1226,6 +1265,9 @@ func stampJournalOwner(entry *JournalEntry, owner OutcomeMeta) {
 func stampCommitmentOwner(commitment *Commitment, owner OutcomeMeta) {
 	if commitment == nil {
 		return
+	}
+	if owner.Sensitivity != "" {
+		commitment.Sensitivity = stricterMemorySensitivity(commitment.Sensitivity, owner.Sensitivity)
 	}
 	if owner.UserID != "" && owner.Actor != ActorAdmin && owner.Actor != ActorSystem {
 		if commitment.Scope == MemoryScopeSession && owner.SessionID != "" {
@@ -1338,6 +1380,13 @@ func updateCommitment(ctx context.Context, exec sqlExecer, id string, set map[st
 		}
 		current.Body = body
 	}
+	if value, ok := normalized["horizon"]; ok {
+		horizon, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("commitment horizon must be a string")
+		}
+		current.Horizon = horizon
+	}
 	storage, err := prepareCommitmentStorage(ctx, current)
 	if err != nil {
 		return err
@@ -1346,6 +1395,7 @@ func updateCommitment(ctx context.Context, exec sqlExecer, id string, set map[st
 	// an update from putting new title/body plaintext beside an old envelope.
 	normalized["title"] = storage.Title
 	normalized["body"] = storage.Body
+	normalized["horizon"] = storage.Horizon
 	normalized["encrypted_payload"] = storage.encryptedPayload
 	normalized["encryption_key_id"] = storage.encryptionKeyID
 	normalized["encryption_nonce"] = storage.encryptionNonce
@@ -1438,20 +1488,14 @@ func claimOutcomeJournal(ctx context.Context, exec sqlExecer, episodeID string, 
 }
 
 func appendJournal(ctx context.Context, exec sqlExecer, entry JournalEntry) error {
-	entry.Scope = defaultJournalScope(entry.Scope)
-	switch MemoryScope(entry.Scope) {
-	case MemoryScopeSession:
-		if strings.TrimSpace(entry.SessionID) == "" {
-			return fmt.Errorf("session-scoped journal entry requires session_id")
-		}
-	case MemoryScopeUser:
-		entry.SessionID = ""
-	case MemoryScopeGlobal:
-		entry.UserID = ""
-		entry.SessionID = ""
-	default:
-		return fmt.Errorf("invalid journal scope %q", entry.Scope)
+	owner, err := (Owner{
+		Scope:  MemoryScope(defaultJournalScope(entry.Scope)),
+		UserID: entry.UserID, SessionID: entry.SessionID,
+	}).Normalize()
+	if err != nil {
+		return fmt.Errorf("normalize journal owner: %w", err)
 	}
+	entry.Scope, entry.UserID, entry.SessionID = string(owner.Scope), owner.UserID, owner.SessionID
 	if entry.Kind == "fact" {
 		content := entry.Detail
 		if strings.TrimSpace(content) == "" {
@@ -1572,6 +1616,19 @@ func journalReadPolicy(ctx context.Context, prefix string) (string, []any) {
 	return strings.Join(clauses, " AND "), args
 }
 
+// journalOwnerVisibility protects metadata-only existence and parent-link
+// queries without requiring decryption access. A caller may learn that its own
+// secret outcome exists (needed for idempotency) but cannot read its payload
+// through this predicate.
+func journalOwnerVisibility(ctx context.Context, prefix string) (string, []any) {
+	access := DataAccessFromContext(ctx, UseToolSearch)
+	if access.AllOwners {
+		return "1=1", nil
+	}
+	return worldMemoryVisibility(nil, access.Principal.SessionID,
+		access.Principal.UserID, prefix)
+}
+
 func mustJournalReadPolicy(ctx context.Context, prefix string) string {
 	clause, _ := journalReadPolicy(ctx, prefix)
 	return clause
@@ -1671,22 +1728,48 @@ func scanCommitment(ctx context.Context, row rowScanner) (Commitment, error) {
 	return openCommitmentStorage(ctx, c)
 }
 
-func commitmentVisibleToOwner(ctx context.Context, exec sqlExecer, id string, owner OutcomeMeta) error {
+func commitmentWritableToOutcomeOwner(ctx context.Context, exec sqlExecer, id string, owner OutcomeMeta) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return fmt.Errorf("commitment id is required")
 	}
-	visibility, args := worldMemoryVisibility(nil, owner.SessionID, owner.UserID, "")
-	args = append([]any{id}, args...)
-	var count int
-	if err := queryRowContext(ctx, exec,
-		`SELECT COUNT(1) FROM commitments WHERE id = ? AND `+visibility, args...).Scan(&count); err != nil {
-		return fmt.Errorf("check commitment %q visibility: %w", id, err)
+	target, err := commitmentOwnerForAuthorization(ctx, exec, id)
+	if err != nil {
+		return err
 	}
-	if count == 0 {
+	principal := Principal{UserID: owner.UserID, SessionID: owner.SessionID}
+	if (principal.UserID != "" || principal.SessionID != "") &&
+		ownerWritableByPrincipal(target, principal) {
+		return nil
+	}
+	if principal.UserID == "" && principal.SessionID == "" && target.Scope == MemoryScopeGlobal {
+		return nil
+	}
+	return fmt.Errorf("commitment %q not found in current owner scope", id)
+}
+
+func commitmentWritableToPrincipal(ctx context.Context, exec sqlExecer, id string, principal Principal) error {
+	target, err := commitmentOwnerForAuthorization(ctx, exec, strings.TrimSpace(id))
+	if err != nil {
+		return err
+	}
+	if !ownerWritableByPrincipal(target, principal) {
 		return fmt.Errorf("commitment %q not found in current owner scope", id)
 	}
 	return nil
+}
+
+func commitmentOwnerForAuthorization(ctx context.Context, exec sqlExecer, id string) (Owner, error) {
+	if id == "" {
+		return Owner{}, fmt.Errorf("commitment id is required")
+	}
+	var owner Owner
+	if err := queryRowContext(ctx, exec,
+		`SELECT scope, user_id, session_id FROM commitments WHERE id = ?`, id).Scan(
+		&owner.Scope, &owner.UserID, &owner.SessionID); err != nil {
+		return Owner{}, fmt.Errorf("read commitment %q owner: %w", id, err)
+	}
+	return owner, nil
 }
 
 func commitmentOwnerByID(ctx context.Context, exec sqlExecer, id string) (Commitment, error) {

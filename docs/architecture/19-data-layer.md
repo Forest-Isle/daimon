@@ -4,141 +4,226 @@
 
 ## 存储原则
 
-- **单一 SQLite 文件**：`~/.daimon/data/daimon.db`（legacy `~/.ironclaw/ironclaw.db`）。
-- **WAL 模式 + 单写**：world 是唯一真相（宪法第 1 条），单写者免并发冲突。
-- **嵌入迁移**：`//go:embed migrations/*.sql`，DB 打开时**字母序自动应用**（`store` 包）。
-- **FTS5 优雅降级**：启动探测 FTS5，不可用回退 LIKE。
-- **store 保持 clock-free**：时间戳由调用方传入（如 `costs.OccurredAt`），便于确定性测试。
+- 单一 SQLite truth：默认 `~/.daimon/data/daimon.db`。
+- WAL + `MaxOpenConns(1)`：单进程顺序写，读写事务仍用 revision/CAS 防陈旧快照。
+- `//go:embed migrations/*.sql`：开库时按文件名字母序执行。
+- 每个 migration 的 SQL 与 `_migrations` marker 同一 transaction；失败不留下部分 schema，也不会误记已应用。
+- 仅 045 及以前保留“schema 已存在”legacy 兼容；046 以后错误严格失败。
+- FTS5 不可用或 query 不适配时，read path 按 source 降级 LIKE。
+- 新创建数据目录 0700；DB、WAL、SHM 0600。不会擅自 chmod 已存在的共享 parent（例如 `/tmp`）。
+- Canonical 与 derived 分离：FTS/vector/cursor/access stats 可重建，不能成为事实源。
 
-## 迁移时间线（39 文件，编号至 045）
+## 迁移时间线（45 个文件，编号至 051）
 
-编号有跳号（002-005/007/011 缺）= 历史 squash/drop。**三个 DROP 迁移是绞杀者改造的拆除现场**——旧 IronClaw 子系统被逐表移除：
+编号跳号来自历史 squash/drop。早期三个 DROP 迁移记录了旧 IronClaw 子系统的绞杀：
 
-| 迁移 | 动作 | 拆除对象 |
+| 迁移 | 动作 | 对象 |
 |---|---|---|
-| `013_cleanup_legacy` | DROP | `memories` `cognitive_cycles` `memory_facts*` `fact_embeddings*` `agent_traces` |
-| `022_drop_rl_tables` | DROP | `rl_bandit_arms` `rl_*`（强化学习子系统）|
-| `024_drop_knowledge_tables` | DROP | `kb_*`（知识库）`kg_*`（知识图谱）|
+| 013 | 清理旧 memory facts/traces/cycles | 旧认知存储 |
+| 022 | 删除 RL tables | 旧强化学习 |
+| 024 | 删除 KB/KG tables | 旧知识库/图谱 |
+| 042 | 删除无运行时引用表 | Daimon schema 收口 |
 
-新世界模型从 `027` 起建立。下表按子系统归组现役表：
+关键 World/Memory 演进：
 
-## 表清单（按子系统）
+| migration | 主要内容 |
+|---|---|
+| 027 | commitments、journal 世界模型 |
+| 032 | journal/commitment FTS5 |
+| 035/038 | journal parent episode、value created |
+| 043 | journal embedding |
+| 044 | identity file outbox |
+| 045 | canonical memories、memories_fts、legacy import marker |
+| 046 | Memory Governance V3 fields/tables、secret-safe FTS trigger |
+| 047 | 重建 canonical memory access stats |
+| 048 | candidate/journal/commitment secret envelope、purge audit |
+| 049 | vector entries、generation cursor、maintenance due index |
+| 050 | typed review proposal backfill、candidate expiry、source uniqueness |
+| 051 | exact owner repair + DB triggers；清空可重建 vector/maintenance state |
 
-### 会话 / 任务（001/016-021/025）
+## 核心表
 
-| 表 | 迁移 | 职责 |
+### 会话、任务与 replay
+
+| 表 | 职责 |
+|---|---|
+| `sessions/messages` | 对话与父链、摘要 |
+| `scheduled_tasks/task_ledger/execution_events` | 定时与任务状态 |
+| `agent_replays/agent_replay_events` | DB replay 侧记录 |
+| `regression_corrections` | 用户纠正形成的 must-pass 集 |
+| `sidechain_entries` | 子代理 sidechain |
+
+### World canonical truth
+
+```text
+commitments
+  id/kind/title/body/state/due/horizon/source_episode
+  scope/user_id/session_id/sensitivity/revision
+  encrypted_payload/key_id/nonce/version
+
+journal
+  id/episode/kind/summary/detail/occurred_at/rollup_id
+  scope/user_id/session_id/sensitivity/actor_type
+  embedding/model/dimension + secret envelope
+
+memories
+  id/kind/scope/owner/title/content/status/sensitivity
+  importance/confidence/source/valid time/supersedes/metadata
+  embedding/model/dimension
+  revision/confirmation/trust/conflict/storage_tier/expires_at/actor
+  encrypted_payload/key_id/nonce/version/blind_index
+```
+
+`memories` 是可变长期知识；`journal` 是 append-only 事件/审计；`commitments` 是有状态事项。owner/sensitivity 在三者间一致，不能再把 commitment 当作无 owner 全局数据。
+
+### Memory governance
+
+| 表 | canonical/derived | 职责 |
 |---|---|---|
-| `sessions` | 001 +016(parent)+017(summary) | 会话；父链 `idx_sessions_parent` + 增量摘要 |
-| `messages` | 001 | 消息历史 |
-| `scheduled_tasks` | 001 / 025 | 定时任务 |
-| `tool_log` | 001 | 工具调用日志 |
-| `task_checkpoints` | 018 | 任务 checkpoint |
-| `task_ledger` | 019 | 任务账本（state/parent/kind 索引）|
-| `execution_events` | 020 | 执行事件 |
-| `agent_replays` / `agent_replay_events` | 021 | 回放录制（DB 侧）|
-| `sidechain_entries` | 015 | 子代理链（agent_id/chain_id）|
+| `memory_candidates` | canonical decision state | 尚未批准的事实；与正常 recall/index 隔离 |
+| `memory_evidence` | canonical audit | memory 为什么可信；append-only、去重 |
+| `memory_relations` | canonical audit/state | duplicate/supersedes/contradicts/supports/coexists/uncertain + endpoint revisions |
+| `memory_decisions` | canonical audit | policy/人工决定、actor、reason codes、episode |
+| `world_changes` | canonical append-only event | aggregate/owner/change/revision 的增量输入 |
+| `memory_purge_audit` | canonical tombstone audit | hard purge 后不含正文的 owner/reason/revision 记录 |
+| `memory_feedback` | quality signal | trace/memory/owner hash/feedback；detail 仅 SHA-256 |
+| `memory_access_stats` | derived quality state | recalled/selected count、last feedback |
 
-### 世界模型（027/032/035/038/043-045 — [06-world.md](06-world.md)）
+### Proposal
+
+`proposals` 由 033/036/039/046/050 演进：
+
+```text
+id/title/body/action_plan/urgency/state/timestamps
+action_kind/action_ref
+scope/user_id/session_id/sensitivity
+source_kind/source_ref/revision
+```
+
+`memory_candidate` 与 `memory_relation` source 有 partial unique index，确保每个治理对象只有一个人工决定入口。secret proposal 只保存 generic 文案与 reference。
+
+### 派生检索与维护
+
+| 表 | 职责 | 重建方式 |
+|---|---|---|
+| `memories_fts/journal_fts/commitments_fts` | lexical candidate | trigger + rebuild；secret 条件排除 |
+| inline `embedding` columns | canonical row 的派生向量 | EmbedJob |
+| `vector_index_generations` | building/active/retired/failed、model/dim/cursor | full rebuild |
+| `vector_index_entries` | generation 内 exact scan document | full/incremental sync |
+| `maintenance_job_state` | job+partition cursor/lease/backoff | 从 world_changes 重建 |
+| `maintenance_runs` | 有界运行历史 | 可删除 |
+
+`idx_vector_index_one_active_backend` 保证 exact backend 只存在一个 active generation。activation 与 retire 同 transaction；失败继续使用旧 generation。
+
+## Owner shape 的数据库不变量
+
+迁移 051 对 memories、journal、commitments、proposals、memory_candidates、world_changes、memory_purge_audit 建 BEFORE INSERT/UPDATE trigger：
 
 ```sql
--- 027_world_model.sql
-commitments(id, kind, title, body, state, due_at, horizon, source_episode, ...)
-  -- kind: project|promise|deadline|watch|routine; state: active|waiting|done|dropped
-journal(id, episode_id, kind, summary, detail, occurred_at, rollup_id)
-  -- kind: outcome|decision|correction|rollup
-memories(id, kind, scope, user_id, session_id, title, content, status,
-         sensitivity, importance, confidence, valid_from, valid_to, ...)
-  -- kind: semantic|episodic|procedural|profile|autobiographical
+global  => user_id='' AND session_id=''
+user    => user_id!='' AND session_id=''
+session => session_id!=''
 ```
 
-- `032_world_fts`：`journal_fts` / `commitments_fts`（FTS5 虚表）+ ai/ad/au 触发器同步。
-- `035_journal_parent`：`parent_episode_id` 列 + 索引（父子情节链）。
-- `038_value_created`：journal 扩 `value_created_usd` 列（[12-economy.md](12-economy.md)）。
-- `043_journal_embedding`：journal 扩 `embedding` BLOB。
-- `044_world_identity_outbox`：`world_identity_outbox(id, episode_id, ordinal, path, content, expected_hash, content_hash, state, attempts, last_error, created_at, applied_at)`；同一 Outcome 事务持久化 identity 文件替换 intent，`UNIQUE(episode_id, ordinal)` 保证确定性编号，state 为 `pending|failed|applied|conflict`。
-- `045_memory_v2`：新建 canonical `memories` / `memories_fts` / `memory_legacy_imports`，为 journal 补 scope/owner/embedding version，并把历史 `journal.kind=fact` 一次性搬到 memories 后删除原行。
+升级先把 legacy malformed rows 修成可解释 partition：ownerless user -> global；缺 session_id 的 session -> user/global；global 清空 owner ids；user 清空 session。随后删除 vector generation 与 maintenance cursor/run，因为它们可重建且旧 partition key 已失真。
 
-`memories` 是可变长期知识聚合：active 内容在 owner/scope/kind 下精确去重，supersede/forget 都只软失效，历史行保留。journal 从 045 起只承担 append-only 情节/审计，不再存可变 fact。
+## Migration 原子性与 050 fail-closed
 
-### 行动层（028 — [08-action.md](08-action.md)）
+`applyMigration`：
 
-```sql
--- 028_action_ledger.sql
-trust_ledger(action_class, context_key, attempts, verified_ok, corrected, level, ...)
-  -- PK(action_class, context_key); level: 0..3 trust 等级
-undo_journal(receipt_id PK, tool_name, undo_spec, created_at, expires_at, undone_at)
-holds(id PK, receipt_id, tool_name, payload, execute_at, state, ...)
-  -- state: pending|executing|executed|failed|recalled
+```text
+BEGIN
+  execute whole migration SQL
+  INSERT _migrations(name)
+COMMIT
 ```
 
-- `040_undo_episode`：undo_journal 扩 `episode_id` 列（episode-linked undo）。
+任一 SQL、marker insert 或 commit 失败都 rollback。050 backfill 只跳过已存在的 matching typed source；若 `proposal_<candidate-id>` 被无关 legacy row 占用，INSERT 主键冲突使 migration 整体失败，candidate expiry 等前序更新也回滚。它不会用 `INSERT OR IGNORE` 静默制造“pending candidate 无 review proposal”。
 
-### 注意力 / 心脏（029/030/031）
+## Secret envelope 的物理形态
 
-| 表 | 迁移 | 职责 |
+secret 自由文本不留在普通列：
+
+| aggregate | 清空列 | 保留可查询 metadata |
 |---|---|---|
-| `events` | 029 | 事件心脏；`idx_events_unrouted` 支撑崩溃恢复扫 unrouted（[02-heart.md](02-heart.md)）|
-| `attention_feedback` | 030 | 路由反馈回流（[03-attention.md](03-attention.md)）|
-| `follow_ups` | 031 | 续跑队列（due 索引）|
+| memory/candidate | title/content/source/metadata | id/kind/owner/status/sensitivity/revision/expiry |
+| journal | summary/detail | id/episode/kind/owner/time |
+| commitment | title/body/horizon | id/kind/state/due/owner/revision |
 
-### 提案 / 经济（033/034/036/037/039）
+密文列保存 AES-256-GCM ciphertext、key id、nonce、version；memory/candidate 还有 HMAC blind index。AAD 绑定 aggregate purpose 与 owner metadata。`ConfigureSecretStorage` transaction 验证所有 secret 行 envelope 完整且 visible text 空，再切 live codec；之后 WAL TRUNCATE checkpoint + VACUUM 清除旧 page/frame。
 
-| 表 | 迁移 | 职责 |
-|---|---|---|
-| `proposals` | 033 +036(delivered_at)+039(action_kind/action_ref) | 提案队列（[10-proposals.md](10-proposals.md)）|
-| `costs` | 034 | 成本台账（occurred/class 索引，[12-economy.md](12-economy.md)）|
-| `regression_corrections` | 037 | 回归纠正（按录制 session id 键控，[11-replay.md](11-replay.md)）|
+## FTS trigger 安全
 
-### 工作流 / 迁移兼容 / 邮件（006-013/023/026/041）
+046 会先删除旧 trigger、清空 FTS，再只从 `sensitivity!='secret'` row 回填。每种 aggregate 的 update trigger 先删旧 index row，再以 sensitivity 条件选择性插入新 row。因此：
 
-| 表 | 迁移 | 职责 |
-|---|---|---|
-| `workflow_step_cache` | 026 | workflow replay cache（[17-skills-workflow.md](17-skills-workflow.md)）|
-| `memory_index` | 006 +009 +023(temporal) | **仅迁移兼容**：导入旧 Markdown 时恢复 kind/sensitivity/validity，不参与新版召回/写入 |
-| `memory_fts` / `memory_embeddings` | 006 | 旧 schema 遗留，新版无运行时读写；canonical 索引是 `memories_fts` 与 memories/journal 内联 embedding |
-| `memory_access_log` / `memory_access_stats` | 008 +013(rename) | 历史表，新版无运行时读写 |
-| `memory_audit_log` | 012 | 历史表，新版审计通过 append-only journal correction/outcome |
-| `permission_audit_log` | 014 | 权限审计 |
-| `reflection_tracker_state` | 010 | 反思追踪 |
-| `mail_state` | 041 | IMAP 邮件源 UID 游标（mail 感官源）|
+- public/private -> secret：旧 FTS 文本被删除；
+- secret -> public/private：当前明文列存在时才入索引；
+- delete：索引行级联删除；
+- secret 从未因 generic update trigger 被重新插回。
 
-## ~/.daimon 磁盘布局
+Private 仍可进 owner-scoped FTS；private 是访问策略，不是静态加密级别。
 
-```
-~/.daimon/                  ← 整目录 git 化（vcs，自我修改可逆）
+## Hard purge 级联
+
+永久 purge 在一个 transaction 内：先写 `memory_purge_audit`，再删除 FTS、evidence、relations、candidates、access stats、feedback、vector entries 与 memory row。audit 只保留 memory id、exact owner、sensitivity、reason、actor、prior revision、time，不保留正文。
+
+Bulk forget 是 soft transition，不立即物理删除。GC 默认先 active->forgotten/warm，再等 grace period 才 hard purge。
+
+## `~/.daimon` 布局
+
+```text
+~/.daimon/                         0700（新建时）
 ├── data/
-│   └── daimon.db           单一 SQLite（WAL）
+│   ├── daimon.db                 0600
+│   ├── daimon.db-wal             0600
+│   └── daimon.db-shm             0600
 ├── world/
-│   ├── identity/           身份 Markdown（world_edit 写，git 可 revert）
-│   └── values/             价值条目（[07-values.md]）
-├── memory/                旧 Markdown（只读导入源，可不存在）
-├── attention/
-│   └── rules.yaml          路由规则（synthesize 追加，git 可 revert）
-├── skills/                 active 技能（被加载）
-├── skills-staging/         蒸馏草稿（inert，绝不加载）
-└── replays/                telemetry JSONL 录制语料
+│   ├── identity/                 Git 可回滚 Markdown
+│   ├── values/                   价值条目
+│   └── memory.key                默认 32-byte AES key，0600
+├── memory/                       legacy Markdown，只读导入源
+├── attention/rules.yaml
+├── skills/                       active
+├── skills-staging/               inert draft
+└── replays/YYYY-MM-DD.jsonl      public/private 或 secret-redacted replay
 ```
 
-`appdir.go` 解析路径（`BaseDir`/`SkillsDir`/`SkillsStagingDir`）。git 化让身份/规则/技能三类自我修改各有 revert（[20-security-governance.md](20-security-governance.md)）。
+若使用 `DAIMON_MEMORY_SECRET_KEY`，raw key 不在 state directory。Soul export manifest 会标记是否包含 `world/memory.key`；使用 env key 时必须单独备份。SQLite 与 key 没有在线跨文件 snapshot protocol，导出前需停止 runtime。
 
-## 幂等机制
+## 幂等与 CAS 机制
 
-- **journal outcome 幂等**：`ApplyOutcome` 用 `journal_outcome_<episodeID>` 哨兵 id，重投跳过（[06-world.md](06-world.md)）。
-- **memory 精确去重**：active memory 以 kind/scope/owner/content hash 唯一，重复 remember 返回既有 id。
-- **legacy import 幂等**：`memory_legacy_imports(source_path, content_hash, memory_id)` 记录导入版本，重启不反复写入，源文件不删除。
-- **identity outbox 幂等**：intent id 为 `identity_outbox_<episodeID>_<ordinal>`；当前文件已等于 `content_hash` 时只补记 applied，等于 `expected_hash` 时原子替换，两者都不等则保留外部修改并转 `conflict`。pending/failed 在后续 episode 重试。
-- **events 去重**：`UNIQUE(source, dedup_key)` INSERT OR IGNORE（[02-heart.md](02-heart.md)）。
-- **hold CAS**：`ClaimHold` pending→executing 原子转移，绝不双发。
-- **FTS5 触发器**：journal/commitments 增删改自动同步虚表。
+- Outcome：`journal_outcome_<episodeID>` claim-first。
+- Candidate：owner/kind/sensitivity/content/source 派生 ID；重复请求不重复审计。
+- Evidence：`UNIQUE(memory_id,evidence_type,evidence_ref,payload_hash)`。
+- Typed proposal：`UNIQUE(source_kind,source_ref)` partial index。
+- Memory update/forget/conflict：`WHERE id=? AND revision=?`，要求一行。
+- Relation：endpoint revision 写入 relation，审核时重新比较。
+- Vector generation：building->active CAS，active cursor 单调 advance。
+- Maintenance：lease owner CAS；state/run row 同事务检查。
+- Legacy import：source path + content hash marker，源文件不删。
+- Identity outbox：episode+ordinal 确定性 id + expected/content hash。
+- Event：source+dedup key unique。
+- Hold：pending->executing CAS。
 
-## 设计取舍 / 不变量映射
+## 运维与恢复
 
-| 设计 | 对应 | 为什么 |
-|---|---|---|
-| 单 SQLite + WAL 单写 | 宪法 1/6 | world 唯一真相，本地主权，无外部 DB |
-| 嵌入迁移字母序自动应用 | 可复现 | 启动即 schema 最新，无手工迁移 |
-| legacy schema 限定为迁移边界 | 绞杀者 | 新路径只读 canonical 表，同时不丢升级前数据 |
-| store clock-free | 可测 | 时间由调用方传，确定性断言 |
-| SQLite outbox 桥接 identity 文件 | 原子交账 | DB 与文件系统不能共享事务；先固化 intent，再以哈希 CAS 安全重放 |
+- `daimon memory status` 查看 canonical count、sensitivity/tier、DB bytes、active generation、cursor/lease/backoff。
+- `daimon memory vector-rebuild --model M --dimension D` 重建派生 index；失败不影响 truth/旧 generation。
+- `daimon memory gc` 默认 dry-run；`--apply` 后逐项 revision-CAS。
+- migration 失败时先修复冲突数据再重开；不要手工插入 `_migrations` 绕过严格 migration。
+- secret key 缺失时 metadata/lifecycle admin 仍可工作，但任何需要解密的读取 fail closed。
+
+## 设计取舍
+
+| 设计 | 原因 |
+|---|---|
+| 单 SQLite | 本地主权、避免跨服务一致性 |
+| strict post-045 migrations | 治理 schema 不能靠错误字符串“猜已应用” |
+| code + DB 双 owner validation | 防未来 raw SQL/新调用方绕开领域校验 |
+| secret 字段 envelope | copied DB 不能直接恢复 secret 正文 |
+| FTS/vector 派生 | 索引损坏不污染 truth |
+| exact vector backend | 当前规模运维简单；ANN 达阈值再替换 seam |
+| world_changes 而非全表轮询 | bounded、可续跑、可观测 |
+| purge tombstone 无正文 | 审计需求与真正删除折中 |
 
 下一篇：[20-security-governance.md](20-security-governance.md) — 安全与治理。

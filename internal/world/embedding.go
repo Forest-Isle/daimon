@@ -50,3 +50,21 @@ func cosineSimilarity(a, b []float32) float64 {
 	}
 	return dot / (math.Sqrt(normA) * math.Sqrt(normB))
 }
+
+func cosineSimilaritySerialized(a []float32, b []byte) float64 {
+	if len(a) == 0 || len(b) != len(a)*4 {
+		return 0
+	}
+	var dot, normA, normB float64
+	for index, value := range a {
+		other := math.Float32frombits(binary.LittleEndian.Uint32(b[index*4:]))
+		av, bv := float64(value), float64(other)
+		dot += av * bv
+		normA += av * av
+		normB += bv * bv
+	}
+	if normA == 0 || normB == 0 {
+		return 0
+	}
+	return dot / (math.Sqrt(normA) * math.Sqrt(normB))
+}

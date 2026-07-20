@@ -3,7 +3,12 @@ package world
 import (
 	"context"
 	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/Forest-Isle/daimon/internal/store"
 )
 
 type fixedVectorEmbedder struct {
@@ -197,5 +202,102 @@ func TestVectorGenerationFailureKeepsPreviousGenerationActive(t *testing.T) {
 	}
 	if status != "failed" || lastError == "" {
 		t.Fatalf("failed generation status=%q error=%q", status, lastError)
+	}
+}
+
+func TestVectorGenerationActivationAndAdvanceAreCASGuarded(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	index := NewExactVectorIndex(store.db)
+	document := VectorDocument{
+		Source: EmbeddingTargetMemory, ID: "cas-vector", Kind: "semantic",
+		Owner: Owner{Scope: MemoryScopeGlobal}, Vector: []float32{1, 0}, Revision: 1,
+	}
+	active, err := index.BuildGeneration(context.Background(), VectorGenerationSpec{
+		ID: "cas-active", Model: "cas-model-a", Dimension: 2, BuiltThroughSeq: 4,
+	}, []VectorDocument{document})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`
+		CREATE TRIGGER ignore_vector_activation
+		BEFORE UPDATE OF status ON vector_index_generations
+		WHEN OLD.id = 'cas-ignored' AND NEW.status = 'active'
+		BEGIN SELECT RAISE(IGNORE); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := index.BuildGeneration(context.Background(), VectorGenerationSpec{
+		ID: "cas-ignored", Model: "cas-model-b", Dimension: 2, BuiltThroughSeq: 8,
+	}, []VectorDocument{document}); err == nil || !strings.Contains(err.Error(), "affected 0 rows") {
+		t.Fatalf("ignored activation err=%v", err)
+	}
+	stillActive, err := index.ActiveGeneration(context.Background(), active.Model, active.Dimension)
+	if err != nil || stillActive.ID != active.ID {
+		t.Fatalf("old active generation=%+v err=%v", stillActive, err)
+	}
+	if err := index.Advance(context.Background(), "cas-ignored", 99); err == nil ||
+		!strings.Contains(err.Error(), "affected 0 rows") {
+		t.Fatalf("retired/failed advance err=%v", err)
+	}
+	if err := index.Advance(context.Background(), active.ID, 9); err != nil {
+		t.Fatal(err)
+	}
+	advanced, err := index.ActiveGeneration(context.Background(), active.Model, active.Dimension)
+	if err != nil || advanced.BuiltThroughSeq != 9 {
+		t.Fatalf("advanced=%+v err=%v", advanced, err)
+	}
+}
+
+func BenchmarkExactVectorIndexScale(b *testing.B) {
+	const dimension = 16
+	for _, size := range []int{1_000, 10_000, 100_000} {
+		b.Run(fmt.Sprintf("%d", size), func(b *testing.B) {
+			db, err := store.Open(filepath.Join(b.TempDir(), "vector-bench.db"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer db.Close()
+			index := NewExactVectorIndex(db.DB)
+			documents := make([]VectorDocument, size)
+			for record := range documents {
+				vector := make([]float32, dimension)
+				vector[record%dimension] = 1
+				vector[(record+3)%dimension] = 0.5
+				documents[record] = VectorDocument{
+					Source: EmbeddingTargetMemory, ID: fmt.Sprintf("memory_%08d", record),
+					Kind: "semantic", Owner: Owner{Scope: MemoryScopeGlobal},
+					Revision: 1, Vector: vector,
+				}
+			}
+			generation, err := index.BuildGeneration(context.Background(), VectorGenerationSpec{
+				Model: "benchmark", Dimension: dimension,
+			}, documents)
+			if err != nil {
+				b.Fatal(err)
+			}
+			var pageCount, pageSize int64
+			if err := db.QueryRow(`PRAGMA page_count`).Scan(&pageCount); err != nil {
+				b.Fatal(err)
+			}
+			if err := db.QueryRow(`PRAGMA page_size`).Scan(&pageSize); err != nil {
+				b.Fatal(err)
+			}
+			storeMiB := float64(pageCount*pageSize) / (1024 * 1024)
+			query := make([]float32, dimension)
+			query[0], query[3] = 1, 0.5
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				matches, err := index.Search(context.Background(), generation.ID, VectorSearch{
+					Model: "benchmark", Dimension: dimension, Vector: query,
+					Sources: []EmbeddingTargetKind{EmbeddingTargetMemory}, Limit: 20,
+				})
+				if err != nil || len(matches) != 20 {
+					b.Fatalf("matches=%d err=%v", len(matches), err)
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(storeMiB, "MiB/store")
+			b.ReportMetric(float64(size), "vectors")
+		})
 	}
 }

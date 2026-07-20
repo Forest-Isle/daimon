@@ -37,6 +37,9 @@ func (o Owner) Normalize() (Owner, error) {
 			return Owner{}, fmt.Errorf("session owner requires session_id")
 		}
 	case MemoryScopeUser:
+		if o.UserID == "" {
+			return Owner{}, fmt.Errorf("user owner requires user_id")
+		}
 		o.SessionID = ""
 	case MemoryScopeGlobal:
 		o.UserID, o.SessionID = "", ""
@@ -189,7 +192,6 @@ type StorageTier string
 const (
 	StorageHot  StorageTier = "hot"
 	StorageWarm StorageTier = "warm"
-	StorageCold StorageTier = "cold"
 )
 
 type DataUse string
@@ -243,7 +245,6 @@ const (
 	WriteReject              MemoryWriteDecision = "reject"
 	WriteJournalOnly         MemoryWriteDecision = "journal_only"
 	WriteRemember            MemoryWriteDecision = "remember"
-	WriteCommitment          MemoryWriteDecision = "commitment"
 	WriteRequestConfirmation MemoryWriteDecision = "request_confirmation"
 )
 
@@ -409,11 +410,10 @@ func EvaluateMemoryWrite(record MemoryRecord, write MemoryWriteContext) MemoryPo
 type CandidateState string
 
 const (
-	CandidatePending     CandidateState = "pending"
-	CandidateAccepted    CandidateState = "accepted"
-	CandidateRejected    CandidateState = "rejected"
-	CandidateJournalOnly CandidateState = "journal_only"
-	CandidateExpired     CandidateState = "expired"
+	CandidatePending  CandidateState = "pending"
+	CandidateAccepted CandidateState = "accepted"
+	CandidateRejected CandidateState = "rejected"
+	CandidateExpired  CandidateState = "expired"
 )
 
 type MemoryCandidate struct {
