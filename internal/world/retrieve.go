@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/google/uuid"
 )
 
 // Query is a retrieval request against the world model.
@@ -25,23 +27,33 @@ type Query struct {
 
 // Hit is one retrieved world item, ranked across sources.
 type Hit struct {
-	Source            string            `json:"source"` // "memory" | "journal" | "journal_archive" | "commitment"
-	ID                string            `json:"id"`
-	Kind              string            `json:"kind,omitempty"`
-	Title             string            `json:"title"` // journal summary / commitment title
-	Text              string            `json:"text,omitempty"`
-	OccurredAt        string            `json:"occurred_at,omitempty"`
-	Scope             string            `json:"scope,omitempty"`
-	UserID            string            `json:"user_id,omitempty"`
-	SessionID         string            `json:"session_id,omitempty"`
-	Importance        int               `json:"importance,omitempty"`
-	Confidence        float64           `json:"confidence,omitempty"`
-	Sensitivity       MemorySensitivity `json:"sensitivity,omitempty"`
-	TrustLevel        TrustLevel        `json:"trust_level,omitempty"`
-	ConfirmationState ConfirmationState `json:"confirmation_state,omitempty"`
-	ConflictState     ConflictState     `json:"conflict_state,omitempty"`
-	Revision          int               `json:"revision,omitempty"`
-	Score             float64           `json:"score"`
+	Source            string               `json:"source"` // "memory" | "journal" | "journal_archive" | "commitment"
+	ID                string               `json:"id"`
+	Kind              string               `json:"kind,omitempty"`
+	Title             string               `json:"title"` // journal summary / commitment title
+	Text              string               `json:"text,omitempty"`
+	OccurredAt        string               `json:"occurred_at,omitempty"`
+	Scope             string               `json:"scope,omitempty"`
+	UserID            string               `json:"user_id,omitempty"`
+	SessionID         string               `json:"session_id,omitempty"`
+	Importance        int                  `json:"importance,omitempty"`
+	Confidence        float64              `json:"confidence,omitempty"`
+	Sensitivity       MemorySensitivity    `json:"sensitivity,omitempty"`
+	TrustLevel        TrustLevel           `json:"trust_level,omitempty"`
+	ConfirmationState ConfirmationState    `json:"confirmation_state,omitempty"`
+	ConflictState     ConflictState        `json:"conflict_state,omitempty"`
+	Revision          int                  `json:"revision,omitempty"`
+	Score             float64              `json:"score"`
+	ScoreBreakdown    RecallScoreBreakdown `json:"score_breakdown"`
+}
+
+type RecallScoreBreakdown struct {
+	Fusion           float64 `json:"fusion"`
+	Relevance        float64 `json:"relevance"`
+	Quality          float64 `json:"quality"`
+	Planner          float64 `json:"planner"`
+	DiversityPenalty float64 `json:"diversity_penalty"`
+	Final            float64 `json:"final"`
 }
 
 type RetrievalSourceTrace struct {
@@ -51,9 +63,14 @@ type RetrievalSourceTrace struct {
 }
 
 type RetrievalTrace struct {
-	Query           string                          `json:"query"`
-	Sources         map[string]RetrievalSourceTrace `json:"sources"`
-	TotalCandidates int                             `json:"total_candidates"`
+	TraceID          string                          `json:"trace_id"`
+	Query            string                          `json:"query"`
+	Plan             RecallPlan                      `json:"plan"`
+	Sources          map[string]RetrievalSourceTrace `json:"sources"`
+	TotalCandidates  int                             `json:"total_candidates"`
+	Rankings         []RecallRankTrace               `json:"rankings,omitempty"`
+	QuotaRelaxations int                             `json:"quota_relaxations,omitempty"`
+	AccessStatsError string                          `json:"access_stats_error,omitempty"`
 }
 
 const defaultRetrieveLimit = 8
@@ -85,7 +102,7 @@ func (s *Store) Retrieve(ctx context.Context, q Query) ([]Hit, error) {
 // source's candidate count, latency, and degradation error. Successful source
 // results are preserved even when another source fails.
 func (s *Store) RetrieveWithTrace(ctx context.Context, q Query) ([]Hit, RetrievalTrace, error) {
-	trace := RetrievalTrace{Query: q.Text, Sources: make(map[string]RetrievalSourceTrace)}
+	trace := RetrievalTrace{TraceID: "recall_" + uuid.NewString(), Query: q.Text, Sources: make(map[string]RetrievalSourceTrace)}
 	if err := s.ensure(); err != nil {
 		return nil, trace, err
 	}
@@ -93,6 +110,8 @@ func (s *Store) RetrieveWithTrace(ctx context.Context, q Query) ([]Hit, Retrieva
 	if limit <= 0 {
 		limit = defaultRetrieveLimit
 	}
+	plan := PlanRecall(q, limit)
+	trace.Plan = plan
 
 	rawText := strings.TrimSpace(q.Text)
 	if rawText == "" {
@@ -112,19 +131,19 @@ func (s *Store) RetrieveWithTrace(ctx context.Context, q Query) ([]Hit, Retrieva
 	trace.Query = text
 
 	journalRanked, journalErr, latency := timedRetrieveSource(func() ([]rankedHit, error) {
-		return s.searchJournal(ctx, text, q, limit*3)
+		return s.searchJournal(ctx, text, q, plan.CandidateLimit)
 	})
 	trace.addSource("journal_lexical", journalRanked, latency, journalErr)
 	var commitRanked []rankedHit
 	var commitErr error
 	if queryAllowsCommitments(q.Kinds) {
 		commitRanked, commitErr, latency = timedRetrieveSource(func() ([]rankedHit, error) {
-			return s.searchCommitments(ctx, text, q, limit*3)
+			return s.searchCommitments(ctx, text, q, plan.CandidateLimit)
 		})
 		trace.addSource("commitment_lexical", commitRanked, latency, commitErr)
 	}
 	memoryRanked, memoryErr, latency := timedRetrieveSource(func() ([]rankedHit, error) {
-		return s.searchMemories(ctx, text, q, limit*3)
+		return s.searchMemories(ctx, text, q, plan.CandidateLimit)
 	})
 	trace.addSource("memory_lexical", memoryRanked, latency, memoryErr)
 
@@ -132,7 +151,7 @@ func (s *Store) RetrieveWithTrace(ctx context.Context, q Query) ([]Hit, Retrieva
 	var archiveErr error
 	if !q.IncludeRolledUp {
 		archiveRanked, archiveErr, latency = timedRetrieveSource(func() ([]rankedHit, error) {
-			return s.searchRolledJournal(ctx, text, q, limit*2)
+			return s.searchRolledJournal(ctx, text, q, plan.CandidateLimit)
 		})
 		for i := range archiveRanked {
 			archiveRanked[i].rank += 120
@@ -153,20 +172,24 @@ func (s *Store) RetrieveWithTrace(ctx context.Context, q Query) ([]Hit, Retrieva
 		trace.Sources["query_embedding"] = sourceTrace(0, time.Since(started), embedErr)
 	}
 	semanticRanked, journalSemanticErr, latency := timedRetrieveSource(func() ([]rankedHit, error) {
-		return s.searchSemanticJournal(ctx, queryVec, q, limit*3)
+		return s.searchSemanticJournal(ctx, queryVec, q, plan.CandidateLimit)
 	})
 	trace.addSource("journal_semantic", semanticRanked, latency, journalSemanticErr)
 	memorySemanticRanked, memorySemanticErr, latency := timedRetrieveSource(func() ([]rankedHit, error) {
-		return s.searchSemanticMemories(ctx, queryVec, q, limit*3)
+		return s.searchSemanticMemories(ctx, queryVec, q, plan.CandidateLimit)
 	})
 	trace.addSource("memory_semantic", memorySemanticRanked, latency, memorySemanticErr)
 
-	hits := rrfMerge(journalRanked, commitRanked, memoryRanked, archiveRanked, semanticRanked, memorySemanticRanked)
-	if len(hits) > limit {
-		hits = hits[:limit]
+	candidates := rrfMerge(journalRanked, commitRanked, memoryRanked, archiveRanked, semanticRanked, memorySemanticRanked)
+	hits, rankings, quotaRelaxations := rerankRecallCandidates(q.Text, candidates, plan, limit)
+	trace.Rankings = rankings
+	trace.QuotaRelaxations = quotaRelaxations
+	accessErr := s.recordMemoryAccess(ctx, candidates, hits)
+	if accessErr != nil {
+		trace.AccessStatsError = accessErr.Error()
 	}
 	return hits, trace, errors.Join(journalErr, commitErr, memoryErr, archiveErr,
-		embedErr, journalSemanticErr, memorySemanticErr)
+		embedErr, journalSemanticErr, memorySemanticErr, accessErr)
 }
 
 func timedRetrieveSource(fn func() ([]rankedHit, error)) ([]rankedHit, error, time.Duration) {
@@ -240,7 +263,11 @@ func rrfMerge(lists ...[]rankedHit) []Hit {
 		// cannot outrank a memory matching the complete query merely because each
 		// is rank 0 in its own source.
 		relevanceWeight := 0.5 + clampRelevance(a.relevance)
+		a.hit.ScoreBreakdown = RecallScoreBreakdown{
+			Fusion: a.score, Relevance: relevanceWeight, Quality: boost, Planner: 1,
+		}
 		a.hit.Score = a.score * boost * relevanceWeight
+		a.hit.ScoreBreakdown.Final = a.hit.Score
 		out = append(out, a.hit)
 	}
 	sort.SliceStable(out, func(i, j int) bool {

@@ -270,3 +270,36 @@ func TestMemoryToolStagesCASGovernedSupersedeForgetAndRestore(t *testing.T) {
 		t.Fatalf("restored=%+v err=%v", restored, err)
 	}
 }
+
+func TestMemoryToolSearchReturnsTraceAndRecordsFeedback(t *testing.T) {
+	_, store, _ := openToolWorldTestDB(t)
+	if _, _, err := store.Remember(context.Background(), world.MemoryRecord{
+		ID: "memory_feedback_tool", Kind: world.MemoryProfile, Scope: world.MemoryScopeUser,
+		UserID: "u1", Content: "The user prefers a dark terminal theme.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := world.WithMemoryOwner(context.Background(), world.MemoryOwner{UserID: "u1"})
+	tool := NewMemoryTool(store)
+	result, err := tool.Execute(ctx, []byte(`{"operation":"search","content":"dark terminal theme"}`))
+	if err != nil || result.Error != "" || !strings.Contains(result.Output, "memory_feedback_tool") {
+		t.Fatalf("search result=%+v err=%v", result, err)
+	}
+	firstLine := strings.SplitN(result.Output, "\n", 2)[0]
+	traceID := strings.TrimSpace(strings.TrimPrefix(firstLine, "Recall trace:"))
+	if traceID == "" || traceID == firstLine {
+		t.Fatalf("missing recall trace: %q", result.Output)
+	}
+	result, err = tool.Execute(ctx, []byte(`{
+		"operation":"feedback","trace_id":"`+traceID+`",
+		"memory_id":"memory_feedback_tool","feedback":"helpful",
+		"reason":"correct preference"
+	}`))
+	if err != nil || result.Error != "" || !strings.Contains(result.Output, "feedback recorded") {
+		t.Fatalf("feedback result=%+v err=%v", result, err)
+	}
+	stats, err := store.GetMemoryAccessStats(ctx, "memory_feedback_tool")
+	if err != nil || stats.LastFeedback != "helpful" {
+		t.Fatalf("stats=%+v err=%v", stats, err)
+	}
+}

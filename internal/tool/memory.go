@@ -28,6 +28,8 @@ type MemoryInput struct {
 	RelationHint     string `json:"relation_hint"`
 	ExpectedRevision int    `json:"expected_revision"`
 	Reason           string `json:"reason"`
+	TraceID          string `json:"trace_id"`
+	Feedback         string `json:"feedback"`
 	Limit            int    `json:"limit"`
 	Scope            string `json:"scope"`
 	Sensitivity      string `json:"sensitivity"`
@@ -54,7 +56,7 @@ func (t *MemoryTool) InputSchema() map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"operation": map[string]any{"type": "string", "enum": []string{"save", "supersede", "restore", "search", "delete", "list"}},
+			"operation": map[string]any{"type": "string", "enum": []string{"save", "supersede", "restore", "search", "feedback", "delete", "list"}},
 			"content":   map[string]any{"type": "string", "description": "Fact to save or query text to search."},
 			"title":     map[string]any{"type": "string", "description": "Optional concise title for save."},
 			"category":  map[string]any{"type": "string", "description": "Optional domain category stored as metadata."},
@@ -71,8 +73,12 @@ func (t *MemoryTool) InputSchema() map[string]any {
 			"expected_revision": map[string]any{
 				"type": "integer", "minimum": 1, "description": "Optimistic concurrency revision observed by the caller.",
 			},
-			"reason": map[string]any{"type": "string", "description": "Human-readable reason recorded in the audit trail."},
-			"limit":  map[string]any{"type": "integer", "description": "Maximum search/list results."},
+			"reason":   map[string]any{"type": "string", "description": "Human-readable reason recorded in the audit trail."},
+			"trace_id": map[string]any{"type": "string", "description": "Recall trace returned by search; required for feedback."},
+			"feedback": map[string]any{
+				"type": "string", "enum": []string{"helpful", "irrelevant", "stale", "wrong", "missing"},
+			},
+			"limit": map[string]any{"type": "integer", "description": "Maximum search/list results."},
 			"scope": map[string]any{
 				"type": "string", "enum": []string{"session", "user", "global"},
 			},
@@ -102,6 +108,8 @@ func (t *MemoryTool) Execute(ctx context.Context, input []byte) (Result, error) 
 		return t.restore(ctx, in)
 	case "search":
 		return t.search(ctx, in)
+	case "feedback":
+		return t.feedback(ctx, in)
 	case "delete":
 		return t.delete(ctx, in)
 	case "list":
@@ -339,7 +347,7 @@ func (t *MemoryTool) search(ctx context.Context, in MemoryInput) (Result, error)
 	if strings.TrimSpace(in.Kind) != "" {
 		kinds = []string{strings.TrimSpace(in.Kind)}
 	}
-	hits, err := t.store.Retrieve(ctx, world.Query{
+	hits, trace, err := t.store.RetrieveWithTrace(ctx, world.Query{
 		Text: query, Kinds: kinds, Limit: normalizedMemoryLimit(in.Limit, 10),
 		UserID: owner.UserID, SessionID: owner.SessionID,
 	})
@@ -351,6 +359,7 @@ func (t *MemoryTool) search(ctx context.Context, in MemoryInput) (Result, error)
 		return Result{Output: "No matching memories found."}, nil
 	}
 	var b strings.Builder
+	fmt.Fprintf(&b, "Recall trace: %s\n", trace.TraceID)
 	for i, hit := range hits {
 		content := strings.TrimSpace(hit.Title)
 		if detail := strings.TrimSpace(hit.Text); detail != "" && !strings.EqualFold(content, detail) {
@@ -362,6 +371,21 @@ func (t *MemoryTool) search(ctx context.Context, in MemoryInput) (Result, error)
 		fmt.Fprintf(&b, "%d. %s [%s/%s] %s\n", i+1, hit.ID, hit.Source, hit.Kind, truncateMemoryRunes(content, 240))
 	}
 	return Result{Output: strings.TrimRight(b.String(), "\n")}, nil
+}
+
+func (t *MemoryTool) feedback(ctx context.Context, in MemoryInput) (Result, error) {
+	detail := strings.TrimSpace(in.Reason)
+	if detail == "" {
+		detail = strings.TrimSpace(in.Content)
+	}
+	id, err := t.store.RecordMemoryFeedback(ctx, world.MemoryFeedback{
+		TraceID: strings.TrimSpace(in.TraceID), MemoryID: strings.TrimSpace(in.MemoryID),
+		Feedback: strings.TrimSpace(in.Feedback), Detail: detail,
+	})
+	if err != nil {
+		return Result{Error: "memory feedback: " + err.Error()}, nil
+	}
+	return Result{Output: "memory feedback recorded: " + id}, nil
 }
 
 func (t *MemoryTool) delete(ctx context.Context, in MemoryInput) (Result, error) {
@@ -615,6 +639,8 @@ func projectStagedMemoryHits(ctx context.Context, base []world.Hit, query string
 			hit.Title, hit.Text = record.Title, record.Content
 			hit.Scope, hit.UserID, hit.SessionID = string(record.Scope), record.UserID, record.SessionID
 			hit.Importance, hit.Confidence = record.Importance, record.Confidence
+			hit.Sensitivity, hit.TrustLevel = record.Sensitivity, record.TrustLevel
+			hit.ConfirmationState, hit.ConflictState, hit.Revision = record.ConfirmationState, record.ConflictState, record.Revision
 		}
 		result = append(result, hit)
 		seen[hit.ID] = true
@@ -628,7 +654,10 @@ func projectStagedMemoryHits(ctx context.Context, base []world.Hit, query string
 			Source: "memory", ID: record.ID, Kind: string(record.Kind),
 			Title: record.Title, Text: record.Content, Scope: string(record.Scope),
 			UserID: record.UserID, SessionID: record.SessionID,
-			Importance: record.Importance, Confidence: record.Confidence, Score: 1,
+			Importance: record.Importance, Confidence: record.Confidence,
+			Sensitivity: record.Sensitivity, TrustLevel: record.TrustLevel,
+			ConfirmationState: record.ConfirmationState, ConflictState: record.ConflictState,
+			Revision: record.Revision, Score: 1,
 		})
 	}
 	sort.SliceStable(result, func(i, j int) bool {
