@@ -128,6 +128,9 @@ func rerankRecallCandidates(query string, hits []Hit, plan RecallPlan, limit int
 	for i := range working {
 		key := recallHitKey(working[i])
 		originalRank[key] = i + 1
+		if working[i].ScoreBreakdown.Feedback == 0 {
+			working[i].ScoreBreakdown.Feedback = 1
+		}
 		plannerWeight := recallPlannerWeight(working[i], plan)
 		working[i].ScoreBreakdown.Planner = plannerWeight
 		working[i].Score *= plannerWeight
@@ -322,6 +325,74 @@ func recallUnitSimilarity(aUnits, bUnits map[string]struct{}) float64 {
 		return 0
 	}
 	return float64(intersection) / float64(union)
+}
+
+// applyRecallFeedbackSignals applies only the latest explicit label already
+// authorized for each canonical memory. Candidates have passed owner and
+// sensitivity filtering before this point, so the lookup cannot broaden the
+// caller's visibility. Failure is returned to the retrieval trace and callers
+// continue with the neutral weight.
+func (s *Store) applyRecallFeedbackSignals(ctx context.Context, hits []Hit) error {
+	ids := make([]string, 0, len(hits))
+	seen := make(map[string]bool, len(hits))
+	for i := range hits {
+		hits[i].ScoreBreakdown.Feedback = 1
+		if hits[i].Source == "memory" && !seen[hits[i].ID] {
+			seen[hits[i].ID] = true
+			ids = append(ids, hits[i].ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	sort.Strings(ids)
+	clause, args := stringInClause("memory_id", ids)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT memory_id, last_feedback FROM memory_access_stats
+		WHERE `+clause, args...)
+	if err != nil {
+		return fmt.Errorf("read recall feedback signals: %w", err)
+	}
+	defer rows.Close()
+	labels := make(map[string]string, len(ids))
+	for rows.Next() {
+		var id, label string
+		if err := rows.Scan(&id, &label); err != nil {
+			return fmt.Errorf("scan recall feedback signal: %w", err)
+		}
+		labels[id] = label
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate recall feedback signals: %w", err)
+	}
+	for i := range hits {
+		weight := 1.0
+		if hits[i].Source == "memory" {
+			weight = recallFeedbackWeight(labels[hits[i].ID])
+		}
+		hits[i].ScoreBreakdown.Feedback = weight
+		hits[i].Score *= weight
+		hits[i].ScoreBreakdown.Final = hits[i].Score
+	}
+	return nil
+}
+
+// recallFeedbackWeight is intentionally conservative and bounded. One label
+// can demote a questionable memory or provide a small helpful boost, but it
+// cannot make an unrelated result dominate lexical/semantic relevance.
+func recallFeedbackWeight(label string) float64 {
+	switch strings.ToLower(strings.TrimSpace(label)) {
+	case "helpful":
+		return 1.05
+	case "irrelevant":
+		return 0.8
+	case "stale":
+		return 0.55
+	case "wrong":
+		return 0.35
+	default:
+		return 1
+	}
 }
 
 type MemoryAccessStats struct {

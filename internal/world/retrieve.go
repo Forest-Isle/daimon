@@ -52,6 +52,7 @@ type RecallScoreBreakdown struct {
 	Fusion           float64 `json:"fusion"`
 	Relevance        float64 `json:"relevance"`
 	Quality          float64 `json:"quality"`
+	Feedback         float64 `json:"feedback"`
 	Planner          float64 `json:"planner"`
 	DiversityPenalty float64 `json:"diversity_penalty"`
 	Final            float64 `json:"final"`
@@ -72,6 +73,7 @@ type RetrievalTrace struct {
 	Rankings         []RecallRankTrace               `json:"rankings,omitempty"`
 	QuotaRelaxations int                             `json:"quota_relaxations,omitempty"`
 	AccessStatsError string                          `json:"access_stats_error,omitempty"`
+	FeedbackError    string                          `json:"feedback_error,omitempty"`
 }
 
 const defaultRetrieveLimit = 8
@@ -183,6 +185,11 @@ func (s *Store) RetrieveWithTrace(ctx context.Context, q Query) ([]Hit, Retrieva
 	trace.addSource("memory_semantic", memorySemanticRanked, latency, memorySemanticErr)
 
 	candidates := rrfMerge(journalRanked, commitRanked, memoryRanked, archiveRanked, semanticRanked, memorySemanticRanked)
+	if feedbackErr := s.applyRecallFeedbackSignals(ctx, candidates); feedbackErr != nil {
+		// Feedback is an optional ranking hint. A corrupt or unavailable signal
+		// store must not turn successful source retrieval into an empty result.
+		trace.FeedbackError = feedbackErr.Error()
+	}
 	hits, rankings, quotaRelaxations := rerankRecallCandidates(q.Text, candidates, plan, limit)
 	trace.Rankings = rankings
 	trace.QuotaRelaxations = quotaRelaxations
@@ -279,7 +286,7 @@ func rrfMerge(lists ...[]rankedHit) []Hit {
 		// is rank 0 in its own source.
 		relevanceWeight := 0.5 + clampRelevance(a.relevance)
 		a.hit.ScoreBreakdown = RecallScoreBreakdown{
-			Fusion: a.score, Relevance: relevanceWeight, Quality: boost, Planner: 1,
+			Fusion: a.score, Relevance: relevanceWeight, Quality: boost, Feedback: 1, Planner: 1,
 		}
 		a.hit.Score = a.score * boost * relevanceWeight
 		a.hit.ScoreBreakdown.Final = a.hit.Score

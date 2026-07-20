@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 )
@@ -119,6 +120,59 @@ func TestRetrieveTracksAccessAndOwnerAwareFeedback(t *testing.T) {
 		TraceID: trace.TraceID, Feedback: "missing", Detail: "expected a timezone memory",
 	}); err != nil {
 		t.Fatalf("missing-result feedback: %v", err)
+	}
+}
+
+func TestApplyRecallFeedbackSignalsUsesBoundedDeterministicWeights(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	for _, record := range []MemoryRecord{
+		{ID: "memory_feedback_helpful", Scope: MemoryScopeUser, UserID: "u1", Content: "helpful"},
+		{ID: "memory_feedback_wrong", Scope: MemoryScopeUser, UserID: "u1", Content: "wrong"},
+	} {
+		if _, _, err := store.Remember(context.Background(), record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id, feedback := range map[string]string{
+		"memory_feedback_helpful": "helpful",
+		"memory_feedback_wrong":   "wrong",
+	} {
+		if _, err := store.db.Exec(`
+			INSERT INTO memory_access_stats(memory_id, last_feedback)
+			VALUES (?, ?) ON CONFLICT(memory_id) DO UPDATE SET last_feedback = excluded.last_feedback`,
+			id, feedback); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hits := []Hit{
+		{Source: "memory", ID: "memory_feedback_helpful", Score: 1, ScoreBreakdown: RecallScoreBreakdown{Final: 1}},
+		{Source: "memory", ID: "memory_feedback_wrong", Score: 1, ScoreBreakdown: RecallScoreBreakdown{Final: 1}},
+		{Source: "journal", ID: "journal_untouched", Score: 1, ScoreBreakdown: RecallScoreBreakdown{Final: 1}},
+	}
+	if err := store.applyRecallFeedbackSignals(context.Background(), hits); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []float64{1.05, 0.35, 1}
+	for i := range hits {
+		if math.Abs(hits[i].Score-want[i]) > 1e-9 {
+			t.Fatalf("hit %s score=%f want=%f", hits[i].ID, hits[i].Score, want[i])
+		}
+		if hits[i].ScoreBreakdown.Feedback != want[i] || hits[i].ScoreBreakdown.Final != hits[i].Score {
+			t.Fatalf("hit %s breakdown=%+v", hits[i].ID, hits[i].ScoreBreakdown)
+		}
+	}
+	for _, test := range []struct {
+		feedback string
+		want     float64
+	}{
+		{"", 1}, {"helpful", 1.05}, {"irrelevant", 0.8},
+		{"stale", 0.55}, {"wrong", 0.35}, {"unexpected", 1},
+	} {
+		if got := recallFeedbackWeight(test.feedback); got != test.want {
+			t.Fatalf("recallFeedbackWeight(%q)=%f want=%f", test.feedback, got, test.want)
+		}
 	}
 }
 
