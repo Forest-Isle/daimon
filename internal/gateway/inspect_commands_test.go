@@ -61,6 +61,8 @@ func newInspectTestGateway(t *testing.T) (*Gateway, *store.DB, *action.Store, *w
 			scope TEXT NOT NULL DEFAULT 'global',
 			user_id TEXT NOT NULL DEFAULT '',
 			session_id TEXT NOT NULL DEFAULT '',
+			sensitivity TEXT NOT NULL DEFAULT 'public',
+			actor_type TEXT NOT NULL DEFAULT '',
 			embedding BLOB,
 			embedding_model TEXT NOT NULL DEFAULT '',
 			embedding_dimension INTEGER NOT NULL DEFAULT 0
@@ -77,9 +79,28 @@ func newInspectTestGateway(t *testing.T) (*Gateway, *store.DB, *action.Store, *w
 			expires_at        INTEGER NOT NULL DEFAULT 0,
 			decided_at        INTEGER NOT NULL DEFAULT 0,
 			action_kind       TEXT NOT NULL DEFAULT 'episode',
-			action_ref        TEXT NOT NULL DEFAULT ''
+			action_ref        TEXT NOT NULL DEFAULT '',
+			scope             TEXT NOT NULL DEFAULT 'global',
+			user_id           TEXT NOT NULL DEFAULT '',
+			session_id        TEXT NOT NULL DEFAULT '',
+			sensitivity       TEXT NOT NULL DEFAULT 'public',
+			source_kind       TEXT NOT NULL DEFAULT '',
+			source_ref        TEXT NOT NULL DEFAULT '',
+			revision          INTEGER NOT NULL DEFAULT 1
 		);
 		CREATE INDEX idx_proposals_pending ON proposals(state, expires_at);
+		CREATE TABLE world_changes (
+			seq INTEGER PRIMARY KEY AUTOINCREMENT,
+			aggregate_kind TEXT NOT NULL,
+			aggregate_id TEXT NOT NULL,
+			scope TEXT NOT NULL DEFAULT 'global',
+			user_id TEXT NOT NULL DEFAULT '',
+			session_id TEXT NOT NULL DEFAULT '',
+			change_kind TEXT NOT NULL,
+			revision INTEGER NOT NULL DEFAULT 1,
+			source_episode TEXT NOT NULL DEFAULT '',
+			occurred_at DATETIME NOT NULL DEFAULT (datetime('now'))
+		);
 	`); err != nil {
 		t.Fatal(err)
 	}

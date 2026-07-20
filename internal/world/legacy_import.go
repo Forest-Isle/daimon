@@ -175,11 +175,29 @@ func (s *Store) importLegacyFile(ctx context.Context, relativePath, absolutePath
 		}
 		if retired {
 			record.SupersedesID = priorID
+			prior, readErr := memoryOwnerByID(ctx, tx, priorID)
+			if readErr != nil {
+				return false, readErr
+			}
+			if err := appendWorldChange(ctx, tx, WorldChange{
+				AggregateKind: "memory", AggregateID: priorID, Owner: ownerFromMemory(prior),
+				ChangeKind: "legacy_version_superseded", Revision: prior.Revision,
+			}); err != nil {
+				return false, err
+			}
 		}
 	}
-	id, _, err := rememberMemory(ctx, tx, record)
+	write := MemoryWriteContext{
+		Actor: ActorImporter, EvidenceType: EvidenceImportedLegacy,
+		EvidenceRef: relativePath,
+	}
+	result, err := applyMemoryWrite(ctx, tx, record, write)
 	if err != nil {
 		return false, err
+	}
+	id := result.MemoryID
+	if id == "" {
+		return false, fmt.Errorf("legacy import did not produce canonical memory")
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO memory_legacy_imports(source_path, content_hash, memory_id)

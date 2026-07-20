@@ -71,11 +71,23 @@ type MemoryRecord struct {
 	Metadata           map[string]string `json:"metadata,omitempty"`
 	EmbeddingModel     string            `json:"embedding_model,omitempty"`
 	EmbeddingDimension int               `json:"embedding_dimension,omitempty"`
+	Revision           int               `json:"revision,omitempty"`
+	ConfirmationState  ConfirmationState `json:"confirmation_state,omitempty"`
+	TrustLevel         TrustLevel        `json:"trust_level,omitempty"`
+	ConflictState      ConflictState     `json:"conflict_state,omitempty"`
+	StorageTier        StorageTier       `json:"storage_tier,omitempty"`
+	ExpiresAt          string            `json:"expires_at,omitempty"`
+	ActorType          ActorType         `json:"actor_type,omitempty"`
 	CreatedAt          string            `json:"created_at,omitempty"`
 	UpdatedAt          string            `json:"updated_at,omitempty"`
 
-	contentHash string
-	embedding   []byte
+	contentHash       string
+	embedding         []byte
+	encryptedPayload  []byte
+	encryptionKeyID   string
+	encryptionNonce   []byte
+	encryptionVersion int
+	blindIndex        string
 }
 
 type MemoryQuery struct {
@@ -90,22 +102,6 @@ type MemoryQuery struct {
 	Limit             int
 }
 
-type MemoryOwner struct {
-	UserID    string
-	SessionID string
-}
-
-type memoryOwnerContextKey struct{}
-
-func WithMemoryOwner(ctx context.Context, owner MemoryOwner) context.Context {
-	return context.WithValue(ctx, memoryOwnerContextKey{}, owner)
-}
-
-func MemoryOwnerFromContext(ctx context.Context) MemoryOwner {
-	owner, _ := ctx.Value(memoryOwnerContextKey{}).(MemoryOwner)
-	return owner
-}
-
 // NormalizeMemoryRecord applies canonical defaults and validates one memory
 // without persisting it. Callers that stage a mutation use this to reject an
 // invalid write before it can poison the enclosing Outcome transaction.
@@ -118,6 +114,8 @@ func NormalizeMemoryRecord(record MemoryRecord) (MemoryRecord, error) {
 	record.Source = compactLine(record.Source)
 	record.SourceEpisode = strings.TrimSpace(record.SourceEpisode)
 	record.SupersedesID = strings.TrimSpace(record.SupersedesID)
+	record.ExpiresAt = strings.TrimSpace(record.ExpiresAt)
+	record.ActorType = ActorType(strings.TrimSpace(string(record.ActorType)))
 	if record.Content == "" {
 		return MemoryRecord{}, fmt.Errorf("memory content is required")
 	}
@@ -177,10 +175,54 @@ func NormalizeMemoryRecord(record MemoryRecord) (MemoryRecord, error) {
 		return MemoryRecord{}, fmt.Errorf("memory importance must be between 0 and 10")
 	}
 	if record.Confidence == 0 {
-		record.Confidence = 1
+		switch record.ActorType {
+		case ActorModel:
+			record.Confidence = 0.35
+		case ActorUser, ActorVerifiedTool:
+			record.Confidence = 0.95
+		case ActorImporter:
+			record.Confidence = 0.7
+		default:
+			record.Confidence = 1
+		}
 	}
 	if record.Confidence < 0 || record.Confidence > 1 {
 		return MemoryRecord{}, fmt.Errorf("memory confidence must be between 0 and 1")
+	}
+	if record.Revision <= 0 {
+		record.Revision = 1
+	}
+	if record.ConfirmationState == "" {
+		record.ConfirmationState = ConfirmationConfirmed
+	}
+	switch record.ConfirmationState {
+	case ConfirmationConfirmed, ConfirmationInferred, ConfirmationImported, ConfirmationSystem:
+	default:
+		return MemoryRecord{}, fmt.Errorf("invalid memory confirmation state %q", record.ConfirmationState)
+	}
+	if record.TrustLevel == "" {
+		record.TrustLevel = TrustUnknown
+	}
+	switch record.TrustLevel {
+	case TrustUnknown, TrustUntrusted, TrustInferred, TrustObserved, TrustVerified, TrustUserConfirmed, TrustSystem:
+	default:
+		return MemoryRecord{}, fmt.Errorf("invalid memory trust level %q", record.TrustLevel)
+	}
+	if record.ConflictState == "" {
+		record.ConflictState = ConflictNone
+	}
+	switch record.ConflictState {
+	case ConflictNone, ConflictContested, ConflictNeedsReview:
+	default:
+		return MemoryRecord{}, fmt.Errorf("invalid memory conflict state %q", record.ConflictState)
+	}
+	if record.StorageTier == "" {
+		record.StorageTier = StorageHot
+	}
+	switch record.StorageTier {
+	case StorageHot, StorageWarm, StorageCold:
+	default:
+		return MemoryRecord{}, fmt.Errorf("invalid memory storage tier %q", record.StorageTier)
 	}
 	if record.ValidFrom == "" {
 		record.ValidFrom = time.Now().UTC().Format(time.RFC3339Nano)
@@ -203,14 +245,14 @@ func memoryContentHash(title, content string) string {
 // Remember inserts one active canonical memory. Exact active duplicates in the
 // same owner/scope are idempotent and return the existing id with created=false.
 func (s *Store) Remember(ctx context.Context, record MemoryRecord) (id string, created bool, err error) {
-	if err := s.ensure(); err != nil {
-		return "", false, err
-	}
-	record, err = NormalizeMemoryRecord(record)
+	result, err := s.SubmitMemory(ctx, record)
 	if err != nil {
 		return "", false, err
 	}
-	return rememberMemory(ctx, s.db, record)
+	if result.Decision == WriteRequestConfirmation {
+		return result.CandidateID, result.Created, nil
+	}
+	return result.MemoryID, result.Created, nil
 }
 
 // FindExactActiveMemoryID returns the active record with identical canonical
@@ -281,13 +323,19 @@ func rememberMemory(ctx context.Context, exec sqlExecer, record MemoryRecord) (s
 		INSERT OR IGNORE INTO memories
 			(id, kind, scope, user_id, session_id, title, content, content_hash,
 			 status, sensitivity, importance, confidence, source, source_episode,
-			 valid_from, valid_to, supersedes_id, metadata_json, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 valid_from, valid_to, supersedes_id, metadata_json, revision,
+			 confirmation_state, trust_level, conflict_state, storage_tier, expires_at,
+			 actor_type, encrypted_payload, encryption_key_id, encryption_nonce,
+			 encryption_version, blind_index, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		record.ID, record.Kind, record.Scope, record.UserID, record.SessionID,
 		record.Title, record.Content, record.contentHash, record.Status,
 		record.Sensitivity, record.Importance, record.Confidence, record.Source,
 		record.SourceEpisode, record.ValidFrom, nullableMemoryTime(record.ValidTo), record.SupersedesID,
-		string(metadata), record.CreatedAt, record.UpdatedAt)
+		string(metadata), record.Revision, record.ConfirmationState, record.TrustLevel,
+		record.ConflictState, record.StorageTier, nullableMemoryTime(record.ExpiresAt), record.ActorType,
+		record.encryptedPayload, record.encryptionKeyID, record.encryptionNonce,
+		record.encryptionVersion, record.blindIndex, record.CreatedAt, record.UpdatedAt)
 	if err != nil {
 		return "", false, fmt.Errorf("remember memory: %w", err)
 	}
@@ -338,7 +386,8 @@ func mergeDuplicateMemoryPolicy(
 	}
 	if _, err := exec.ExecContext(ctx, `
 		UPDATE memories
-		SET sensitivity = ?, importance = ?, confidence = ?, updated_at = datetime('now')
+		SET sensitivity = ?, importance = ?, confidence = ?,
+		    revision = revision + 1, updated_at = datetime('now')
 		WHERE id = ? AND status = 'active'`, sensitivity, importance, confidence, id); err != nil {
 		return fmt.Errorf("merge duplicate memory policy: %w", err)
 	}
@@ -382,12 +431,16 @@ func upsertMemoryByID(ctx context.Context, exec sqlExecer, record MemoryRecord) 
 			content_hash = ?, status = 'active', sensitivity = ?, importance = ?,
 			confidence = ?, source = ?, source_episode = ?, valid_from = ?, valid_to = NULL,
 			supersedes_id = ?, metadata_json = ?, embedding = NULL,
-			embedding_model = '', embedding_dimension = 0, updated_at = ?
+			embedding_model = '', embedding_dimension = 0,
+			confirmation_state = ?, trust_level = ?, conflict_state = ?, storage_tier = ?,
+			expires_at = ?, actor_type = ?, revision = revision + 1, updated_at = ?
 		WHERE id = ?`,
 		record.Kind, record.Scope, record.UserID, record.SessionID, record.Title,
 		record.Content, record.contentHash, record.Sensitivity, record.Importance,
 		record.Confidence, record.Source, record.SourceEpisode, record.ValidFrom,
-		record.SupersedesID, string(metadata), record.UpdatedAt, record.ID)
+		record.SupersedesID, string(metadata), record.ConfirmationState, record.TrustLevel,
+		record.ConflictState, record.StorageTier, nullableMemoryTime(record.ExpiresAt),
+		record.ActorType, record.UpdatedAt, record.ID)
 	if err != nil {
 		return fmt.Errorf("update stable memory %q: %w", record.ID, err)
 	}
@@ -412,53 +465,116 @@ func nullableMemoryTime(value string) any {
 // ForgetMemory soft-invalidates an active memory. Repeating the operation is
 // idempotent; includeHistorical queries keep the full record recoverable.
 func (s *Store) ForgetMemory(ctx context.Context, id string) error {
+	return s.ForgetMemoryCAS(ctx, id, 0)
+}
+
+// ForgetMemoryCAS soft-invalidates a memory and optionally requires the caller's
+// observed revision. expectedRevision=0 preserves the compatibility API while
+// still reading and updating the row in one transaction.
+func (s *Store) ForgetMemoryCAS(ctx context.Context, id string, expectedRevision int) error {
 	if err := s.ensure(); err != nil {
 		return err
 	}
-	owner := MemoryOwnerFromContext(ctx)
-	if owner.UserID != "" || owner.SessionID != "" {
-		if err := memoryVisibleToOwner(ctx, s.db, id, OutcomeMeta{UserID: owner.UserID, SessionID: owner.SessionID}); err != nil {
-			return err
-		}
-	}
-	return forgetMemory(ctx, s.db, id, MemoryForgotten)
-}
-
-func forgetMemory(ctx context.Context, exec sqlExecer, id string, status MemoryStatus) error {
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return fmt.Errorf("memory id is required")
-	}
-	res, err := exec.ExecContext(ctx, `
-		UPDATE memories
-		SET status = ?, valid_to = COALESCE(valid_to, datetime('now')), updated_at = datetime('now')
-		WHERE id = ? AND status = 'active'`, status, id)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("forget memory %q: %w", id, err)
+		return fmt.Errorf("begin forget memory: %w", err)
 	}
-	affected, err := res.RowsAffected()
-	if err == nil && affected > 0 {
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	record, err := memoryOwnerByID(ctx, tx, id)
+	if err != nil {
+		return fmt.Errorf("read memory for forget: %w", err)
+	}
+	access := DataAccessFromContext(ctx, UseToolSearch)
+	if !access.AllOwners && !recordVisibleToPrincipal(record, access.Principal) {
+		return fmt.Errorf("memory %q not found in current owner scope", id)
+	}
+	if record.Status != MemoryActive {
 		return nil
 	}
-	var n int
-	if scanErr := queryRowContext(ctx, exec, `SELECT COUNT(1) FROM memories WHERE id = ?`, id).Scan(&n); scanErr != nil {
-		return fmt.Errorf("check memory %q: %w", id, scanErr)
+	if expectedRevision == 0 {
+		expectedRevision = record.Revision
 	}
-	if n == 0 {
-		return fmt.Errorf("memory %q not found", id)
+	forgotten, err := forgetMemoryAtRevision(ctx, tx, id, MemoryForgotten, expectedRevision)
+	if err != nil {
+		return err
 	}
+	if err := appendWorldChange(ctx, tx, WorldChange{
+		AggregateKind: "memory", AggregateID: id, Owner: ownerFromMemory(forgotten),
+		ChangeKind: "forgotten", Revision: forgotten.Revision, SourceEpisode: forgotten.SourceEpisode,
+	}); err != nil {
+		return err
+	}
+	write := MemoryWriteContextFromContext(ctx)
+	if write.Actor == ActorUnknown {
+		write.Actor = ActorSystem
+	}
+	if err := appendJournal(ctx, tx, JournalEntry{
+		Kind: "correction", Summary: "Memory forgotten: " + id,
+		Scope: string(forgotten.Scope), UserID: forgotten.UserID, SessionID: forgotten.SessionID,
+		Sensitivity: forgotten.Sensitivity, ActorType: write.Actor,
+	}); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit forget memory: %w", err)
+	}
+	committed = true
 	return nil
 }
 
+func forgetMemory(ctx context.Context, exec sqlExecer, id string, status MemoryStatus) error {
+	_, err := forgetMemoryAtRevision(ctx, exec, id, status, 0)
+	return err
+}
+
+func forgetMemoryAtRevision(ctx context.Context, exec sqlExecer, id string, status MemoryStatus, expectedRevision int) (MemoryRecord, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return MemoryRecord{}, fmt.Errorf("memory id is required")
+	}
+	record, err := memoryOwnerByID(ctx, exec, id)
+	if err != nil {
+		return MemoryRecord{}, fmt.Errorf("read memory %q: %w", id, err)
+	}
+	if record.Status != MemoryActive {
+		return record, nil
+	}
+	if expectedRevision == 0 {
+		expectedRevision = record.Revision
+	}
+	res, err := exec.ExecContext(ctx, `
+		UPDATE memories
+		SET status = ?, storage_tier = 'warm', valid_to = COALESCE(valid_to, datetime('now')),
+		    revision = revision + 1, updated_at = datetime('now')
+		WHERE id = ? AND status = 'active' AND revision = ?`, status, id, expectedRevision)
+	if err != nil {
+		return MemoryRecord{}, fmt.Errorf("forget memory %q: %w", id, err)
+	}
+	affected, err := res.RowsAffected()
+	if err == nil && affected > 0 {
+		record.Status = status
+		record.StorageTier = StorageWarm
+		record.Revision = expectedRevision + 1
+		if record.ValidTo == "" {
+			record.ValidTo = time.Now().UTC().Format(time.RFC3339Nano)
+		}
+		return record, nil
+	}
+	return MemoryRecord{}, fmt.Errorf("memory %q changed since revision %d", id, expectedRevision)
+}
+
 func (s *Store) SupersedeMemory(ctx context.Context, oldID string, replacement MemoryRecord) (string, bool, error) {
+	return s.SupersedeMemoryCAS(ctx, oldID, 0, replacement)
+}
+
+func (s *Store) SupersedeMemoryCAS(ctx context.Context, oldID string, expectedRevision int, replacement MemoryRecord) (string, bool, error) {
 	if err := s.ensure(); err != nil {
 		return "", false, err
-	}
-	owner := MemoryOwnerFromContext(ctx)
-	if owner.UserID != "" || owner.SessionID != "" {
-		if err := memoryVisibleToOwner(ctx, s.db, oldID, OutcomeMeta{UserID: owner.UserID, SessionID: owner.SessionID}); err != nil {
-			return "", false, err
-		}
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -470,8 +586,67 @@ func (s *Store) SupersedeMemory(ctx context.Context, oldID string, replacement M
 			_ = tx.Rollback()
 		}
 	}()
-	id, created, err := supersedeMemory(ctx, tx, oldID, replacement)
+	old, err := memoryOwnerByID(ctx, tx, oldID)
 	if err != nil {
+		return "", false, fmt.Errorf("read superseded memory: %w", err)
+	}
+	access := DataAccessFromContext(ctx, UseToolSearch)
+	if !access.AllOwners && !recordVisibleToPrincipal(old, access.Principal) {
+		return "", false, fmt.Errorf("memory %q not found in current owner scope", oldID)
+	}
+	if expectedRevision == 0 {
+		expectedRevision = old.Revision
+	}
+	write := MemoryWriteContextFromContext(ctx)
+	policy := EvaluateMemoryWrite(replacement, write)
+	if policy.Decision != WriteRemember {
+		return "", false, fmt.Errorf("memory supersede requires canonical write approval: decision=%s", policy.Decision)
+	}
+	id, created, err := supersedeMemoryAtRevision(ctx, tx, oldID, expectedRevision, policy.Record)
+	if err != nil {
+		return "", false, err
+	}
+	newRecord, err := memoryOwnerByID(ctx, tx, id)
+	if err != nil {
+		return "", false, err
+	}
+	oldRecord, err := memoryOwnerByID(ctx, tx, oldID)
+	if err != nil {
+		return "", false, err
+	}
+	if err := appendMemoryEvidence(ctx, tx, MemoryEvidence{
+		MemoryID: id, EvidenceType: policy.WriteContext.EvidenceType,
+		EvidenceRef: policy.WriteContext.EvidenceRef, Actor: policy.WriteContext.Actor,
+		SourceEpisode: policy.WriteContext.SourceEpisode, Confidence: newRecord.Confidence,
+		PayloadHash: memoryContentHash(newRecord.Title, newRecord.Content),
+	}); err != nil {
+		return "", false, err
+	}
+	if err := appendMemoryDecision(ctx, tx, id, "", WriteRemember,
+		[]string{"explicit_supersede"}, policy.WriteContext); err != nil {
+		return "", false, err
+	}
+	if err := appendMemoryRelation(ctx, tx, MemoryRelation{
+		LeftMemoryID: id, RightMemoryID: oldID, RelationType: RelationSupersedes,
+		DecisionState: "accepted", Confidence: 1, Reason: "explicit memory supersede",
+		LeftRevision: newRecord.Revision, RightRevision: oldRecord.Revision,
+	}); err != nil {
+		return "", false, err
+	}
+	for _, change := range []WorldChange{
+		{AggregateKind: "memory", AggregateID: oldID, Owner: ownerFromMemory(oldRecord), ChangeKind: "superseded", Revision: oldRecord.Revision, SourceEpisode: policy.WriteContext.SourceEpisode},
+		{AggregateKind: "memory", AggregateID: id, Owner: ownerFromMemory(newRecord), ChangeKind: "replacement_created", Revision: newRecord.Revision, SourceEpisode: policy.WriteContext.SourceEpisode},
+	} {
+		if err := appendWorldChange(ctx, tx, change); err != nil {
+			return "", false, err
+		}
+	}
+	if err := appendJournal(ctx, tx, JournalEntry{
+		Kind: "correction", Summary: fmt.Sprintf("Memory %s superseded by %s", oldID, id),
+		Scope: string(oldRecord.Scope), UserID: oldRecord.UserID, SessionID: oldRecord.SessionID,
+		Sensitivity: stricterMemorySensitivity(oldRecord.Sensitivity, newRecord.Sensitivity),
+		ActorType:   policy.WriteContext.Actor,
+	}); err != nil {
 		return "", false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -491,7 +666,58 @@ func (s *Store) PutSystemMemory(ctx context.Context, record MemoryRecord) error 
 	if strings.TrimSpace(record.ID) == "" {
 		return fmt.Errorf("system memory id is required")
 	}
-	return upsertMemoryByID(ctx, s.db, record)
+	write := MemoryWriteContextFromContext(ctx)
+	if write.Actor == ActorUnknown {
+		write.Actor = ActorSystem
+	}
+	if write.EvidenceType == "" {
+		write.EvidenceType = EvidenceSystemDerived
+	}
+	policy := EvaluateMemoryWrite(record, write)
+	if policy.Decision != WriteRemember {
+		return fmt.Errorf("system memory write rejected by policy: %s", policy.Decision)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin put system memory: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	if err := upsertMemoryByID(ctx, tx, policy.Record); err != nil {
+		return err
+	}
+	stored, err := memoryOwnerByID(ctx, tx, policy.Record.ID)
+	if err != nil {
+		return err
+	}
+	if err := appendMemoryEvidence(ctx, tx, MemoryEvidence{
+		MemoryID: stored.ID, EvidenceType: policy.WriteContext.EvidenceType,
+		EvidenceRef: policy.WriteContext.EvidenceRef, Actor: policy.WriteContext.Actor,
+		SourceEpisode: policy.WriteContext.SourceEpisode, Confidence: stored.Confidence,
+		PayloadHash: memoryContentHash(stored.Title, stored.Content),
+	}); err != nil {
+		return err
+	}
+	if err := appendMemoryDecision(ctx, tx, stored.ID, "", WriteRemember,
+		[]string{"system_derived_state"}, policy.WriteContext); err != nil {
+		return err
+	}
+	if err := appendWorldChange(ctx, tx, WorldChange{
+		AggregateKind: "memory", AggregateID: stored.ID, Owner: ownerFromMemory(stored),
+		ChangeKind: "system_upserted", Revision: stored.Revision,
+		SourceEpisode: policy.WriteContext.SourceEpisode,
+	}); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit put system memory: %w", err)
+	}
+	committed = true
+	return nil
 }
 
 // ReconcileMemories atomically soft-supersedes a stale memory in favor of an
@@ -499,6 +725,10 @@ func (s *Store) PutSystemMemory(ctx context.Context, record MemoryRecord) error 
 // refuses cross-owner reconciliation so a sleep pass cannot collapse two
 // users' or sessions' independent facts.
 func (s *Store) ReconcileMemories(ctx context.Context, staleID, canonicalID, reason string) error {
+	return s.ReconcileMemoriesCAS(ctx, staleID, 0, canonicalID, 0, reason)
+}
+
+func (s *Store) ReconcileMemoriesCAS(ctx context.Context, staleID string, staleRevision int, canonicalID string, canonicalRevision int, reason string) error {
 	if err := s.ensure(); err != nil {
 		return err
 	}
@@ -530,7 +760,17 @@ func (s *Store) ReconcileMemories(ctx context.Context, staleID, canonicalID, rea
 	if !sameMemoryOwner(stale, canonical) {
 		return fmt.Errorf("cannot reconcile memories across owner scopes")
 	}
-	if err := forgetMemory(ctx, tx, staleID, MemorySuperseded); err != nil {
+	if staleRevision == 0 {
+		staleRevision = stale.Revision
+	}
+	if canonicalRevision == 0 {
+		canonicalRevision = canonical.Revision
+	}
+	if stale.Revision != staleRevision || canonical.Revision != canonicalRevision {
+		return fmt.Errorf("memory reconciliation snapshot is stale")
+	}
+	stale, err = forgetMemoryAtRevision(ctx, tx, staleID, MemorySuperseded, staleRevision)
+	if err != nil {
 		return err
 	}
 	detail := "superseded content: " + compactLine(stale.Content)
@@ -540,6 +780,20 @@ func (s *Store) ReconcileMemories(ctx context.Context, staleID, canonicalID, rea
 	if err := appendJournal(ctx, tx, JournalEntry{
 		Kind: "correction", Summary: fmt.Sprintf("Memory %s superseded by %s", staleID, canonicalID),
 		Detail: detail, Scope: string(stale.Scope), UserID: stale.UserID, SessionID: stale.SessionID,
+		Sensitivity: stricterMemorySensitivity(stale.Sensitivity, canonical.Sensitivity), ActorType: ActorSleep,
+	}); err != nil {
+		return err
+	}
+	if err := appendMemoryRelation(ctx, tx, MemoryRelation{
+		LeftMemoryID: canonicalID, RightMemoryID: staleID, RelationType: RelationSupersedes,
+		DecisionState: "accepted", Confidence: 1, Reason: reason,
+		LeftRevision: canonicalRevision, RightRevision: stale.Revision,
+	}); err != nil {
+		return err
+	}
+	if err := appendWorldChange(ctx, tx, WorldChange{
+		AggregateKind: "memory", AggregateID: staleID, Owner: ownerFromMemory(stale),
+		ChangeKind: "reconciled", Revision: stale.Revision,
 	}); err != nil {
 		return err
 	}
@@ -555,12 +809,22 @@ func sameMemoryOwner(a, b MemoryRecord) bool {
 }
 
 func supersedeMemory(ctx context.Context, exec sqlExecer, oldID string, replacement MemoryRecord) (string, bool, error) {
+	return supersedeMemoryAtRevision(ctx, exec, oldID, 0, replacement)
+}
+
+func supersedeMemoryAtRevision(ctx context.Context, exec sqlExecer, oldID string, expectedRevision int, replacement MemoryRecord) (string, bool, error) {
 	old, err := memoryOwnerByID(ctx, exec, oldID)
 	if err != nil {
 		return "", false, fmt.Errorf("read superseded memory: %w", err)
 	}
 	if old.Status != MemoryActive {
 		return "", false, fmt.Errorf("memory %q is not active", oldID)
+	}
+	if expectedRevision == 0 {
+		expectedRevision = old.Revision
+	}
+	if old.Revision != expectedRevision {
+		return "", false, fmt.Errorf("memory %q changed since revision %d", oldID, expectedRevision)
 	}
 	replacement.Scope, replacement.UserID, replacement.SessionID = old.Scope, old.UserID, old.SessionID
 	if replacement.Kind == "" {
@@ -576,7 +840,7 @@ func supersedeMemory(ctx context.Context, exec sqlExecer, oldID string, replacem
 		replacement.Confidence = old.Confidence
 	}
 	replacement.SupersedesID = strings.TrimSpace(oldID)
-	if err := forgetMemory(ctx, exec, oldID, MemorySuperseded); err != nil {
+	if _, err := forgetMemoryAtRevision(ctx, exec, oldID, MemorySuperseded, expectedRevision); err != nil {
 		return "", false, err
 	}
 	return rememberMemory(ctx, exec, replacement)
@@ -586,12 +850,33 @@ func (s *Store) GetMemory(ctx context.Context, id string) (MemoryRecord, error) 
 	if err := s.ensure(); err != nil {
 		return MemoryRecord{}, err
 	}
-	return scanMemoryRow(s.db.QueryRowContext(ctx, memorySelect+` WHERE id = ?`, strings.TrimSpace(id)))
+	record, err := scanMemoryRow(s.db.QueryRowContext(ctx, memorySelect+` WHERE id = ?`, strings.TrimSpace(id)))
+	if err != nil {
+		return MemoryRecord{}, err
+	}
+	access := DataAccessFromContext(ctx, UseToolSearch)
+	if !access.AllOwners {
+		if !recordVisibleToPrincipal(record, access.Principal) ||
+			!(DataHandlingPolicy{}).Allows(record.Sensitivity, access.Use, access.Principal, access.IncludeSecret) {
+			return MemoryRecord{}, sql.ErrNoRows
+		}
+	}
+	return record, nil
 }
 
 func (s *Store) ListMemories(ctx context.Context, q MemoryQuery) ([]MemoryRecord, error) {
 	if err := s.ensure(); err != nil {
 		return nil, err
+	}
+	access := DataAccessFromContext(ctx, UseToolSearch)
+	if q.AllOwners && !access.AllOwners {
+		q.AllOwners = false
+	}
+	if !q.AllOwners && q.UserID == "" && q.SessionID == "" && !access.AllOwners {
+		q.UserID, q.SessionID = access.Principal.UserID, access.Principal.SessionID
+	}
+	if q.IncludeSecret && !(DataHandlingPolicy{}).Allows(MemorySecret, access.Use, access.Principal, access.IncludeSecret) && !access.AllOwners {
+		q.IncludeSecret = false
 	}
 	where, args := memoryQueryWhere(q, "")
 	limit := q.Limit
@@ -622,7 +907,10 @@ func (s *Store) ListMemories(ctx context.Context, q MemoryQuery) ([]MemoryRecord
 const memorySelect = `SELECT id, kind, scope, user_id, session_id, title, content,
 	status, sensitivity, importance, confidence, source, source_episode,
 	valid_from, COALESCE(valid_to, ''), supersedes_id, metadata_json,
-	embedding, embedding_model, embedding_dimension, created_at, updated_at
+	embedding, embedding_model, embedding_dimension, revision, confirmation_state,
+	trust_level, conflict_state, storage_tier, COALESCE(expires_at, ''), actor_type,
+	encrypted_payload, encryption_key_id, encryption_nonce, encryption_version,
+	blind_index, created_at, updated_at
 	FROM memories`
 
 func scanMemoryRow(row rowScanner) (MemoryRecord, error) {
@@ -634,6 +922,10 @@ func scanMemoryRow(row rowScanner) (MemoryRecord, error) {
 		&record.Importance, &record.Confidence, &record.Source, &record.SourceEpisode,
 		&record.ValidFrom, &record.ValidTo, &record.SupersedesID, &metadata,
 		&record.embedding, &record.EmbeddingModel, &record.EmbeddingDimension,
+		&record.Revision, &record.ConfirmationState, &record.TrustLevel,
+		&record.ConflictState, &record.StorageTier, &record.ExpiresAt, &record.ActorType,
+		&record.encryptedPayload, &record.encryptionKeyID, &record.encryptionNonce,
+		&record.encryptionVersion, &record.blindIndex,
 		&record.CreatedAt, &record.UpdatedAt,
 	); err != nil {
 		return MemoryRecord{}, err

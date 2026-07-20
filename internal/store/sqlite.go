@@ -21,8 +21,19 @@ type DB struct {
 
 func Open(path string) (*DB, error) {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	_, statErr := os.Stat(dir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
+	}
+	// Only chmod a directory this call created. A configured path may point at an
+	// existing shared parent such as /tmp; changing that directory would be an
+	// unsafe global side effect. The database files themselves are always 0600.
+	if os.IsNotExist(statErr) {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("secure data dir: %w", err)
+		}
+	} else if statErr != nil {
+		return nil, fmt.Errorf("inspect data dir: %w", statErr)
 	}
 
 	db, err := sql.Open("sqlite3", path+"?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=on")
@@ -35,6 +46,10 @@ func Open(path string) (*DB, error) {
 	if err := migrate(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
+	}
+	if err := hardenSQLitePermissions(path); err != nil {
+		_ = db.Close()
+		return nil, err
 	}
 
 	slog.Info("database opened", "path", path)
@@ -68,20 +83,57 @@ func migrate(db *sql.DB) error {
 		if err != nil {
 			return fmt.Errorf("read migration %s: %w", e.Name(), err)
 		}
-		if _, err := db.Exec(string(data)); err != nil {
-			// For existing databases upgraded from the old migrate() that had no
-			// tracking: ALTER TABLE ADD COLUMN will fail with "duplicate column"
-			// if the column already exists. Treat this as "already applied".
-			if isAlreadyAppliedError(err) {
-				slog.Info("migration already applied (detected from error), recording", "file", e.Name())
-			} else {
-				return fmt.Errorf("exec migration %s: %w", e.Name(), err)
-			}
-		} else {
-			slog.Info("migration applied", "file", e.Name())
+		if err := applyMigration(db, e.Name(), data); err != nil {
+			return err
 		}
-		if _, err := db.Exec(`INSERT INTO _migrations (name) VALUES (?)`, e.Name()); err != nil {
-			return fmt.Errorf("record migration %s: %w", e.Name(), err)
+	}
+	return nil
+}
+
+// applyMigration executes the schema change and records its version in one
+// transaction. New migrations must be strictly atomic: a process crash or SQL
+// error can never leave a partially-applied migration marked successful.
+func applyMigration(db *sql.DB, name string, data []byte) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin migration %s: %w", name, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	if _, err := tx.Exec(string(data)); err != nil {
+		// Databases created before migration tracking existed may already contain a
+		// legacy schema. Preserve the old compatibility behavior only through the
+		// convergence migration; every newer migration is strict and transactional.
+		if name <= "045_memory_v2.sql" && isAlreadyAppliedError(err) {
+			_ = tx.Rollback()
+			if _, recordErr := db.Exec(`INSERT OR IGNORE INTO _migrations (name) VALUES (?)`, name); recordErr != nil {
+				return fmt.Errorf("record legacy migration %s: %w", name, recordErr)
+			}
+			slog.Info("legacy migration already applied (detected from schema)", "file", name)
+			return nil
+		}
+		return fmt.Errorf("exec migration %s: %w", name, err)
+	}
+	if _, err := tx.Exec(`INSERT INTO _migrations (name) VALUES (?)`, name); err != nil {
+		return fmt.Errorf("record migration %s: %w", name, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit migration %s: %w", name, err)
+	}
+	committed = true
+	slog.Info("migration applied", "file", name)
+	return nil
+}
+
+func hardenSQLitePermissions(path string) error {
+	for _, candidate := range []string{path, path + "-wal", path + "-shm"} {
+		if err := os.Chmod(candidate, 0o600); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("secure sqlite file %s: %w", candidate, err)
 		}
 	}
 	return nil

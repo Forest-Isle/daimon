@@ -488,10 +488,48 @@ func episodeOutcomeMeta(req agent.CognitiveRequest) world.OutcomeMeta {
 	if strings.TrimSpace(req.UserID) != "" {
 		scope = world.MemoryScopeUser
 	}
+	explicitMemoryIntent := hasExplicitMemoryIntent(req)
+	evidenceType := world.EvidenceModelInference
+	evidenceRef := "model_episode"
+	if explicitMemoryIntent {
+		evidenceType = world.EvidenceUserExplicit
+		evidenceRef = "current_user_turn"
+	}
 	return world.OutcomeMeta{
 		ParentEpisodeID: req.ParentEpisodeID,
 		Scope:           scope, UserID: req.UserID, SessionID: req.SessionID,
+		Actor: world.ActorModel, EvidenceType: evidenceType, EvidenceRef: evidenceRef,
+		ExplicitMemoryIntent: explicitMemoryIntent,
 	}
+}
+
+func hasExplicitMemoryIntent(req agent.CognitiveRequest) bool {
+	text := strings.TrimSpace(req.Trigger)
+	for i := len(req.Transcript) - 1; i >= 0; i-- {
+		if strings.EqualFold(strings.TrimSpace(req.Transcript[i].Role), "user") {
+			if content := strings.TrimSpace(req.Transcript[i].Content); content != "" {
+				text = content
+			}
+			break
+		}
+	}
+	lower := strings.ToLower(text)
+	for _, negative := range []string{
+		"不要记", "不用记", "别记", "不要保存", "do not remember", "don't remember", "dont remember",
+	} {
+		if strings.Contains(lower, negative) {
+			return false
+		}
+	}
+	for _, explicit := range []string{
+		"记住", "记一下", "记下来", "请记", "别忘了", "帮我保存", "存到记忆",
+		"remember this", "remember that", "please remember", "save this to memory", "don't forget", "dont forget",
+	} {
+		if strings.Contains(lower, explicit) {
+			return true
+		}
+	}
+	return false
 }
 
 func streamCompletion(ctx context.Context, p mind.Provider, req mind.CompletionRequest) (string, []mind.ToolUseBlock, string, mind.Usage, error) {

@@ -104,7 +104,7 @@ func (t *MemoryTool) save(ctx context.Context, in MemoryInput) (Result, error) {
 		Scope: world.MemoryScope(strings.TrimSpace(in.Scope)), UserID: owner.UserID, SessionID: owner.SessionID,
 		Title: strings.TrimSpace(in.Title), Content: content,
 		Sensitivity: world.MemorySensitivity(strings.TrimSpace(in.Sensitivity)),
-		Importance:  in.Importance, Confidence: 1, Source: "memory_tool",
+		Importance:  in.Importance, Source: "memory_tool", ActorType: world.ActorModel,
 	}
 	if record.Kind == "" {
 		record.Kind = kindForMemoryCategory(in.Category)

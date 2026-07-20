@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -37,6 +38,34 @@ func TestOpen_CreatesDir(t *testing.T) {
 
 	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
 		t.Error("database file was not created in nested directory")
+	}
+}
+
+func TestOpen_SecuresDatabaseDirectoryAndFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits are not enforced on Windows")
+	}
+	dir := filepath.Join(t.TempDir(), "data")
+	dbPath := filepath.Join(dir, "daimon.db")
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer db.Close()
+
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat data dir: %v", err)
+	}
+	if got := dirInfo.Mode().Perm(); got != 0o700 {
+		t.Fatalf("data dir permissions = %o, want 700", got)
+	}
+	dbInfo, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatalf("stat database: %v", err)
+	}
+	if got := dbInfo.Mode().Perm(); got != 0o600 {
+		t.Fatalf("database permissions = %o, want 600", got)
 	}
 }
 
@@ -455,6 +484,39 @@ func TestMigrate_AlreadyApplied(t *testing.T) {
 
 	if secondCount != firstCount {
 		t.Errorf("migration count changed: first=%d, second=%d", firstCount, secondCount)
+	}
+}
+
+func TestApplyMigrationIsAtomic(t *testing.T) {
+	db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "atomic.db"))
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE _migrations (name TEXT PRIMARY KEY)`); err != nil {
+		t.Fatalf("create migrations table: %v", err)
+	}
+
+	err = applyMigration(db, "999_atomic_test.sql", []byte(`
+		CREATE TABLE should_rollback (id INTEGER PRIMARY KEY);
+		INSERT INTO missing_table(id) VALUES (1);
+	`))
+	if err == nil {
+		t.Fatal("applyMigration succeeded, want error")
+	}
+	var tables int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='should_rollback'`).Scan(&tables); err != nil {
+		t.Fatalf("inspect rolled-back table: %v", err)
+	}
+	if tables != 0 {
+		t.Fatal("failed migration left a partial table behind")
+	}
+	var versions int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM _migrations WHERE name='999_atomic_test.sql'`).Scan(&versions); err != nil {
+		t.Fatalf("inspect migration marker: %v", err)
+	}
+	if versions != 0 {
+		t.Fatal("failed migration was recorded as applied")
 	}
 }
 

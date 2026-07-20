@@ -11,7 +11,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 
+	"github.com/Forest-Isle/daimon/internal/world"
 	"github.com/google/uuid"
 )
 
@@ -51,6 +53,13 @@ type Proposal struct {
 	DecidedAt        int64
 	ActionKind       string
 	ActionRef        string
+	Scope            world.MemoryScope
+	UserID           string
+	SessionID        string
+	Sensitivity      world.MemorySensitivity
+	SourceKind       string
+	SourceRef        string
+	Revision         int
 }
 
 type Store struct {
@@ -85,16 +94,44 @@ func (s *Store) Create(ctx context.Context, p Proposal) error {
 	if p.ActionKind == "" {
 		p.ActionKind = ActionKindEpisode
 	}
-	_, err := s.db.ExecContext(ctx, `
+	if err := s.normalizeOwner(ctx, &p); err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin create proposal: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO proposals
-			(id, title, body, action_plan, urgency, source_commitment, state, created_at, expires_at, decided_at, action_kind, action_ref)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.ID, p.Title, p.Body, p.ActionPlan, p.Urgency, p.SourceCommitment, p.State, p.CreatedAt, p.ExpiresAt, p.DecidedAt, p.ActionKind, p.ActionRef)
+			(id, title, body, action_plan, urgency, source_commitment, state, created_at,
+			 expires_at, decided_at, action_kind, action_ref, scope, user_id, session_id,
+			 sensitivity, source_kind, source_ref, revision)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.ID, p.Title, p.Body, p.ActionPlan, p.Urgency, p.SourceCommitment, p.State,
+		p.CreatedAt, p.ExpiresAt, p.DecidedAt, p.ActionKind, p.ActionRef,
+		p.Scope, p.UserID, p.SessionID, p.Sensitivity, p.SourceKind, p.SourceRef, p.Revision)
 	if err != nil {
 		return fmt.Errorf("create proposal: %w", err)
 	}
+	if err := appendProposalChange(ctx, tx, p, "created"); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit create proposal: %w", err)
+	}
+	committed = true
 	return nil
 }
+
+const proposalSelect = `id, title, body, action_plan, urgency, source_commitment,
+	state, created_at, expires_at, decided_at, action_kind, action_ref,
+	scope, user_id, session_id, sensitivity, source_kind, source_ref, revision`
 
 // ListPending returns pending proposals still live at now (expires_at 0 meaning
 // no expiry, or strictly after now), most urgent first then oldest first.
@@ -102,12 +139,14 @@ func (s *Store) ListPending(ctx context.Context, now int64) ([]Proposal, error) 
 	if err := s.ensure(); err != nil {
 		return nil, err
 	}
+	visibility, visibilityArgs := proposalVisibility(ctx, "")
+	args := append([]any{StatePending, now}, visibilityArgs...)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, title, body, action_plan, urgency, source_commitment, state, created_at, expires_at, decided_at, action_kind, action_ref
+		SELECT `+proposalSelect+`
 		FROM proposals
-		WHERE state = ? AND (expires_at = 0 OR expires_at > ?)
+		WHERE state = ? AND (expires_at = 0 OR expires_at > ?) AND `+visibility+`
 		ORDER BY urgency DESC, created_at ASC, id ASC`,
-		StatePending, now)
+		args...)
 	if err != nil {
 		return nil, fmt.Errorf("list pending proposals: %w", err)
 	}
@@ -135,12 +174,14 @@ func (s *Store) ListUndelivered(ctx context.Context, now int64) ([]Proposal, err
 	if err := s.ensure(); err != nil {
 		return nil, err
 	}
+	visibility, visibilityArgs := proposalVisibility(ctx, "")
+	args := append([]any{StatePending, now}, visibilityArgs...)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, title, body, action_plan, urgency, source_commitment, state, created_at, expires_at, decided_at, action_kind, action_ref
+		SELECT `+proposalSelect+`
 		FROM proposals
-		WHERE state = ? AND delivered_at = 0 AND (expires_at = 0 OR expires_at > ?)
+		WHERE state = ? AND delivered_at = 0 AND (expires_at = 0 OR expires_at > ?) AND `+visibility+`
 		ORDER BY urgency DESC, created_at ASC, id ASC`,
-		StatePending, now)
+		args...)
 	if err != nil {
 		return nil, fmt.Errorf("list undelivered proposals: %w", err)
 	}
@@ -169,9 +210,11 @@ func (s *Store) MarkDelivered(ctx context.Context, id string, at int64) error {
 	if err := s.ensure(); err != nil {
 		return err
 	}
+	visibility, visibilityArgs := proposalVisibility(ctx, "")
+	args := append([]any{at, id}, visibilityArgs...)
 	if _, err := s.db.ExecContext(ctx,
-		`UPDATE proposals SET delivered_at = ? WHERE id = ? AND delivered_at = 0`,
-		at, id); err != nil {
+		`UPDATE proposals SET delivered_at = ? WHERE id = ? AND delivered_at = 0 AND `+visibility,
+		args...); err != nil {
 		return fmt.Errorf("mark proposal delivered: %w", err)
 	}
 	return nil
@@ -188,9 +231,11 @@ func (s *Store) PendingTitles(ctx context.Context, now int64) (map[string]bool, 
 	if err := s.ensure(); err != nil {
 		return nil, err
 	}
+	visibility, visibilityArgs := proposalVisibility(ctx, "")
+	args := append([]any{StatePending, now}, visibilityArgs...)
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT title FROM proposals WHERE state = ? AND (expires_at = 0 OR expires_at > ?)`,
-		StatePending, now)
+		`SELECT title FROM proposals WHERE state = ? AND (expires_at = 0 OR expires_at > ?) AND `+visibility,
+		args...)
 	if err != nil {
 		return nil, fmt.Errorf("list pending titles: %w", err)
 	}
@@ -217,11 +262,13 @@ func (s *Store) PendingPromoteRefs(ctx context.Context, now int64) (map[string]b
 	if err := s.ensure(); err != nil {
 		return nil, err
 	}
+	visibility, visibilityArgs := proposalVisibility(ctx, "")
+	args := append([]any{StatePending, ActionKindPromoteSkill, now}, visibilityArgs...)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT action_ref
 		FROM proposals
-		WHERE state = ? AND action_kind = ? AND (expires_at = 0 OR expires_at > ?) AND action_ref != ''`,
-		StatePending, ActionKindPromoteSkill, now)
+		WHERE state = ? AND action_kind = ? AND (expires_at = 0 OR expires_at > ?)
+		  AND action_ref != '' AND `+visibility, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list pending promote refs: %w", err)
 	}
@@ -250,9 +297,11 @@ func (s *Store) RecentlyDismissedTitles(ctx context.Context, since int64) (map[s
 	if err := s.ensure(); err != nil {
 		return nil, err
 	}
+	visibility, visibilityArgs := proposalVisibility(ctx, "")
+	args := append([]any{StateDismissed, since}, visibilityArgs...)
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT title FROM proposals WHERE state = ? AND decided_at >= ?`,
-		StateDismissed, since)
+		`SELECT title FROM proposals WHERE state = ? AND decided_at >= ? AND `+visibility,
+		args...)
 	if err != nil {
 		return nil, fmt.Errorf("list dismissed titles: %w", err)
 	}
@@ -280,9 +329,11 @@ func (s *Store) RecentlyDismissedPromoteRefs(ctx context.Context, since int64) (
 	if err := s.ensure(); err != nil {
 		return nil, err
 	}
+	visibility, visibilityArgs := proposalVisibility(ctx, "")
+	args := append([]any{StateDismissed, ActionKindPromoteSkill, since}, visibilityArgs...)
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT action_ref FROM proposals WHERE state = ? AND action_kind = ? AND decided_at >= ? AND action_ref != ''`,
-		StateDismissed, ActionKindPromoteSkill, since)
+		`SELECT action_ref FROM proposals WHERE state = ? AND action_kind = ? AND decided_at >= ? AND action_ref != '' AND `+visibility,
+		args...)
 	if err != nil {
 		return nil, fmt.Errorf("list dismissed promote refs: %w", err)
 	}
@@ -316,10 +367,21 @@ func (s *Store) Decide(ctx context.Context, id, state string, decidedAt int64) e
 	default:
 		return fmt.Errorf("decide proposal: invalid terminal state %q", state)
 	}
-	res, err := s.db.ExecContext(ctx, `
-		UPDATE proposals SET state = ?, decided_at = ?
-		WHERE id = ? AND state = ?`,
-		state, decidedAt, id, StatePending)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin decide proposal: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	visibility, visibilityArgs := proposalVisibility(ctx, "")
+	args := append([]any{state, decidedAt, id, StatePending}, visibilityArgs...)
+	res, err := tx.ExecContext(ctx, `
+		UPDATE proposals SET state = ?, decided_at = ?, revision = revision + 1
+		WHERE id = ? AND state = ? AND `+visibility, args...)
 	if err != nil {
 		return fmt.Errorf("decide proposal: %w", err)
 	}
@@ -330,6 +392,17 @@ func (s *Store) Decide(ctx context.Context, id, state string, decidedAt int64) e
 	if affected == 0 {
 		return fmt.Errorf("proposal %q not found or already decided", id)
 	}
+	p, err := getProposal(ctx, tx, id, "1=1", nil)
+	if err != nil {
+		return err
+	}
+	if err := appendProposalChange(ctx, tx, p, "decided_"+state); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit decide proposal: %w", err)
+	}
+	committed = true
 	return nil
 }
 
@@ -341,15 +414,151 @@ func (s *Store) Get(ctx context.Context, id string) (Proposal, error) {
 	if err := s.ensure(); err != nil {
 		return Proposal{}, err
 	}
-	row := s.db.QueryRowContext(ctx, `
-		SELECT id, title, body, action_plan, urgency, source_commitment, state, created_at, expires_at, decided_at, action_kind, action_ref
-		FROM proposals
-		WHERE id = ?`, id)
-	p, err := scanProposal(row)
+	visibility, visibilityArgs := proposalVisibility(ctx, "")
+	p, err := getProposal(ctx, s.db, id, visibility, visibilityArgs)
 	if err != nil {
 		return Proposal{}, fmt.Errorf("get proposal %q: %w", id, err)
 	}
 	return p, nil
+}
+
+func (s *Store) normalizeOwner(ctx context.Context, p *Proposal) error {
+	if p == nil {
+		return fmt.Errorf("proposal is required")
+	}
+	access := world.DataAccessFromContext(ctx, world.UseToolSearch)
+	if strings.TrimSpace(p.SourceCommitment) != "" && p.Scope == "" {
+		var sourceScope world.MemoryScope
+		var sourceUserID, sourceSessionID string
+		var sourceSensitivity world.MemorySensitivity
+		err := s.db.QueryRowContext(ctx, `
+			SELECT scope, user_id, session_id, sensitivity
+			FROM commitments WHERE id = ?`, strings.TrimSpace(p.SourceCommitment)).Scan(
+			&sourceScope, &sourceUserID, &sourceSessionID, &sourceSensitivity)
+		if err != nil && err != sql.ErrNoRows {
+			return fmt.Errorf("read proposal source commitment: %w", err)
+		}
+		if err == nil {
+			p.Scope, p.UserID, p.SessionID = sourceScope, sourceUserID, sourceSessionID
+			p.Sensitivity = stricterSensitivity(p.Sensitivity, sourceSensitivity)
+		}
+	}
+	if !access.AllOwners {
+		switch p.Scope {
+		case world.MemoryScopeSession:
+			p.UserID, p.SessionID = access.Principal.UserID, access.Principal.SessionID
+		default:
+			if access.Principal.Authenticated() {
+				p.Scope = world.MemoryScopeUser
+				p.UserID, p.SessionID = access.Principal.UserID, ""
+			} else {
+				p.Scope = world.MemoryScopeGlobal
+				p.UserID, p.SessionID = "", ""
+			}
+		}
+	}
+	owner, err := (world.Owner{Scope: p.Scope, UserID: p.UserID, SessionID: p.SessionID}).Normalize()
+	if err != nil {
+		return fmt.Errorf("normalize proposal owner: %w", err)
+	}
+	p.Scope, p.UserID, p.SessionID = owner.Scope, owner.UserID, owner.SessionID
+	if p.Sensitivity == "" {
+		p.Sensitivity = world.MemoryPublic
+	}
+	switch p.Sensitivity {
+	case world.MemoryPublic, world.MemoryPrivate, world.MemorySecret:
+	default:
+		return fmt.Errorf("invalid proposal sensitivity %q", p.Sensitivity)
+	}
+	if p.SourceKind == "" && p.SourceCommitment != "" {
+		p.SourceKind = "commitment"
+	}
+	if p.SourceRef == "" {
+		p.SourceRef = p.SourceCommitment
+	}
+	if p.Revision <= 0 {
+		p.Revision = 1
+	}
+	return nil
+}
+
+func proposalVisibility(ctx context.Context, prefix string) (string, []any) {
+	access := world.DataAccessFromContext(ctx, world.UseToolSearch)
+	col := func(name string) string { return prefix + name }
+	var clauses []string
+	var args []any
+	if !access.AllOwners {
+		principal := access.Principal
+		if principal.SessionID != "" {
+			if principal.UserID == "" {
+				clauses = append(clauses, "("+col("scope")+" = 'session' AND "+col("session_id")+" = ? AND "+col("user_id")+" = '')")
+				args = append(args, principal.SessionID)
+			} else {
+				clauses = append(clauses, "("+col("scope")+" = 'session' AND "+col("session_id")+" = ? AND ("+col("user_id")+" = ? OR "+col("user_id")+" = ''))")
+				args = append(args, principal.SessionID, principal.UserID)
+			}
+		}
+		if principal.UserID == "" {
+			clauses = append(clauses, "("+col("scope")+" = 'user' AND "+col("user_id")+" = '')")
+		} else {
+			clauses = append(clauses, "("+col("scope")+" = 'user' AND ("+col("user_id")+" = ? OR "+col("user_id")+" = ''))")
+			args = append(args, principal.UserID)
+		}
+		clauses = append(clauses, "("+col("scope")+" = 'global')")
+		clauses = []string{"(" + strings.Join(clauses, " OR ") + ")"}
+	}
+	if !(world.DataHandlingPolicy{}).Allows(world.MemorySecret, access.Use, access.Principal, access.IncludeSecret) {
+		clauses = append(clauses, col("sensitivity")+" != 'secret'")
+	}
+	if !access.Principal.Authenticated() && !access.AllOwners {
+		clauses = append(clauses, col("sensitivity")+" != 'private'")
+	}
+	if len(clauses) == 0 {
+		return "1=1", nil
+	}
+	return strings.Join(clauses, " AND "), args
+}
+
+type proposalQueryRower interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func getProposal(ctx context.Context, queryer proposalQueryRower, id, visibility string, visibilityArgs []any) (Proposal, error) {
+	args := append([]any{id}, visibilityArgs...)
+	return scanProposal(queryer.QueryRowContext(ctx, `
+		SELECT `+proposalSelect+` FROM proposals
+		WHERE id = ? AND `+visibility, args...))
+}
+
+func appendProposalChange(ctx context.Context, exec interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, p Proposal, changeKind string) error {
+	_, err := exec.ExecContext(ctx, `
+		INSERT INTO world_changes
+			(aggregate_kind, aggregate_id, scope, user_id, session_id, change_kind, revision)
+		VALUES ('proposal', ?, ?, ?, ?, ?, ?)`, p.ID, p.Scope, p.UserID, p.SessionID,
+		changeKind, p.Revision)
+	if err != nil {
+		return fmt.Errorf("append proposal change: %w", err)
+	}
+	return nil
+}
+
+func stricterSensitivity(a, b world.MemorySensitivity) world.MemorySensitivity {
+	rank := func(value world.MemorySensitivity) int {
+		switch value {
+		case world.MemorySecret:
+			return 3
+		case world.MemoryPrivate:
+			return 2
+		default:
+			return 1
+		}
+	}
+	if rank(b) > rank(a) {
+		return b
+	}
+	return a
 }
 
 type rowScanner interface {
@@ -371,6 +580,13 @@ func scanProposal(row rowScanner) (Proposal, error) {
 		&p.DecidedAt,
 		&p.ActionKind,
 		&p.ActionRef,
+		&p.Scope,
+		&p.UserID,
+		&p.SessionID,
+		&p.Sensitivity,
+		&p.SourceKind,
+		&p.SourceRef,
+		&p.Revision,
 	)
 	return p, err
 }

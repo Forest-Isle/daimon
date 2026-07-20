@@ -114,7 +114,7 @@ func (s *Store) RetrieveWithTrace(ctx context.Context, q Query) ([]Hit, Retrieva
 	var commitErr error
 	if queryAllowsCommitments(q.Kinds) {
 		commitRanked, commitErr, latency = timedRetrieveSource(func() ([]rankedHit, error) {
-			return s.searchCommitments(ctx, text, limit*3)
+			return s.searchCommitments(ctx, text, q, limit*3)
 		})
 		trace.addSource("commitment_lexical", commitRanked, latency, commitErr)
 	}
@@ -554,41 +554,54 @@ func journalVisibilityClause(q Query, prefix string) (string, []any) {
 	if len(clauses) == 0 {
 		return "0=1", nil
 	}
-	return "(" + strings.Join(clauses, " OR ") + ")", args
+	visibility := "(" + strings.Join(clauses, " OR ") + ")"
+	if !q.IncludeSecret || strings.TrimSpace(q.UserID) == "" {
+		visibility += " AND " + col("sensitivity") + " != 'secret'"
+	}
+	if strings.TrimSpace(q.UserID) == "" {
+		visibility += " AND " + col("sensitivity") + " != 'private'"
+	}
+	return visibility, args
 }
 
-func (s *Store) searchCommitments(ctx context.Context, ftsText string, limit int) ([]rankedHit, error) {
+func (s *Store) searchCommitments(ctx context.Context, ftsText string, q Query, limit int) ([]rankedHit, error) {
+	visibilitySQL, visibilityArgs := journalVisibilityClause(q, "c.")
+	args := append([]any{ftsOrExpr(ftsText)}, visibilityArgs...)
+	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT c.id, c.kind, c.title, c.body
+		SELECT c.id, c.kind, c.title, c.body, c.scope, c.user_id, c.session_id
 		FROM commitments_fts f
 		JOIN commitments c ON c.id = f.commitment_id
-		WHERE commitments_fts MATCH ?
+		WHERE commitments_fts MATCH ? AND `+visibilitySQL+`
 		ORDER BY f.rank
-		LIMIT ?`, ftsOrExpr(ftsText), limit)
+		LIMIT ?`, args...)
 	if err != nil {
-		fallback, fallbackErr := s.likeCommitments(ctx, ftsText, limit)
+		fallback, fallbackErr := s.likeCommitments(ctx, ftsText, q, limit)
 		return fallback, errors.Join(fmt.Errorf("commitment FTS: %w", err), fallbackErr)
 	}
 	defer func() { _ = rows.Close() }()
 	hits, scanErr := scanCommitmentHits(rows, limit, queryTerms(ftsText))
 	if scanErr != nil {
-		fallback, fallbackErr := s.likeCommitments(ctx, ftsText, limit)
+		fallback, fallbackErr := s.likeCommitments(ctx, ftsText, q, limit)
 		return fallback, errors.Join(fmt.Errorf("scan commitment FTS: %w", scanErr), fallbackErr)
 	}
 	if len(hits) == 0 {
-		return s.likeCommitments(ctx, ftsText, limit)
+		return s.likeCommitments(ctx, ftsText, q, limit)
 	}
 	return hits, nil
 }
 
-func (s *Store) likeCommitments(ctx context.Context, text string, limit int) ([]rankedHit, error) {
+func (s *Store) likeCommitments(ctx context.Context, text string, q Query, limit int) ([]rankedHit, error) {
 	like := "%" + strings.ReplaceAll(text, " ", "%") + "%"
+	visibilitySQL, visibilityArgs := journalVisibilityClause(q, "")
+	args := append([]any{like, like}, visibilityArgs...)
+	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, kind, title, body
+		SELECT id, kind, title, body, scope, user_id, session_id
 		FROM commitments
-		WHERE (title LIKE ? OR body LIKE ?)
+		WHERE (title LIKE ? OR body LIKE ?) AND `+visibilitySQL+`
 		ORDER BY updated_at DESC
-		LIMIT ?`, like, like, limit)
+		LIMIT ?`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("commitment LIKE: %w", err)
 	}
@@ -599,14 +612,14 @@ func (s *Store) likeCommitments(ctx context.Context, text string, limit int) ([]
 func scanCommitmentHits(rows *sql.Rows, limit int, terms []string) ([]rankedHit, error) {
 	var out []rankedHit
 	for rows.Next() {
-		var id, kind, title, body string
-		if err := rows.Scan(&id, &kind, &title, &body); err != nil {
+		var id, kind, title, body, scope, userID, sessionID string
+		if err := rows.Scan(&id, &kind, &title, &body, &scope, &userID, &sessionID); err != nil {
 			return nil, err
 		}
 		out = append(out, rankedHit{
 			hit: Hit{
 				Source: "commitment", ID: id, Kind: kind,
-				Title: title, Text: body,
+				Title: title, Text: body, Scope: scope, UserID: userID, SessionID: sessionID,
 			},
 			rank:      len(out),
 			relevance: matchFraction(terms, title+" "+body),

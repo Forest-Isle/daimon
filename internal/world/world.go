@@ -8,35 +8,43 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
 )
 
 type Commitment struct {
-	ID            string `json:"id,omitempty"`
-	Kind          string `json:"kind,omitempty"`
-	Title         string `json:"title,omitempty"`
-	Body          string `json:"body,omitempty"`
-	State         string `json:"state,omitempty"`
-	Horizon       string `json:"horizon,omitempty"`
-	SourceEpisode string `json:"source_episode,omitempty"`
-	DueAt         string `json:"due_at,omitempty"`
-	CreatedAt     string `json:"created_at,omitempty"`
-	UpdatedAt     string `json:"updated_at,omitempty"`
+	ID            string            `json:"id,omitempty"`
+	Kind          string            `json:"kind,omitempty"`
+	Title         string            `json:"title,omitempty"`
+	Body          string            `json:"body,omitempty"`
+	State         string            `json:"state,omitempty"`
+	Horizon       string            `json:"horizon,omitempty"`
+	SourceEpisode string            `json:"source_episode,omitempty"`
+	DueAt         string            `json:"due_at,omitempty"`
+	Scope         MemoryScope       `json:"scope,omitempty"`
+	UserID        string            `json:"user_id,omitempty"`
+	SessionID     string            `json:"session_id,omitempty"`
+	Sensitivity   MemorySensitivity `json:"sensitivity,omitempty"`
+	Revision      int               `json:"revision,omitempty"`
+	CreatedAt     string            `json:"created_at,omitempty"`
+	UpdatedAt     string            `json:"updated_at,omitempty"`
 }
 
 type JournalEntry struct {
-	ID         string `json:"id,omitempty"`
-	EpisodeID  string `json:"episode_id,omitempty"`
-	Kind       string `json:"kind,omitempty"`
-	Summary    string `json:"summary,omitempty"`
-	Detail     string `json:"detail,omitempty"`
-	OccurredAt string `json:"occurred_at,omitempty"`
-	RollupID   string `json:"rollup_id,omitempty"`
-	Scope      string `json:"scope,omitempty"`
-	UserID     string `json:"user_id,omitempty"`
-	SessionID  string `json:"session_id,omitempty"`
+	ID          string            `json:"id,omitempty"`
+	EpisodeID   string            `json:"episode_id,omitempty"`
+	Kind        string            `json:"kind,omitempty"`
+	Summary     string            `json:"summary,omitempty"`
+	Detail      string            `json:"detail,omitempty"`
+	OccurredAt  string            `json:"occurred_at,omitempty"`
+	RollupID    string            `json:"rollup_id,omitempty"`
+	Scope       string            `json:"scope,omitempty"`
+	UserID      string            `json:"user_id,omitempty"`
+	SessionID   string            `json:"session_id,omitempty"`
+	Sensitivity MemorySensitivity `json:"sensitivity,omitempty"`
+	ActorType   ActorType         `json:"actor_type,omitempty"`
 }
 
 // Mutation is one element of an episode Outcome's WorldWrites.
@@ -105,10 +113,15 @@ type OutcomeMeta struct {
 	// ParentEpisodeID is the parent episode id for a subagent episode; empty for top-level episodes.
 	ParentEpisodeID string
 	// ValueCreatedUSD is the episode's self-reported USD value; 0 means unreported.
-	ValueCreatedUSD float64
-	Scope           MemoryScope
-	UserID          string
-	SessionID       string
+	ValueCreatedUSD      float64
+	Scope                MemoryScope
+	UserID               string
+	SessionID            string
+	Actor                ActorType
+	EvidenceType         EvidenceType
+	EvidenceRef          string
+	ExplicitMemoryIntent bool
+	Sensitivity          MemorySensitivity
 }
 
 // ApplyOutcome applies world writes from an episode outcome, stamps episodeID,
@@ -143,6 +156,14 @@ func (s *Store) ApplyOutcome(ctx context.Context, episodeID string, muts []Mutat
 	if !claimed {
 		return nil // outcome already applied by the original run; do not re-apply mutations
 	}
+	scope, userID, sessionID := normalizedOutcomeOwner(meta)
+	if err := appendWorldChange(ctx, tx, WorldChange{
+		AggregateKind: "journal", AggregateID: "journal_outcome_" + episodeID,
+		Owner:      Owner{Scope: MemoryScope(scope), UserID: userID, SessionID: sessionID},
+		ChangeKind: "outcome_appended", Revision: 1, SourceEpisode: episodeID,
+	}); err != nil {
+		return err
+	}
 	if err := applyMutations(ctx, tx, episodeID, muts, meta); err != nil {
 		return err
 	}
@@ -158,14 +179,91 @@ func (s *Store) CreateCommitment(ctx context.Context, c Commitment) error {
 	if err := s.ensure(); err != nil {
 		return err
 	}
-	return createCommitment(ctx, s.db, c)
+	access := DataAccessFromContext(ctx, UseToolSearch)
+	if !access.AllOwners {
+		stampCommitmentOwner(&c, OutcomeMeta{UserID: access.Principal.UserID, SessionID: access.Principal.SessionID})
+	}
+	if c.ID == "" {
+		c.ID = "commitment_" + uuid.NewString()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin create commitment: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	if err := createCommitment(ctx, tx, c); err != nil {
+		return err
+	}
+	if err := appendWorldChange(ctx, tx, WorldChange{
+		AggregateKind: "commitment", AggregateID: c.ID,
+		Owner:      Owner{Scope: c.Scope, UserID: c.UserID, SessionID: c.SessionID},
+		ChangeKind: "created", Revision: c.Revision, SourceEpisode: c.SourceEpisode,
+	}); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit create commitment: %w", err)
+	}
+	committed = true
+	return nil
 }
 
 func (s *Store) UpdateCommitment(ctx context.Context, id string, set map[string]any) error {
+	return s.UpdateCommitmentCAS(ctx, id, 0, set)
+}
+
+func (s *Store) UpdateCommitmentCAS(ctx context.Context, id string, expectedRevision int, set map[string]any) error {
 	if err := s.ensure(); err != nil {
 		return err
 	}
-	return updateCommitment(ctx, s.db, id, set, "", false)
+	principal := PrincipalFromContext(ctx)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin update commitment: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	access := DataAccessFromContext(ctx, UseToolSearch)
+	if !access.AllOwners {
+		if err := commitmentVisibleToOwner(ctx, tx, id, OutcomeMeta{UserID: principal.UserID, SessionID: principal.SessionID}); err != nil {
+			return err
+		}
+	}
+	before, err := commitmentOwnerByID(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	if expectedRevision == 0 {
+		expectedRevision = before.Revision
+	}
+	if err := updateCommitment(ctx, tx, id, set, "", false, expectedRevision); err != nil {
+		return err
+	}
+	commitment, err := commitmentOwnerByID(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	if err := appendWorldChange(ctx, tx, WorldChange{
+		AggregateKind: "commitment", AggregateID: id,
+		Owner:      Owner{Scope: commitment.Scope, UserID: commitment.UserID, SessionID: commitment.SessionID},
+		ChangeKind: "updated", Revision: commitment.Revision,
+	}); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit update commitment: %w", err)
+	}
+	committed = true
+	return nil
 }
 
 func (s *Store) ListCommitments(ctx context.Context, states []string, dueBefore string) ([]Commitment, error) {
@@ -235,7 +333,43 @@ func (s *Store) AppendJournal(ctx context.Context, entry JournalEntry) error {
 	if err := s.ensure(); err != nil {
 		return err
 	}
-	return appendJournal(ctx, s.db, entry)
+	access := DataAccessFromContext(ctx, UseToolSearch)
+	if !access.AllOwners {
+		stampJournalOwner(&entry, OutcomeMeta{
+			UserID: access.Principal.UserID, SessionID: access.Principal.SessionID,
+			Sensitivity: entry.Sensitivity, Actor: entry.ActorType,
+		})
+	}
+	if entry.ID == "" {
+		entry.ID = "journal_" + uuid.NewString()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin append journal: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	if err := appendJournal(ctx, tx, entry); err != nil {
+		return err
+	}
+	if entry.Kind != "fact" {
+		if err := appendWorldChange(ctx, tx, WorldChange{
+			AggregateKind: "journal", AggregateID: entry.ID,
+			Owner:      Owner{Scope: MemoryScope(entry.Scope), UserID: entry.UserID, SessionID: entry.SessionID},
+			ChangeKind: "appended", Revision: 1, SourceEpisode: entry.EpisodeID,
+		}); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit append journal: %w", err)
+	}
+	committed = true
+	return nil
 }
 
 func (s *Store) ListJournal(ctx context.Context, sinceOccurredAt string, limit int) ([]JournalEntry, error) {
@@ -246,13 +380,19 @@ func (s *Store) ListJournal(ctx context.Context, sinceOccurredAt string, limit i
 		limit = 20
 	}
 	query := `
-		SELECT id, episode_id, kind, summary, detail, occurred_at, rollup_id, scope, user_id, session_id
+		SELECT id, episode_id, kind, summary, detail, occurred_at, rollup_id,
+		       scope, user_id, session_id, sensitivity, actor_type
 		FROM journal`
+	var where []string
 	var args []any
 	if sinceOccurredAt != "" {
-		query += ` WHERE occurred_at >= ?`
+		where = append(where, "occurred_at >= ?")
 		args = append(args, sinceOccurredAt)
 	}
+	policySQL, policyArgs := journalReadPolicy(ctx, "")
+	where = append(where, policySQL)
+	args = append(args, policyArgs...)
+	query += ` WHERE ` + strings.Join(where, " AND ")
 	query += ` ORDER BY occurred_at DESC, id DESC LIMIT ?`
 	args = append(args, limit)
 
@@ -291,10 +431,11 @@ func (s *Store) ListOutcomes(ctx context.Context, limit int) ([]JournalEntry, er
 		limit = 200
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, episode_id, kind, summary, detail, occurred_at, rollup_id, scope, user_id, session_id
+		SELECT id, episode_id, kind, summary, detail, occurred_at, rollup_id,
+		       scope, user_id, session_id, sensitivity, actor_type
 		FROM journal
-		WHERE kind = 'outcome'
-		ORDER BY occurred_at DESC, id DESC LIMIT ?`, limit)
+		WHERE kind = 'outcome' AND `+mustJournalReadPolicy(ctx, "")+`
+		ORDER BY occurred_at DESC, id DESC LIMIT ?`, append(journalReadPolicyArgs(ctx, ""), limit)...)
 	if err != nil {
 		return nil, fmt.Errorf("list outcomes: %w", err)
 	}
@@ -333,13 +474,14 @@ func (s *Store) ListDistillCandidatesWithoutDraft(ctx context.Context, limit int
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT c.id, c.episode_id, c.kind, c.summary, c.detail, c.occurred_at, c.rollup_id,
-		       c.scope, c.user_id, c.session_id
+		       c.scope, c.user_id, c.session_id, c.sensitivity, c.actor_type
 		FROM journal c
 		WHERE c.kind = 'decision'
 		  AND c.summary LIKE 'distill candidate: %'
+		  AND `+mustJournalReadPolicy(ctx, "c.")+`
 		  AND NOT EXISTS (SELECT 1 FROM journal m WHERE m.id = 'distill_draft_' || c.id)
 		ORDER BY c.occurred_at ASC, c.id ASC
-		LIMIT ?`, limit)
+		LIMIT ?`, append(journalReadPolicyArgs(ctx, "c."), limit)...)
 	if err != nil {
 		return nil, fmt.Errorf("list distill candidates: %w", err)
 	}
@@ -378,13 +520,14 @@ func (s *Store) UnrolledBeyond(ctx context.Context, keepRecent, limit int) ([]Jo
 	rows, err := s.db.QueryContext(ctx, `
 		WITH ranked AS (
 			SELECT id, episode_id, kind, summary, detail, occurred_at, rollup_id,
-			       scope, user_id, session_id,
+			       scope, user_id, session_id, sensitivity, actor_type,
 			       ROW_NUMBER() OVER (
 			           PARTITION BY scope, user_id, session_id
 			           ORDER BY occurred_at DESC, id DESC
 			       ) AS owner_rank
 			FROM journal
 			WHERE rollup_id = '' AND kind NOT IN ('fact', 'rollup')
+			  AND `+mustJournalReadPolicy(ctx, "")+`
 		), eligible AS (
 			SELECT * FROM ranked WHERE owner_rank > ?
 		), selected_owner AS (
@@ -395,11 +538,11 @@ func (s *Store) UnrolledBeyond(ctx context.Context, keepRecent, limit int) ([]Jo
 			LIMIT 1
 		)
 		SELECT e.id, e.episode_id, e.kind, e.summary, e.detail, e.occurred_at,
-		       e.rollup_id, e.scope, e.user_id, e.session_id
+		       e.rollup_id, e.scope, e.user_id, e.session_id, e.sensitivity, e.actor_type
 		FROM eligible e
 		JOIN selected_owner o USING (scope, user_id, session_id)
 		ORDER BY e.occurred_at ASC, e.id ASC
-		LIMIT ?`, keepRecent, limit)
+		LIMIT ?`, append(journalReadPolicyArgs(ctx, ""), keepRecent, limit)...)
 	if err != nil {
 		return nil, fmt.Errorf("list unrolled journal: %w", err)
 	}
@@ -454,6 +597,7 @@ func (s *Store) Rollup(ctx context.Context, summary string, foldedIDs []string) 
 	if err := appendJournal(ctx, tx, JournalEntry{
 		ID: rollupID, Kind: "rollup", Summary: "Journal rollup", Detail: summary,
 		Scope: string(owner.Scope), UserID: owner.UserID, SessionID: owner.SessionID,
+		Sensitivity: owner.Sensitivity, ActorType: ActorSleep,
 	}); err != nil {
 		return "", err
 	}
@@ -478,6 +622,12 @@ func (s *Store) Rollup(ctx context.Context, summary string, foldedIDs []string) 
 	}
 	if int(affected) != len(foldedIDs) {
 		return "", fmt.Errorf("rollup eligibility changed: tagged %d of %d entries", affected, len(foldedIDs))
+	}
+	if err := appendWorldChange(ctx, tx, WorldChange{
+		AggregateKind: "journal", AggregateID: rollupID, Owner: ownerFromMemory(owner),
+		ChangeKind: "rollup_created", Revision: 1,
+	}); err != nil {
+		return "", err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -541,6 +691,8 @@ func (s *Store) ensure() error {
 }
 
 func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts []Mutation, owner OutcomeMeta) error {
+	implicitMemoryWrites := 0
+	const implicitMemoryWriteLimit = 3
 	for ordinal, mut := range muts {
 		switch mut.Op {
 		case "commitment.create":
@@ -549,7 +701,18 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 				return fmt.Errorf("decode commitment.create: %w", err)
 			}
 			c.SourceEpisode = episodeID
+			stampCommitmentOwner(&c, owner)
+			if c.ID == "" {
+				c.ID = "commitment_" + uuid.NewString()
+			}
 			if err := createCommitment(ctx, exec, c); err != nil {
+				return err
+			}
+			if err := appendWorldChange(ctx, exec, WorldChange{
+				AggregateKind: "commitment", AggregateID: c.ID,
+				Owner:      Owner{Scope: c.Scope, UserID: c.UserID, SessionID: c.SessionID},
+				ChangeKind: "created", Revision: 1, SourceEpisode: episodeID,
+			}); err != nil {
 				return err
 			}
 		case "commitment.update":
@@ -563,7 +726,32 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 			}
 			delete(set, "id")
 			delete(set, "ID")
-			if err := updateCommitment(ctx, exec, id, set, episodeID, true); err != nil {
+			if err := commitmentVisibleToOwner(ctx, exec, id, owner); err != nil {
+				return err
+			}
+			expectedRevision := intFromUpdate(set, "expected_revision", "expectedRevision", "ExpectedRevision")
+			delete(set, "expected_revision")
+			delete(set, "expectedRevision")
+			delete(set, "ExpectedRevision")
+			if expectedRevision == 0 {
+				current, err := commitmentOwnerByID(ctx, exec, id)
+				if err != nil {
+					return err
+				}
+				expectedRevision = current.Revision
+			}
+			if err := updateCommitment(ctx, exec, id, set, episodeID, true, expectedRevision); err != nil {
+				return err
+			}
+			commitment, err := commitmentOwnerByID(ctx, exec, id)
+			if err != nil {
+				return err
+			}
+			if err := appendWorldChange(ctx, exec, WorldChange{
+				AggregateKind: "commitment", AggregateID: id,
+				Owner:      Owner{Scope: commitment.Scope, UserID: commitment.UserID, SessionID: commitment.SessionID},
+				ChangeKind: "updated", Revision: commitment.Revision, SourceEpisode: episodeID,
+			}); err != nil {
 				return err
 			}
 		case "journal.append":
@@ -573,7 +761,17 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 			}
 			entry.EpisodeID = episodeID
 			stampJournalOwner(&entry, owner)
+			if entry.ID == "" {
+				entry.ID = "journal_" + uuid.NewString()
+			}
 			if err := appendJournal(ctx, exec, entry); err != nil {
+				return err
+			}
+			if err := appendWorldChange(ctx, exec, WorldChange{
+				AggregateKind: "journal", AggregateID: entry.ID,
+				Owner:      Owner{Scope: MemoryScope(entry.Scope), UserID: entry.UserID, SessionID: entry.SessionID},
+				ChangeKind: "appended", Revision: 1, SourceEpisode: episodeID,
+			}); err != nil {
 				return err
 			}
 		case "memory.remember":
@@ -588,8 +786,16 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 				record.Source = "episode"
 			}
 			stampMemoryOwner(&record, owner)
-			if _, _, err := rememberMemory(ctx, exec, record); err != nil {
+			write := MemoryWriteContext{
+				Actor: owner.Actor, EvidenceType: owner.EvidenceType, EvidenceRef: owner.EvidenceRef,
+				ExplicitUserIntent: owner.ExplicitMemoryIntent, SourceEpisode: episodeID,
+				ImplicitWrites: implicitMemoryWrites, ImplicitWriteLimit: implicitMemoryWriteLimit,
+			}
+			if _, err := applyMemoryWrite(ctx, exec, record, write); err != nil {
 				return err
+			}
+			if write.Actor == ActorModel && !write.ExplicitUserIntent {
+				implicitMemoryWrites++
 			}
 		case "memory.supersede":
 			var replacement MemoryRecord
@@ -606,7 +812,76 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 			if err := memoryVisibleToOwner(ctx, exec, oldID, owner); err != nil {
 				return err
 			}
-			if _, _, err := supersedeMemory(ctx, exec, oldID, replacement); err != nil {
+			write := MemoryWriteContext{
+				Actor: owner.Actor, EvidenceType: owner.EvidenceType, EvidenceRef: owner.EvidenceRef,
+				ExplicitUserIntent: owner.ExplicitMemoryIntent, SourceEpisode: episodeID,
+				ImplicitWrites: implicitMemoryWrites, ImplicitWriteLimit: implicitMemoryWriteLimit,
+			}
+			replacement.SupersedesID = oldID
+			policy := EvaluateMemoryWrite(replacement, write)
+			if policy.Decision != WriteRemember {
+				if _, err := applyMemoryWrite(ctx, exec, policy.Record, write); err != nil {
+					return err
+				}
+				if write.Actor == ActorModel && !write.ExplicitUserIntent {
+					implicitMemoryWrites++
+				}
+				continue
+			}
+			if write.Actor == ActorModel && !write.ExplicitUserIntent {
+				implicitMemoryWrites++
+			}
+			oldRecord, err := memoryOwnerByID(ctx, exec, oldID)
+			if err != nil {
+				return err
+			}
+			newID, _, err := supersedeMemoryAtRevision(ctx, exec, oldID, oldRecord.Revision, policy.Record)
+			if err != nil {
+				return err
+			}
+			newRecord, err := memoryOwnerByID(ctx, exec, newID)
+			if err != nil {
+				return err
+			}
+			oldRecord, err = memoryOwnerByID(ctx, exec, oldID)
+			if err != nil {
+				return err
+			}
+			oldRevision, newRevision := oldRecord.Revision, newRecord.Revision
+			if err := appendMemoryEvidence(ctx, exec, MemoryEvidence{
+				MemoryID: newID, EvidenceType: policy.WriteContext.EvidenceType,
+				EvidenceRef: policy.WriteContext.EvidenceRef, Actor: policy.WriteContext.Actor,
+				SourceEpisode: episodeID, Confidence: newRecord.Confidence,
+				PayloadHash: memoryContentHash(newRecord.Title, newRecord.Content),
+			}); err != nil {
+				return err
+			}
+			if err := appendMemoryDecision(ctx, exec, newID, "", WriteRemember,
+				[]string{"explicit_supersede"}, policy.WriteContext); err != nil {
+				return err
+			}
+			if err := appendMemoryRelation(ctx, exec, MemoryRelation{
+				LeftMemoryID: newID, RightMemoryID: oldID, RelationType: RelationSupersedes,
+				DecisionState: "accepted", Confidence: 1, Reason: "explicit memory supersede",
+				LeftRevision: newRevision, RightRevision: oldRevision,
+			}); err != nil {
+				return err
+			}
+			for _, change := range []WorldChange{
+				{AggregateKind: "memory", AggregateID: oldID, Owner: ownerFromMemory(oldRecord), ChangeKind: "superseded", Revision: oldRevision, SourceEpisode: episodeID},
+				{AggregateKind: "memory", AggregateID: newID, Owner: ownerFromMemory(newRecord), ChangeKind: "replacement_created", Revision: newRevision, SourceEpisode: episodeID},
+			} {
+				if err := appendWorldChange(ctx, exec, change); err != nil {
+					return err
+				}
+			}
+			if err := appendJournal(ctx, exec, JournalEntry{
+				EpisodeID: episodeID, Kind: "correction",
+				Summary: fmt.Sprintf("Memory %s superseded by %s", oldID, newID),
+				Scope:   string(oldRecord.Scope), UserID: oldRecord.UserID, SessionID: oldRecord.SessionID,
+				Sensitivity: stricterMemorySensitivity(oldRecord.Sensitivity, newRecord.Sensitivity),
+				ActorType:   policy.WriteContext.Actor,
+			}); err != nil {
 				return err
 			}
 		case "memory.forget":
@@ -617,10 +892,22 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 			if err := forgetMemory(ctx, exec, id, MemoryForgotten); err != nil {
 				return err
 			}
+			forgotten, err := memoryOwnerByID(ctx, exec, id)
+			if err != nil {
+				return err
+			}
+			if err := appendWorldChange(ctx, exec, WorldChange{
+				AggregateKind: "memory", AggregateID: id, Owner: ownerFromMemory(forgotten),
+				ChangeKind: "forgotten", Revision: forgotten.Revision, SourceEpisode: episodeID,
+			}); err != nil {
+				return err
+			}
 			correction := JournalEntry{
-				EpisodeID: episodeID,
-				Kind:      "correction",
-				Summary:   "Memory forgotten: " + id,
+				EpisodeID:   episodeID,
+				Kind:        "correction",
+				Summary:     "Memory forgotten: " + id,
+				Sensitivity: forgotten.Sensitivity,
+				ActorType:   owner.Actor,
 			}
 			stampJournalOwner(&correction, owner)
 			if err := appendJournal(ctx, exec, correction); err != nil {
@@ -641,6 +928,28 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 				SourceEpisode: episodeID,
 			}
 			stampMemoryOwner(&record, owner)
+			write := MemoryWriteContext{
+				Actor: owner.Actor, EvidenceType: owner.EvidenceType, EvidenceRef: owner.EvidenceRef,
+				ExplicitUserIntent: owner.ExplicitMemoryIntent, SourceEpisode: episodeID,
+				ImplicitWrites: implicitMemoryWrites, ImplicitWriteLimit: implicitMemoryWriteLimit,
+			}
+			policy := EvaluateMemoryWrite(record, write)
+			if policy.Decision != WriteRemember {
+				if _, err := applyMemoryWrite(ctx, exec, record, write); err != nil {
+					return err
+				}
+				if write.Actor == ActorModel && !write.ExplicitUserIntent {
+					implicitMemoryWrites++
+				}
+				continue
+			}
+			if write.Actor == ActorModel && !write.ExplicitUserIntent {
+				implicitMemoryWrites++
+			}
+			record, err := NormalizeMemoryRecord(policy.Record)
+			if err != nil {
+				return err
+			}
 			if entry.ID != "" {
 				var auditRows int
 				if err := queryRowContext(ctx, exec, `SELECT COUNT(1) FROM journal WHERE id = ?`, entry.ID).Scan(&auditRows); err != nil {
@@ -651,6 +960,28 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 				}
 			}
 			if err := upsertMemoryByID(ctx, exec, record); err != nil {
+				return err
+			}
+			stored, err := memoryOwnerByID(ctx, exec, record.ID)
+			if err != nil {
+				return err
+			}
+			if err := appendMemoryEvidence(ctx, exec, MemoryEvidence{
+				MemoryID: stored.ID, EvidenceType: policy.WriteContext.EvidenceType,
+				EvidenceRef: policy.WriteContext.EvidenceRef, Actor: policy.WriteContext.Actor,
+				SourceEpisode: episodeID, Confidence: stored.Confidence,
+				PayloadHash: memoryContentHash(stored.Title, stored.Content),
+			}); err != nil {
+				return err
+			}
+			if err := appendMemoryDecision(ctx, exec, stored.ID, "", WriteRemember,
+				[]string{"fact_compat"}, policy.WriteContext); err != nil {
+				return err
+			}
+			if err := appendWorldChange(ctx, exec, WorldChange{
+				AggregateKind: "memory", AggregateID: stored.ID, Owner: ownerFromMemory(stored),
+				ChangeKind: "fact_compat_upserted", Revision: stored.Revision, SourceEpisode: episodeID,
+			}); err != nil {
 				return err
 			}
 		case "fact.delete":
@@ -666,7 +997,14 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 				if err := memoryVisibleToOwner(ctx, exec, id, owner); err != nil {
 					return err
 				}
-				if err := forgetMemory(ctx, exec, id, MemoryForgotten); err != nil {
+				forgotten, err := forgetMemoryAtRevision(ctx, exec, id, MemoryForgotten, 0)
+				if err != nil {
+					return err
+				}
+				if err := appendWorldChange(ctx, exec, WorldChange{
+					AggregateKind: "memory", AggregateID: id, Owner: ownerFromMemory(forgotten),
+					ChangeKind: "fact_compat_forgotten", Revision: forgotten.Revision, SourceEpisode: episodeID,
+				}); err != nil {
 					return err
 				}
 			}
@@ -683,6 +1021,16 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 
 func stampMemoryOwner(record *MemoryRecord, owner OutcomeMeta) {
 	if record == nil {
+		return
+	}
+	if owner.UserID != "" && owner.Actor != ActorAdmin && owner.Actor != ActorSystem {
+		if record.Scope == MemoryScopeSession && owner.SessionID != "" {
+			record.Scope = MemoryScopeSession
+			record.UserID, record.SessionID = owner.UserID, owner.SessionID
+		} else {
+			record.Scope = MemoryScopeUser
+			record.UserID, record.SessionID = owner.UserID, ""
+		}
 		return
 	}
 	if record.Scope == "" {
@@ -712,7 +1060,15 @@ func stampJournalOwner(entry *JournalEntry, owner OutcomeMeta) {
 	if entry == nil {
 		return
 	}
-	if entry.Scope == "" {
+	if owner.UserID != "" && owner.Actor != ActorAdmin && owner.Actor != ActorSystem {
+		if MemoryScope(entry.Scope) == MemoryScopeSession && owner.SessionID != "" {
+			entry.Scope = string(MemoryScopeSession)
+			entry.UserID, entry.SessionID = owner.UserID, owner.SessionID
+		} else {
+			entry.Scope = string(MemoryScopeUser)
+			entry.UserID, entry.SessionID = owner.UserID, ""
+		}
+	} else if entry.Scope == "" {
 		if owner.Scope != "" {
 			entry.Scope = string(owner.Scope)
 		} else if owner.UserID != "" {
@@ -732,6 +1088,55 @@ func stampJournalOwner(entry *JournalEntry, owner OutcomeMeta) {
 		entry.UserID = ""
 		entry.SessionID = ""
 	}
+	if entry.Sensitivity == "" {
+		entry.Sensitivity = owner.Sensitivity
+		if entry.Sensitivity == "" {
+			entry.Sensitivity = MemoryPublic
+		}
+	}
+	if entry.ActorType == "" {
+		entry.ActorType = owner.Actor
+	}
+}
+
+func stampCommitmentOwner(commitment *Commitment, owner OutcomeMeta) {
+	if commitment == nil {
+		return
+	}
+	if owner.UserID != "" && owner.Actor != ActorAdmin && owner.Actor != ActorSystem {
+		if commitment.Scope == MemoryScopeSession && owner.SessionID != "" {
+			commitment.Scope = MemoryScopeSession
+			commitment.UserID, commitment.SessionID = owner.UserID, owner.SessionID
+		} else {
+			commitment.Scope = MemoryScopeUser
+			commitment.UserID, commitment.SessionID = owner.UserID, ""
+		}
+	} else if commitment.Scope == "" {
+		if owner.Scope != "" {
+			commitment.Scope = owner.Scope
+		} else if owner.UserID != "" {
+			commitment.Scope = MemoryScopeUser
+		} else {
+			commitment.Scope = MemoryScopeGlobal
+		}
+	}
+	switch commitment.Scope {
+	case MemoryScopeSession:
+		commitment.UserID, commitment.SessionID = owner.UserID, owner.SessionID
+	case MemoryScopeUser:
+		commitment.UserID, commitment.SessionID = owner.UserID, ""
+	case MemoryScopeGlobal:
+		commitment.UserID, commitment.SessionID = "", ""
+	}
+	if commitment.Sensitivity == "" {
+		commitment.Sensitivity = owner.Sensitivity
+		if commitment.Sensitivity == "" {
+			commitment.Sensitivity = MemoryPublic
+		}
+	}
+	if commitment.Revision <= 0 {
+		commitment.Revision = 1
+	}
 }
 
 func createCommitment(ctx context.Context, exec sqlExecer, c Commitment) error {
@@ -741,18 +1146,31 @@ func createCommitment(ctx context.Context, exec sqlExecer, c Commitment) error {
 	if c.State == "" {
 		c.State = "active"
 	}
-	_, err := exec.ExecContext(ctx, `
+	owner, err := (Owner{Scope: c.Scope, UserID: c.UserID, SessionID: c.SessionID}).Normalize()
+	if err != nil {
+		return fmt.Errorf("normalize commitment owner: %w", err)
+	}
+	c.Scope, c.UserID, c.SessionID = owner.Scope, owner.UserID, owner.SessionID
+	if c.Sensitivity == "" {
+		c.Sensitivity = MemoryPublic
+	}
+	if c.Revision <= 0 {
+		c.Revision = 1
+	}
+	_, err = exec.ExecContext(ctx, `
 		INSERT INTO commitments
-			(id, kind, title, body, state, due_at, horizon, source_episode)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		c.ID, c.Kind, c.Title, c.Body, c.State, nullableDue(c.DueAt), c.Horizon, c.SourceEpisode)
+			(id, kind, title, body, state, due_at, horizon, source_episode,
+			 scope, user_id, session_id, sensitivity, revision)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.ID, c.Kind, c.Title, c.Body, c.State, nullableDue(c.DueAt), c.Horizon, c.SourceEpisode,
+		c.Scope, c.UserID, c.SessionID, c.Sensitivity, c.Revision)
 	if err != nil {
 		return fmt.Errorf("create commitment: %w", err)
 	}
 	return nil
 }
 
-func updateCommitment(ctx context.Context, exec sqlExecer, id string, set map[string]any, sourceEpisode string, stampSource bool) error {
+func updateCommitment(ctx context.Context, exec sqlExecer, id string, set map[string]any, sourceEpisode string, stampSource bool, expectedRevision int) error {
 	if strings.TrimSpace(id) == "" {
 		return fmt.Errorf("commitment id is required")
 	}
@@ -782,15 +1200,22 @@ func updateCommitment(ctx context.Context, exec sqlExecer, id string, set map[st
 		sets = append(sets, column+" = ?")
 		args = append(args, value)
 	}
-	sets = append(sets, "updated_at = CURRENT_TIMESTAMP")
+	sets = append(sets, "revision = revision + 1", "updated_at = CURRENT_TIMESTAMP")
 	args = append(args, id)
 
 	query := `UPDATE commitments SET ` + strings.Join(sets, ", ") + ` WHERE id = ?`
+	if expectedRevision > 0 {
+		query += ` AND revision = ?`
+		args = append(args, expectedRevision)
+	}
 	result, err := exec.ExecContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("update commitment: %w", err)
 	}
 	if rows, err := result.RowsAffected(); err == nil && rows == 0 {
+		if expectedRevision > 0 {
+			return fmt.Errorf("commitment %q changed since revision %d", id, expectedRevision)
+		}
 		return fmt.Errorf("commitment %q not found", id)
 	}
 	return nil
@@ -824,10 +1249,11 @@ func claimOutcomeJournal(ctx context.Context, exec sqlExecer, episodeID string, 
 	res, err := exec.ExecContext(ctx, `
 			INSERT OR IGNORE INTO journal
 				(id, episode_id, kind, summary, detail, parent_episode_id, value_created_usd,
-				 scope, user_id, session_id)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				 scope, user_id, session_id, sensitivity, actor_type)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		"journal_outcome_"+episodeID, episodeID, "outcome", summary, detail,
-		meta.ParentEpisodeID, meta.ValueCreatedUSD, scope, userID, sessionID)
+		meta.ParentEpisodeID, meta.ValueCreatedUSD, scope, userID, sessionID,
+		defaultSensitivity(meta.Sensitivity), meta.Actor)
 	if err != nil {
 		return false, fmt.Errorf("append outcome journal: %w", err)
 	}
@@ -858,13 +1284,22 @@ func appendJournal(ctx context.Context, exec sqlExecer, entry JournalEntry) erro
 		if strings.TrimSpace(content) == "" {
 			content = entry.Summary
 		}
-		return upsertMemoryByID(ctx, exec, MemoryRecord{
+		write := MemoryWriteContext{
+			Actor: entry.ActorType, EvidenceType: EvidenceSystemDerived,
+			EvidenceRef: entry.ID, SourceEpisode: entry.EpisodeID,
+		}
+		if write.Actor == ActorUnknown {
+			write.Actor = ActorSystem
+		}
+		_, err := applyMemoryWrite(ctx, exec, MemoryRecord{
 			ID: entry.ID, Kind: MemorySemantic, Scope: MemoryScope(defaultJournalScope(entry.Scope)),
 			UserID: entry.UserID, SessionID: entry.SessionID,
 			Title: entry.Summary, Content: content, Source: "fact_compat",
 			SourceEpisode: entry.EpisodeID, ValidFrom: entry.OccurredAt,
 			CreatedAt: entry.OccurredAt, UpdatedAt: entry.OccurredAt,
-		})
+			Sensitivity: entry.Sensitivity, ActorType: write.Actor,
+		}, write)
+		return err
 	}
 	if entry.ID == "" {
 		entry.ID = "journal_" + uuid.NewString()
@@ -872,10 +1307,12 @@ func appendJournal(ctx context.Context, exec sqlExecer, entry JournalEntry) erro
 	if entry.OccurredAt == "" {
 		_, err := exec.ExecContext(ctx, `
 				INSERT INTO journal
-					(id, episode_id, kind, summary, detail, rollup_id, scope, user_id, session_id)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					(id, episode_id, kind, summary, detail, rollup_id, scope, user_id, session_id,
+					 sensitivity, actor_type)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			entry.ID, entry.EpisodeID, entry.Kind, entry.Summary, entry.Detail,
-			entry.RollupID, entry.Scope, entry.UserID, entry.SessionID)
+			entry.RollupID, entry.Scope, entry.UserID, entry.SessionID,
+			defaultSensitivity(entry.Sensitivity), entry.ActorType)
 		if err != nil {
 			return fmt.Errorf("append journal: %w", err)
 		}
@@ -883,14 +1320,23 @@ func appendJournal(ctx context.Context, exec sqlExecer, entry JournalEntry) erro
 	}
 	_, err := exec.ExecContext(ctx, `
 			INSERT INTO journal
-				(id, episode_id, kind, summary, detail, occurred_at, rollup_id, scope, user_id, session_id)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				(id, episode_id, kind, summary, detail, occurred_at, rollup_id, scope, user_id, session_id,
+				 sensitivity, actor_type)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		entry.ID, entry.EpisodeID, entry.Kind, entry.Summary, entry.Detail,
-		entry.OccurredAt, entry.RollupID, entry.Scope, entry.UserID, entry.SessionID)
+		entry.OccurredAt, entry.RollupID, entry.Scope, entry.UserID, entry.SessionID,
+		defaultSensitivity(entry.Sensitivity), entry.ActorType)
 	if err != nil {
 		return fmt.Errorf("append journal: %w", err)
 	}
 	return nil
+}
+
+func defaultSensitivity(value MemorySensitivity) MemorySensitivity {
+	if value == "" {
+		return MemoryPublic
+	}
+	return value
 }
 
 func outcomeScope(meta OutcomeMeta) string {
@@ -922,13 +1368,59 @@ func defaultJournalScope(scope string) string {
 	return scope
 }
 
+func journalReadPolicy(ctx context.Context, prefix string) (string, []any) {
+	access := DataAccessFromContext(ctx, UseToolSearch)
+	var clauses []string
+	var args []any
+	if !access.AllOwners {
+		visibility, visibilityArgs := worldMemoryVisibility(nil,
+			access.Principal.SessionID, access.Principal.UserID, prefix)
+		clauses = append(clauses, visibility)
+		args = append(args, visibilityArgs...)
+	}
+	col := func(name string) string { return prefix + name }
+	if !(DataHandlingPolicy{}).Allows(MemorySecret, access.Use, access.Principal, access.IncludeSecret) {
+		clauses = append(clauses, col("sensitivity")+" != 'secret'")
+	}
+	if !access.Principal.Authenticated() && !access.AllOwners {
+		clauses = append(clauses, col("sensitivity")+" != 'private'")
+	}
+	if len(clauses) == 0 {
+		return "1=1", nil
+	}
+	return strings.Join(clauses, " AND "), args
+}
+
+func mustJournalReadPolicy(ctx context.Context, prefix string) string {
+	clause, _ := journalReadPolicy(ctx, prefix)
+	return clause
+}
+
+func journalReadPolicyArgs(ctx context.Context, prefix string) []any {
+	_, args := journalReadPolicy(ctx, prefix)
+	return args
+}
+
 func (s *Store) listCommitments(ctx context.Context, states []string, dueBefore string, limit int) ([]Commitment, error) {
 	query := `
 		SELECT id, kind, title, body, state, horizon, source_episode,
-		       COALESCE(due_at, ''), created_at, updated_at
+		       COALESCE(due_at, ''), scope, user_id, session_id, sensitivity,
+		       revision, created_at, updated_at
 		FROM commitments`
 	var where []string
 	var args []any
+	access := DataAccessFromContext(ctx, UseToolSearch)
+	if !access.AllOwners {
+		visibility, visibilityArgs := worldMemoryVisibility(nil, access.Principal.SessionID, access.Principal.UserID, "")
+		where = append(where, visibility)
+		args = append(args, visibilityArgs...)
+	}
+	if !(DataHandlingPolicy{}).Allows(MemorySecret, access.Use, access.Principal, access.IncludeSecret) {
+		where = append(where, "sensitivity != 'secret'")
+	}
+	if !access.Principal.Authenticated() && !access.AllOwners {
+		where = append(where, "sensitivity != 'private'")
+	}
 	if len(states) > 0 {
 		where = append(where, "state IN ("+placeholders(len(states))+")")
 		for _, state := range states {
@@ -979,10 +1471,41 @@ func scanCommitment(row rowScanner) (Commitment, error) {
 		&c.Horizon,
 		&c.SourceEpisode,
 		&c.DueAt,
+		&c.Scope,
+		&c.UserID,
+		&c.SessionID,
+		&c.Sensitivity,
+		&c.Revision,
 		&c.CreatedAt,
 		&c.UpdatedAt,
 	)
 	return c, err
+}
+
+func commitmentVisibleToOwner(ctx context.Context, exec sqlExecer, id string, owner OutcomeMeta) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("commitment id is required")
+	}
+	visibility, args := worldMemoryVisibility(nil, owner.SessionID, owner.UserID, "")
+	args = append([]any{id}, args...)
+	var count int
+	if err := queryRowContext(ctx, exec,
+		`SELECT COUNT(1) FROM commitments WHERE id = ? AND `+visibility, args...).Scan(&count); err != nil {
+		return fmt.Errorf("check commitment %q visibility: %w", id, err)
+	}
+	if count == 0 {
+		return fmt.Errorf("commitment %q not found in current owner scope", id)
+	}
+	return nil
+}
+
+func commitmentOwnerByID(ctx context.Context, exec sqlExecer, id string) (Commitment, error) {
+	return scanCommitment(queryRowContext(ctx, exec, `
+		SELECT id, kind, title, body, state, horizon, source_episode,
+		       COALESCE(due_at, ''), scope, user_id, session_id, sensitivity,
+		       revision, created_at, updated_at
+		FROM commitments WHERE id = ?`, strings.TrimSpace(id)))
 }
 
 func scanJournalEntry(row rowScanner) (JournalEntry, error) {
@@ -998,6 +1521,8 @@ func scanJournalEntry(row rowScanner) (JournalEntry, error) {
 		&entry.Scope,
 		&entry.UserID,
 		&entry.SessionID,
+		&entry.Sensitivity,
+		&entry.ActorType,
 	)
 	return entry, err
 }
@@ -1008,7 +1533,7 @@ func rollupOwner(ctx context.Context, tx *sql.Tx, ids []string) (MemoryRecord, e
 		args[i] = id
 	}
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, scope, user_id, session_id, kind, rollup_id
+		SELECT id, scope, user_id, session_id, kind, rollup_id, sensitivity
 		FROM journal WHERE id IN (`+placeholders(len(ids))+`)`, args...)
 	if err != nil {
 		return MemoryRecord{}, fmt.Errorf("read rollup entries: %w", err)
@@ -1018,15 +1543,19 @@ func rollupOwner(ctx context.Context, tx *sql.Tx, ids []string) (MemoryRecord, e
 	count := 0
 	for rows.Next() {
 		var id, scope, userID, sessionID, kind, rollupID string
-		if err := rows.Scan(&id, &scope, &userID, &sessionID, &kind, &rollupID); err != nil {
+		var sensitivity MemorySensitivity
+		if err := rows.Scan(&id, &scope, &userID, &sessionID, &kind, &rollupID, &sensitivity); err != nil {
 			return MemoryRecord{}, fmt.Errorf("scan rollup entry: %w", err)
 		}
 		if kind == "fact" || kind == "rollup" || rollupID != "" {
 			return MemoryRecord{}, fmt.Errorf("journal entry %q is not rollup-eligible", id)
 		}
-		candidate := MemoryRecord{Scope: MemoryScope(scope), UserID: userID, SessionID: sessionID}
+		candidate := MemoryRecord{Scope: MemoryScope(scope), UserID: userID, SessionID: sessionID, Sensitivity: sensitivity}
 		if count > 0 && !sameMemoryOwner(owner, candidate) {
 			return MemoryRecord{}, fmt.Errorf("cannot roll up journal entries across owner scopes")
+		}
+		if count > 0 {
+			candidate.Sensitivity = stricterMemorySensitivity(owner.Sensitivity, candidate.Sensitivity)
 		}
 		owner = candidate
 		count++
@@ -1065,6 +1594,30 @@ func stringFromUpdate(set map[string]any, keys ...string) string {
 		}
 	}
 	return ""
+}
+
+func intFromUpdate(set map[string]any, keys ...string) int {
+	for _, key := range keys {
+		value, ok := set[key]
+		if !ok {
+			continue
+		}
+		switch typed := value.(type) {
+		case int:
+			return typed
+		case int64:
+			return int(typed)
+		case float64:
+			return int(typed)
+		case json.Number:
+			parsed, _ := strconv.Atoi(string(typed))
+			return parsed
+		case string:
+			parsed, _ := strconv.Atoi(strings.TrimSpace(typed))
+			return parsed
+		}
+	}
+	return 0
 }
 
 func commitmentUpdateColumn(key string) (string, bool) {

@@ -53,9 +53,10 @@ func (s *Store) ListJournalPartition(ctx context.Context, partition MemoryPartit
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, episode_id, kind, summary, detail, occurred_at, rollup_id,
-		       scope, user_id, session_id
+		       scope, user_id, session_id, sensitivity, actor_type
 		FROM journal
 		WHERE scope = ? AND user_id = ? AND session_id = ?
+		  AND sensitivity != 'secret'
 		ORDER BY occurred_at DESC, id DESC LIMIT ?`,
 		partition.Scope, partition.UserID, partition.SessionID, limit)
 	if err != nil {
