@@ -38,6 +38,19 @@ func InitMemorySystem(
 		slog.Error("memory: canonical World store unavailable")
 		return ms
 	}
+	keyPath := filepath.Join(appdir.BaseDir(), "world", "memory.key")
+	provider, keyErr := world.OpenFileSecretKeyProvider(keyPath)
+	if keyErr != nil {
+		slog.Error("memory: secret key unavailable; secret operations will fail closed", "path", keyPath, "err", keyErr)
+	} else if report, configureErr := store.ConfigureSecretStorage(ctx, provider); configureErr != nil {
+		slog.Error("memory: secret storage configuration failed", "err", configureErr)
+	} else if report.MemoriesEncrypted+report.CandidatesEncrypted+report.JournalsEncrypted+
+		report.CommitmentsEncrypted > 0 {
+		slog.Info("memory: encrypted legacy secret rows", "memories", report.MemoriesEncrypted,
+			"candidates", report.CandidatesEncrypted, "journals", report.JournalsEncrypted,
+			"commitments", report.CommitmentsEncrypted,
+			"key_id", report.KeyID, "compacted", report.Compacted)
+	}
 
 	// Import is intentionally independent of the runtime feature flag: disabling
 	// the memory tool must not strand pre-V2 durable data during an upgrade.

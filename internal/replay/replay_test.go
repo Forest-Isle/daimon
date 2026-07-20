@@ -115,6 +115,33 @@ func TestLoadDirAcrossDaysChronological(t *testing.T) {
 	}
 }
 
+func TestLoadDirCarriesReplayClassificationIntoTrainingEligibility(t *testing.T) {
+	dir := t.TempDir()
+	event := agent.ProviderExchange{SessionID: "private-session", Iteration: 0, ResponseText: "local"}
+	payload, err := json.Marshal(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eligible := false
+	record := telemetry.ReplayRecord{
+		TS: "2030-01-01T00:00:00Z", Type: event.EventType(),
+		Classification: telemetry.ClassificationPrivate, TrainingEligible: &eligible,
+		Payload: payload,
+	}
+	line, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeJSONL(t, dir, "2030-01-01.jsonl", string(line))
+	sessions, _, err := LoadDir(dir)
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("sessions=%+v err=%v", sessions, err)
+	}
+	if sessions[0].Classification != telemetry.ClassificationPrivate || !sessions[0].TrainingExcluded {
+		t.Fatalf("session policy=%+v", sessions[0])
+	}
+}
+
 func TestParseFileSkipsMalformedAndTornFinalLine(t *testing.T) {
 	dir := t.TempDir()
 	good := line(t, agent.ProviderExchange{SessionID: "s1", Model: "m"})

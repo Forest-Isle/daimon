@@ -29,11 +29,14 @@ import (
 // last TurnClosed reply seen for the session, and Salvaged is true if any episode
 // in the session had to be framework-recovered.
 type Session struct {
-	SessionID  string
-	Exchanges  []agent.ProviderExchange
-	Tools      []agent.ToolRoundTrip
-	FinalReply string
-	Salvaged   bool
+	SessionID        string
+	Exchanges        []agent.ProviderExchange
+	Tools            []agent.ToolRoundTrip
+	FinalReply       string
+	Salvaged         bool
+	Classification   telemetry.DataClassification
+	Redacted         bool
+	TrainingExcluded bool
 }
 
 // SessionMetrics is the offline health summary for a single session.
@@ -173,6 +176,7 @@ func buildSessions(records []telemetry.ReplayRecord) []Session {
 				continue
 			}
 			s := get(ev.SessionID)
+			applyReplayRecordPolicy(s, rec)
 			s.Exchanges = append(s.Exchanges, ev)
 		case typeToolRoundTrip:
 			var ev agent.ToolRoundTrip
@@ -180,6 +184,7 @@ func buildSessions(records []telemetry.ReplayRecord) []Session {
 				continue
 			}
 			s := get(ev.SessionID)
+			applyReplayRecordPolicy(s, rec)
 			s.Tools = append(s.Tools, ev)
 		case typeTurnClosed:
 			var ev agent.TurnClosed
@@ -187,6 +192,7 @@ func buildSessions(records []telemetry.ReplayRecord) []Session {
 				continue
 			}
 			s := get(ev.SessionID)
+			applyReplayRecordPolicy(s, rec)
 			s.FinalReply = ev.FinalReply
 		case typeEpisodeSalvaged:
 			var ev agent.EpisodeSalvaged
@@ -194,6 +200,7 @@ func buildSessions(records []telemetry.ReplayRecord) []Session {
 				continue
 			}
 			s := get(ev.SessionID)
+			applyReplayRecordPolicy(s, rec)
 			s.Salvaged = true
 		default:
 			// Unknown record type: ignore (forward-compatible with new events).
@@ -205,6 +212,34 @@ func buildSessions(records []telemetry.ReplayRecord) []Session {
 		sessions = append(sessions, *byID[id])
 	}
 	return sessions
+}
+
+func applyReplayRecordPolicy(session *Session, record telemetry.ReplayRecord) {
+	classification := record.Classification
+	if classification == "" {
+		classification = telemetry.ClassificationPublic
+	}
+	if replayClassificationRank(classification) > replayClassificationRank(session.Classification) {
+		session.Classification = classification
+	}
+	session.Redacted = session.Redacted || record.Redacted
+	if classification != telemetry.ClassificationPublic ||
+		(record.TrainingEligible != nil && !*record.TrainingEligible) {
+		session.TrainingExcluded = true
+	}
+}
+
+func replayClassificationRank(classification telemetry.DataClassification) int {
+	switch classification {
+	case telemetry.ClassificationSecret:
+		return 3
+	case telemetry.ClassificationPrivate:
+		return 2
+	case telemetry.ClassificationPublic:
+		return 1
+	default:
+		return 0
+	}
 }
 
 // Analyze computes the offline health report over the given sessions. skipped is

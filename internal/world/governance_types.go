@@ -201,6 +201,7 @@ const (
 	UseRemoteLLM       DataUse = "remote_llm"
 	UseLocalLLM        DataUse = "local_llm"
 	UseTelemetry       DataUse = "telemetry"
+	UseTraining        DataUse = "training"
 	UseExport          DataUse = "export"
 	UseMaintenance     DataUse = "maintenance"
 )
@@ -220,7 +221,7 @@ func (DataHandlingPolicy) Allows(sensitivity MemorySensitivity, use DataUse, pri
 		if !principal.Authenticated() {
 			return false
 		}
-		return use != UseTelemetry
+		return use != UseTelemetry && use != UseTraining
 	case MemorySecret:
 		if !principal.Authenticated() || !explicitSecret {
 			return false
@@ -324,6 +325,13 @@ func EvaluateMemoryWrite(record MemoryRecord, write MemoryWriteContext) MemoryPo
 	lowStability := write.Stability > 0 && write.Stability < 0.35
 
 	switch {
+	case record.Sensitivity == MemorySecret && !write.ExplicitUserIntent &&
+		write.Actor != ActorUser && write.Actor != ActorAdmin && write.Actor != ActorSystem && write.Actor != ActorImporter:
+		result.Decision = WriteRequestConfirmation
+		result.ReasonCodes = []string{"secret_requires_explicit_consent"}
+		result.Record.ConfirmationState = ConfirmationInferred
+		result.Record.TrustLevel = TrustUntrusted
+		result.Record.Confidence = 0.25
 	case implicitBudgetExceeded:
 		result.Decision = WriteJournalOnly
 		result.ReasonCodes = []string{"model_inference", "implicit_write_budget_exhausted"}
@@ -336,13 +344,6 @@ func EvaluateMemoryWrite(record MemoryRecord, write MemoryWriteContext) MemoryPo
 		result.Record.ConfirmationState = ConfirmationInferred
 		result.Record.TrustLevel = TrustInferred
 		result.Record.Confidence = 0.3
-	case record.Sensitivity == MemorySecret && !write.ExplicitUserIntent &&
-		write.Actor != ActorUser && write.Actor != ActorAdmin && write.Actor != ActorSystem && write.Actor != ActorImporter:
-		result.Decision = WriteRequestConfirmation
-		result.ReasonCodes = []string{"secret_requires_explicit_consent"}
-		result.Record.ConfirmationState = ConfirmationInferred
-		result.Record.TrustLevel = TrustUntrusted
-		result.Record.Confidence = 0.25
 	case write.EvidenceType == EvidenceExternalSource && !write.ExplicitUserIntent:
 		if record.Kind == MemoryEpisodic {
 			result.Decision = WriteJournalOnly

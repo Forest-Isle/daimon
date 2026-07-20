@@ -56,7 +56,7 @@ func (t *MemoryTool) InputSchema() map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"operation": map[string]any{"type": "string", "enum": []string{"save", "supersede", "restore", "search", "feedback", "delete", "list"}},
+			"operation": map[string]any{"type": "string", "enum": []string{"save", "supersede", "restore", "search", "feedback", "delete", "hard_purge", "list", "storage_report"}},
 			"content":   map[string]any{"type": "string", "description": "Fact to save or query text to search."},
 			"title":     map[string]any{"type": "string", "description": "Optional concise title for save."},
 			"category":  map[string]any{"type": "string", "description": "Optional domain category stored as metadata."},
@@ -112,8 +112,12 @@ func (t *MemoryTool) Execute(ctx context.Context, input []byte) (Result, error) 
 		return t.feedback(ctx, in)
 	case "delete":
 		return t.delete(ctx, in)
+	case "hard_purge":
+		return t.purge(ctx, in)
 	case "list":
 		return t.list(ctx, in)
+	case "storage_report":
+		return t.storageReport(ctx)
 	default:
 		return Result{Error: fmt.Sprintf("memory: unknown operation %q", in.Operation)}, nil
 	}
@@ -446,6 +450,36 @@ func (t *MemoryTool) delete(ctx context.Context, in MemoryInput) (Result, error)
 	return Result{Output: "memory forgotten: " + id}, nil
 }
 
+func (t *MemoryTool) purge(ctx context.Context, in MemoryInput) (Result, error) {
+	id := strings.TrimSpace(in.MemoryID)
+	reason := strings.TrimSpace(in.Reason)
+	if id == "" || in.ExpectedRevision <= 0 || reason == "" {
+		return Result{Error: "memory hard_purge: memory_id, expected_revision, and reason are required"}, nil
+	}
+	record, err := t.memoryForMutation(ctx, id)
+	if err != nil {
+		return Result{Error: "memory hard_purge: " + err.Error()}, nil
+	}
+	if record.Status == world.MemoryActive {
+		return Result{Error: "memory hard_purge: active memory must be soft-forgotten first"}, nil
+	}
+	if record.Revision != in.ExpectedRevision {
+		return Result{Error: fmt.Sprintf("memory hard_purge: memory %q changed since revision %d", id, in.ExpectedRevision)}, nil
+	}
+	if buffer := WorldMutationBufferFromContext(ctx); buffer != nil {
+		buffer.Stage(world.Mutation{
+			Op: "memory.purge", Target: id, ExpectedRevision: in.ExpectedRevision, Reason: reason,
+		})
+		return Result{Output: "memory hard purge staged: " + id + " (commits with episode outcome)"}, nil
+	}
+	write := world.MemoryWriteContextFromContext(ctx)
+	write.ExpectedRevision, write.Reason = in.ExpectedRevision, reason
+	if err := t.store.PurgeMemory(world.WithMemoryWriteContext(ctx, write), id, in.ExpectedRevision, reason); err != nil {
+		return Result{Error: "memory hard_purge: " + err.Error()}, nil
+	}
+	return Result{Output: "memory permanently purged: " + id}, nil
+}
+
 func (t *MemoryTool) list(ctx context.Context, in MemoryInput) (Result, error) {
 	owner := world.MemoryOwnerFromContext(ctx)
 	query := world.MemoryQuery{
@@ -475,6 +509,18 @@ func (t *MemoryTool) list(ctx context.Context, in MemoryInput) (Result, error) {
 		fmt.Fprintf(&b, "%d. %s [%s/%s] %s\n", i+1, record.ID, record.Scope, record.Kind, truncateMemoryRunes(content, 180))
 	}
 	return Result{Output: strings.TrimRight(b.String(), "\n")}, nil
+}
+
+func (t *MemoryTool) storageReport(ctx context.Context) (Result, error) {
+	report, err := t.store.MemoryStorageReport(ctx)
+	if err != nil {
+		return Result{Error: "memory storage_report: " + err.Error()}, nil
+	}
+	body, err := json.Marshal(report)
+	if err != nil {
+		return Result{Error: "memory storage_report: " + err.Error()}, nil
+	}
+	return Result{Output: string(body)}, nil
 }
 
 type stagedMemoryProjection struct {
@@ -566,6 +612,10 @@ func stagedMemories(ctx context.Context) stagedMemoryProjection {
 				projection.records[record.ID] = record
 			}
 		case "memory.forget":
+			id := strings.TrimSpace(mutation.Target)
+			projection.forgotten[id] = true
+			delete(projection.records, id)
+		case "memory.purge":
 			id := strings.TrimSpace(mutation.Target)
 			projection.forgotten[id] = true
 			delete(projection.records, id)

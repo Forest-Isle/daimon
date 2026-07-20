@@ -87,6 +87,24 @@ func TestOutcomePairsAllSameOutcomeYieldsNone(t *testing.T) {
 	}
 }
 
+func TestOutcomePairsExcludePrivateOrSecretReplaySessionsByDefault(t *testing.T) {
+	sys, msgs := "sys", `[{"role":"user","content":"q"}]`
+	sessions := []replay.Session{
+		{
+			SessionID: "win", Exchanges: []agent.ProviderExchange{ex("win", 0, sys, msgs, "good")},
+			Tools: []agent.ToolRoundTrip{{SessionID: "win", Iteration: 0, Succeeded: true}},
+		},
+		{
+			SessionID: "private-loss", TrainingExcluded: true,
+			Exchanges: []agent.ProviderExchange{ex("private-loss", 0, sys, msgs, "private bad")},
+			Tools:     []agent.ToolRoundTrip{{SessionID: "private-loss", Iteration: 0, Succeeded: false}},
+		},
+	}
+	if pairs := OutcomePairs(sessions); len(pairs) != 0 {
+		t.Fatalf("training-excluded replay produced %d DPO pair(s)", len(pairs))
+	}
+}
+
 func TestOutcomePairsSkipsExchangesWithoutToolOutcome(t *testing.T) {
 	sys, msgs := "sys", `[{"role":"user","content":"q"}]`
 	sessions := []replay.Session{

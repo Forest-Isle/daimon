@@ -125,6 +125,60 @@ func TestReplayRecorderRollsOverByDate(t *testing.T) {
 	}
 }
 
+func TestReplayRecorderClassifiesPrivateAndRedactsSecretPayloads(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "replays")
+	recorder, err := NewReplayRecorder(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder.now = func() time.Time { return time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC) }
+	defer recorder.Close()
+	if err := recorder.Record(agent.ProviderExchange{
+		SessionID: "private", SystemPrompt: "Read /Users/alice/private/notes.md", ResponseText: "done",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	secret := "cobalt-secret-value"
+	if err := recorder.Record(agent.ToolRoundTrip{
+		SessionID: "secret", ToolName: "login",
+		ArgsJSON:   json.RawMessage(`{"password":"` + secret + `"}`),
+		ResultJSON: json.RawMessage(`{"ok":true}`), Succeeded: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := recorder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "2030-01-02.jsonl")
+	records := waitReplayRecords(t, path, 2)
+	if len(records) != 2 {
+		t.Fatalf("records=%+v", records)
+	}
+	if records[0].Classification != ClassificationPrivate || records[0].Redacted ||
+		records[0].TrainingEligible == nil || *records[0].TrainingEligible {
+		t.Fatalf("private record=%+v", records[0])
+	}
+	if records[1].Classification != ClassificationSecret || !records[1].Redacted ||
+		records[1].TrainingEligible == nil || *records[1].TrainingEligible {
+		t.Fatalf("secret record=%+v", records[1])
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(secret)) {
+		t.Fatalf("secret replay was not redacted: %s", raw)
+	}
+	fileInfo, err := os.Stat(path)
+	if err != nil || fileInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("replay file mode=%v err=%v", fileInfo, err)
+	}
+	dirInfo, err := os.Stat(dir)
+	if err != nil || dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("replay dir mode=%v err=%v", dirInfo, err)
+	}
+}
+
 func waitReplayRecords(t *testing.T, path string, want int) []ReplayRecord {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)

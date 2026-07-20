@@ -194,10 +194,9 @@ func collectTrajectories(taskName string, result canary.TaskResult, rec *dpo.Rec
 	out := make([]dpo.Trajectory, 0, len(result.Results))
 	for _, trial := range result.Results {
 		out = append(out, dpo.Trajectory{
-			Task:      taskName,
-			SessionID: trial.SessionID,
-			Exchanges: rec.Trajectory(trial.SessionID),
-			Passed:    trial.Passed,
+			Task: taskName, SessionID: trial.SessionID,
+			Exchanges: rec.Trajectory(trial.SessionID), Passed: trial.Passed,
+			TrainingExcluded: rec.TrainingExcluded(trial.SessionID),
 		})
 	}
 	return out

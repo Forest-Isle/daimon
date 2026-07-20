@@ -35,6 +35,11 @@ const (
 	ActionKindPromoteSkill = "promote_skill"
 )
 
+const (
+	protectedProposalTitle = "Review protected proposal"
+	protectedProposalBody  = "Open the referenced protected source before deciding."
+)
+
 // Proposal is one anticipatory suggestion. ActionPlan is the episode goal fired
 // if the user accepts an episode action; ActionKind/ActionRef type non-episode
 // actions (for promote_skill, ActionRef is the staged draft slug); Urgency (0 low
@@ -475,6 +480,19 @@ func (s *Store) normalizeOwner(ctx context.Context, p *Proposal) error {
 	}
 	if p.SourceRef == "" {
 		p.SourceRef = p.SourceCommitment
+	}
+	// Proposals are decision references, not a second secret store. Protected
+	// source text stays in the encrypted canonical aggregate; the queue retains
+	// only a generic prompt plus the typed source reference needed to open it.
+	if p.Sensitivity == world.MemorySecret {
+		if strings.TrimSpace(p.SourceKind) == "" || strings.TrimSpace(p.SourceRef) == "" {
+			return fmt.Errorf("secret proposal requires source_kind and source_ref")
+		}
+		p.Title = protectedProposalTitle
+		p.Body = protectedProposalBody
+		if p.ActionKind == ActionKindEpisode {
+			p.ActionPlan = ""
+		}
 	}
 	if p.Revision <= 0 {
 		p.Revision = 1

@@ -20,6 +20,7 @@ func (s *Store) SubmitMemory(ctx context.Context, record MemoryRecord) (MemoryWr
 	if err := s.ensure(); err != nil {
 		return MemoryWriteResult{}, err
 	}
+	ctx = s.withSecretCodec(ctx)
 	write := MemoryWriteContextFromContext(ctx)
 	access := DataAccessFromContext(ctx, UseToolSearch)
 	if !access.AllOwners {
@@ -70,15 +71,15 @@ func applyMemoryWrite(ctx context.Context, exec sqlExecer, record MemoryRecord, 
 		}
 		result.MemoryID, result.Created = memoryID, created
 		result.Relations = append(result.Relations, conflictEffect.Relations...)
-		revision, err := memoryRevision(ctx, exec, memoryID)
+		stored, err := memoryOwnerByID(ctx, exec, memoryID)
 		if err != nil {
 			return MemoryWriteResult{}, err
 		}
-		if err := appendMemoryEvidence(ctx, exec, MemoryEvidence{
-			MemoryID: memoryID, EvidenceType: policy.WriteContext.EvidenceType,
-			EvidenceRef: policy.WriteContext.EvidenceRef, Actor: policy.WriteContext.Actor,
-			SourceEpisode: policy.WriteContext.SourceEpisode, Confidence: policy.Record.Confidence,
-			PayloadHash: memoryContentHash(policy.Record.Title, policy.Record.Content),
+		revision := stored.Revision
+		if err := appendMemoryRecordEvidence(ctx, exec, stored, MemoryEvidence{
+			EvidenceType: policy.WriteContext.EvidenceType,
+			EvidenceRef:  policy.WriteContext.EvidenceRef, Actor: policy.WriteContext.Actor,
+			SourceEpisode: policy.WriteContext.SourceEpisode, Confidence: stored.Confidence,
 		}); err != nil {
 			return MemoryWriteResult{}, err
 		}
@@ -92,10 +93,6 @@ func applyMemoryWrite(ctx context.Context, exec sqlExecer, record MemoryRecord, 
 		}
 		if !created && changeKind == "remembered" {
 			changeKind = "evidence_appended"
-		}
-		stored, err := memoryOwnerByID(ctx, exec, memoryID)
-		if err != nil {
-			return MemoryWriteResult{}, err
 		}
 		for _, change := range conflictEffect.Changes {
 			if err := appendWorldChange(ctx, exec, change); err != nil {
@@ -197,6 +194,22 @@ func appendMemoryEvidence(ctx context.Context, exec sqlExecer, evidence MemoryEv
 	return nil
 }
 
+// appendMemoryRecordEvidence uses the keyed blind index for secret records so
+// the append-only evidence table cannot be used as a plaintext dictionary
+// oracle. Public/private evidence retains the stable SHA-256 payload hash.
+func appendMemoryRecordEvidence(ctx context.Context, exec sqlExecer, record MemoryRecord, evidence MemoryEvidence) error {
+	evidence.MemoryID = record.ID
+	if record.Sensitivity == MemorySecret {
+		if strings.TrimSpace(record.blindIndex) == "" {
+			return fmt.Errorf("secret memory %q has no blind index for evidence", record.ID)
+		}
+		evidence.PayloadHash = record.blindIndex
+	} else {
+		evidence.PayloadHash = memoryContentHash(record.Title, record.Content)
+	}
+	return appendMemoryEvidence(ctx, exec, evidence)
+}
+
 func appendMemoryDecision(
 	ctx context.Context,
 	exec sqlExecer,
@@ -238,26 +251,26 @@ func proposeMemory(
 	if err != nil {
 		return "", fmt.Errorf("encode candidate reasons: %w", err)
 	}
-	metadata, err := json.Marshal(record.Metadata)
-	if err != nil {
-		return "", fmt.Errorf("encode candidate metadata: %w", err)
-	}
-	if string(metadata) == "null" {
-		metadata = []byte("{}")
-	}
 	seed := strings.Join([]string{record.ID, write.SourceEpisode, record.contentHash}, "\x00")
 	sum := sha256.Sum256([]byte(seed))
 	id := "candidate_" + hex.EncodeToString(sum[:16])
+	storage, storedMetadata, err := prepareMemoryStorage(ctx, record, "candidate:"+id)
+	if err != nil {
+		return "", err
+	}
 	_, err = exec.ExecContext(ctx, `
 		INSERT OR IGNORE INTO memory_candidates
 			(id, memory_id, kind, scope, user_id, session_id, title, content, content_hash,
 			 sensitivity, importance, confidence, evidence_type, evidence_ref,
-			 actor_type, source_episode, decision_state, reason_codes_json, metadata_json)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
-		id, record.ID, record.Kind, record.Scope, record.UserID, record.SessionID, record.Title,
-		record.Content, record.contentHash, record.Sensitivity, record.Importance,
-		record.Confidence, write.EvidenceType, strings.TrimSpace(write.EvidenceRef),
-		write.Actor, strings.TrimSpace(write.SourceEpisode), string(reasonJSON), string(metadata))
+			 actor_type, source_episode, decision_state, reason_codes_json, metadata_json,
+			 encrypted_payload, encryption_key_id, encryption_nonce, encryption_version, blind_index)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`,
+		id, storage.ID, storage.Kind, storage.Scope, storage.UserID, storage.SessionID, storage.Title,
+		storage.Content, storage.contentHash, storage.Sensitivity, storage.Importance,
+		storage.Confidence, write.EvidenceType, strings.TrimSpace(write.EvidenceRef),
+		write.Actor, strings.TrimSpace(write.SourceEpisode), string(reasonJSON), storedMetadata,
+		storage.encryptedPayload, storage.encryptionKeyID, storage.encryptionNonce,
+		storage.encryptionVersion, storage.blindIndex)
 	if err != nil {
 		return "", fmt.Errorf("propose memory: %w", err)
 	}
@@ -280,6 +293,9 @@ func journalMemoryCandidate(
 	write MemoryWriteContext,
 	reasons []string,
 ) error {
+	if record.Sensitivity == MemorySecret {
+		return fmt.Errorf("secret memory cannot be written to plaintext journal storage")
+	}
 	seed := strings.Join([]string{record.ID, write.SourceEpisode, memoryContentHash(record.Title, record.Content)}, "\x00")
 	sum := sha256.Sum256([]byte(seed))
 	journalID := "journal_memory_candidate_" + hex.EncodeToString(sum[:16])
@@ -309,6 +325,7 @@ func (s *Store) ListMemoryCandidates(ctx context.Context, state CandidateState, 
 	if err := s.ensure(); err != nil {
 		return nil, err
 	}
+	ctx = s.withSecretCodec(ctx)
 	if limit <= 0 {
 		limit = 50
 	}
@@ -336,7 +353,8 @@ func (s *Store) ListMemoryCandidates(ctx context.Context, state CandidateState, 
 		SELECT id, memory_id, kind, scope, user_id, session_id, title, content, sensitivity,
 		       importance, confidence, evidence_type, evidence_ref, actor_type,
 		       source_episode, decision_state, reason_codes_json, metadata_json,
-		       created_at, COALESCE(expires_at, ''), COALESCE(decided_at, '')
+		       created_at, COALESCE(expires_at, ''), COALESCE(decided_at, ''),
+		       encrypted_payload, encryption_key_id, encryption_nonce, encryption_version, blind_index
 		FROM memory_candidates WHERE `+where+`
 		ORDER BY created_at ASC, id ASC LIMIT ?`, args...)
 	if err != nil {
@@ -345,7 +363,7 @@ func (s *Store) ListMemoryCandidates(ctx context.Context, state CandidateState, 
 	defer rows.Close()
 	var result []MemoryCandidate
 	for rows.Next() {
-		candidate, err := scanMemoryCandidate(rows)
+		candidate, err := scanMemoryCandidate(ctx, rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan memory candidate: %w", err)
 		}
@@ -354,7 +372,7 @@ func (s *Store) ListMemoryCandidates(ctx context.Context, state CandidateState, 
 	return result, rows.Err()
 }
 
-func scanMemoryCandidate(row rowScanner) (MemoryCandidate, error) {
+func scanMemoryCandidate(ctx context.Context, row rowScanner) (MemoryCandidate, error) {
 	var candidate MemoryCandidate
 	var reasonJSON, metadataJSON string
 	err := row.Scan(
@@ -364,6 +382,8 @@ func scanMemoryCandidate(row rowScanner) (MemoryCandidate, error) {
 		&candidate.Record.Confidence, &candidate.EvidenceType, &candidate.EvidenceRef,
 		&candidate.Actor, &candidate.Record.SourceEpisode, &candidate.Decision,
 		&reasonJSON, &metadataJSON, &candidate.CreatedAt, &candidate.ExpiresAt, &candidate.DecidedAt,
+		&candidate.Record.encryptedPayload, &candidate.Record.encryptionKeyID,
+		&candidate.Record.encryptionNonce, &candidate.Record.encryptionVersion, &candidate.Record.blindIndex,
 	)
 	if err != nil {
 		return MemoryCandidate{}, err
@@ -378,6 +398,13 @@ func scanMemoryCandidate(row rowScanner) (MemoryCandidate, error) {
 	}
 	candidate.Record.Source = "memory_candidate"
 	candidate.Record.ActorType = candidate.Actor
+	if candidate.Record.Sensitivity == MemorySecret {
+		decrypted, err := secretCodecFromContext(ctx).openMemory(ctx, "candidate:"+candidate.ID, candidate.Record)
+		if err != nil {
+			return MemoryCandidate{}, err
+		}
+		candidate.Record = decrypted
+	}
 	return candidate, nil
 }
 
@@ -388,6 +415,7 @@ func (s *Store) DecideMemoryCandidate(ctx context.Context, id string, accept boo
 	if err := s.ensure(); err != nil {
 		return "", err
 	}
+	ctx = s.withSecretCodec(ctx)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", fmt.Errorf("begin candidate decision: %w", err)
@@ -402,9 +430,10 @@ func (s *Store) DecideMemoryCandidate(ctx context.Context, id string, accept boo
 		SELECT id, memory_id, kind, scope, user_id, session_id, title, content, sensitivity,
 		       importance, confidence, evidence_type, evidence_ref, actor_type,
 		       source_episode, decision_state, reason_codes_json, metadata_json,
-		       created_at, COALESCE(expires_at, ''), COALESCE(decided_at, '')
+		       created_at, COALESCE(expires_at, ''), COALESCE(decided_at, ''),
+		       encrypted_payload, encryption_key_id, encryption_nonce, encryption_version, blind_index
 		FROM memory_candidates WHERE id = ?`, strings.TrimSpace(id))
-	candidate, err := scanMemoryCandidate(row)
+	candidate, err := scanMemoryCandidate(ctx, row)
 	if err != nil {
 		return "", fmt.Errorf("read memory candidate: %w", err)
 	}
@@ -441,19 +470,20 @@ func (s *Store) DecideMemoryCandidate(ctx context.Context, id string, accept boo
 				return "", err
 			}
 		}
-		revision, err := memoryRevision(ctx, tx, memoryID)
+		stored, err := memoryOwnerByID(ctx, tx, memoryID)
 		if err != nil {
 			return "", err
 		}
-		if err := appendMemoryEvidence(ctx, tx, MemoryEvidence{
-			MemoryID: memoryID, EvidenceType: EvidenceUserExplicit, EvidenceRef: candidate.ID,
+		revision := stored.Revision
+		if err := appendMemoryRecordEvidence(ctx, tx, stored, MemoryEvidence{
+			EvidenceType: EvidenceUserExplicit, EvidenceRef: candidate.ID,
 			Actor: ActorUser, SourceEpisode: candidate.Record.SourceEpisode,
-			Confidence: candidate.Record.Confidence, PayloadHash: memoryContentHash(candidate.Record.Title, candidate.Record.Content),
+			Confidence: stored.Confidence,
 		}); err != nil {
 			return "", err
 		}
 		if err := appendWorldChange(ctx, tx, WorldChange{
-			AggregateKind: "memory", AggregateID: memoryID, Owner: ownerFromMemory(candidate.Record),
+			AggregateKind: "memory", AggregateID: memoryID, Owner: ownerFromMemory(stored),
 			ChangeKind: "candidate_promoted_" + conflictEffect.ChangeKind, Revision: revision, SourceEpisode: candidate.Record.SourceEpisode,
 		}); err != nil {
 			return "", err
@@ -594,6 +624,7 @@ func (s *Store) RestoreMemory(ctx context.Context, id string, expectedRevision i
 	if err := s.ensure(); err != nil {
 		return err
 	}
+	ctx = s.withSecretCodec(ctx)
 	if expectedRevision <= 0 {
 		return fmt.Errorf("restore memory requires expected revision")
 	}

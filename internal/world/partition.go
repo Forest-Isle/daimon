@@ -53,7 +53,8 @@ func (s *Store) ListJournalPartition(ctx context.Context, partition MemoryPartit
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, episode_id, kind, summary, detail, occurred_at, rollup_id,
-		       scope, user_id, session_id, sensitivity, actor_type
+		       scope, user_id, session_id, sensitivity, actor_type,
+		       encrypted_payload, encryption_key_id, encryption_nonce, encryption_version
 		FROM journal
 		WHERE scope = ? AND user_id = ? AND session_id = ?
 		  AND sensitivity != 'secret'
@@ -65,7 +66,7 @@ func (s *Store) ListJournalPartition(ctx context.Context, partition MemoryPartit
 	defer rows.Close()
 	var result []JournalEntry
 	for rows.Next() {
-		entry, err := scanJournalEntry(rows)
+		entry, err := scanJournalEntry(ctx, rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan journal partition: %w", err)
 		}
@@ -95,7 +96,7 @@ func (s *Store) ListMemoriesPartition(ctx context.Context, partition MemoryParti
 	defer rows.Close()
 	var result []MemoryRecord
 	for rows.Next() {
-		record, err := scanMemoryRow(rows)
+		record, err := scanMemoryRow(ctx, rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan memory partition: %w", err)
 		}

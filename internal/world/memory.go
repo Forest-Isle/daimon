@@ -262,17 +262,32 @@ func (s *Store) FindExactActiveMemoryID(ctx context.Context, record MemoryRecord
 	if err := s.ensure(); err != nil {
 		return "", false, err
 	}
+	ctx = s.withSecretCodec(ctx)
 	record, err := NormalizeMemoryRecord(record)
 	if err != nil {
 		return "", false, err
 	}
+	storage, _, err := prepareMemoryStorage(ctx, record, "memory")
+	if err != nil {
+		return "", false, err
+	}
 	var id string
-	err = s.db.QueryRowContext(ctx, `
-		SELECT id FROM memories
-		WHERE kind = ? AND scope = ? AND user_id = ? AND session_id = ?
-		  AND title = ? AND content = ? AND status = 'active'
-		LIMIT 1`, record.Kind, record.Scope, record.UserID, record.SessionID,
-		record.Title, record.Content).Scan(&id)
+	if record.Sensitivity == MemorySecret {
+		err = s.db.QueryRowContext(ctx, `
+			SELECT id FROM memories
+			WHERE kind = ? AND scope = ? AND user_id = ? AND session_id = ?
+			  AND (blind_index = ? OR (sensitivity != 'secret' AND title = ? AND content = ?))
+			  AND status = 'active'
+			LIMIT 1`, record.Kind, record.Scope, record.UserID, record.SessionID,
+			storage.blindIndex, record.Title, record.Content).Scan(&id)
+	} else {
+		err = s.db.QueryRowContext(ctx, `
+			SELECT id FROM memories
+			WHERE kind = ? AND scope = ? AND user_id = ? AND session_id = ?
+			  AND title = ? AND content = ? AND status = 'active'
+			LIMIT 1`, record.Kind, record.Scope, record.UserID, record.SessionID,
+			record.Title, record.Content).Scan(&id)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
@@ -287,12 +302,9 @@ func rememberMemory(ctx context.Context, exec sqlExecer, record MemoryRecord) (s
 	if err != nil {
 		return "", false, err
 	}
-	metadata, err := json.Marshal(record.Metadata)
+	storage, metadata, err := prepareMemoryStorage(ctx, record, "memory")
 	if err != nil {
-		return "", false, fmt.Errorf("encode memory metadata: %w", err)
-	}
-	if string(metadata) == "null" {
-		metadata = []byte("{}")
+		return "", false, err
 	}
 	// Migration 045 could not compute SHA-256 inside portable SQLite, so facts
 	// carried over from the journal have a deterministic migration hash. Compare
@@ -302,13 +314,24 @@ func rememberMemory(ctx context.Context, exec sqlExecer, record MemoryRecord) (s
 	var existingSensitivity MemorySensitivity
 	var existingImportance int
 	var existingConfidence float64
-	err = queryRowContext(ctx, exec, `
-		SELECT id, sensitivity, importance, confidence FROM memories
-		WHERE kind = ? AND scope = ? AND user_id = ? AND session_id = ?
-		  AND title = ? AND content = ? AND status = 'active'
-		LIMIT 1`, record.Kind, record.Scope, record.UserID, record.SessionID,
-		record.Title, record.Content).Scan(
-		&existing, &existingSensitivity, &existingImportance, &existingConfidence)
+	if record.Sensitivity == MemorySecret {
+		err = queryRowContext(ctx, exec, `
+			SELECT id, sensitivity, importance, confidence FROM memories
+			WHERE kind = ? AND scope = ? AND user_id = ? AND session_id = ?
+			  AND (blind_index = ? OR (sensitivity != 'secret' AND title = ? AND content = ?))
+			  AND status = 'active'
+			LIMIT 1`, record.Kind, record.Scope, record.UserID, record.SessionID,
+			storage.blindIndex, record.Title, record.Content).Scan(
+			&existing, &existingSensitivity, &existingImportance, &existingConfidence)
+	} else {
+		err = queryRowContext(ctx, exec, `
+			SELECT id, sensitivity, importance, confidence FROM memories
+			WHERE kind = ? AND scope = ? AND user_id = ? AND session_id = ?
+			  AND title = ? AND content = ? AND status = 'active'
+			LIMIT 1`, record.Kind, record.Scope, record.UserID, record.SessionID,
+			record.Title, record.Content).Scan(
+			&existing, &existingSensitivity, &existingImportance, &existingConfidence)
+	}
 	if err == nil {
 		if err := mergeDuplicateMemoryPolicy(ctx, exec, existing, existingSensitivity,
 			existingImportance, existingConfidence, record); err != nil {
@@ -328,14 +351,14 @@ func rememberMemory(ctx context.Context, exec sqlExecer, record MemoryRecord) (s
 			 actor_type, encrypted_payload, encryption_key_id, encryption_nonce,
 			 encryption_version, blind_index, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		record.ID, record.Kind, record.Scope, record.UserID, record.SessionID,
-		record.Title, record.Content, record.contentHash, record.Status,
-		record.Sensitivity, record.Importance, record.Confidence, record.Source,
-		record.SourceEpisode, record.ValidFrom, nullableMemoryTime(record.ValidTo), record.SupersedesID,
-		string(metadata), record.Revision, record.ConfirmationState, record.TrustLevel,
-		record.ConflictState, record.StorageTier, nullableMemoryTime(record.ExpiresAt), record.ActorType,
-		record.encryptedPayload, record.encryptionKeyID, record.encryptionNonce,
-		record.encryptionVersion, record.blindIndex, record.CreatedAt, record.UpdatedAt)
+		storage.ID, storage.Kind, storage.Scope, storage.UserID, storage.SessionID,
+		storage.Title, storage.Content, storage.contentHash, storage.Status,
+		storage.Sensitivity, storage.Importance, storage.Confidence, storage.Source,
+		storage.SourceEpisode, storage.ValidFrom, nullableMemoryTime(storage.ValidTo), storage.SupersedesID,
+		metadata, storage.Revision, storage.ConfirmationState, storage.TrustLevel,
+		storage.ConflictState, storage.StorageTier, nullableMemoryTime(storage.ExpiresAt), storage.ActorType,
+		storage.encryptedPayload, storage.encryptionKeyID, storage.encryptionNonce,
+		storage.encryptionVersion, storage.blindIndex, storage.CreatedAt, storage.UpdatedAt)
 	if err != nil {
 		return "", false, fmt.Errorf("remember memory: %w", err)
 	}
@@ -349,9 +372,9 @@ func rememberMemory(ctx context.Context, exec sqlExecer, record MemoryRecord) (s
 	err = queryRowContext(ctx, exec, `
 		SELECT id, sensitivity, importance, confidence FROM memories
 		WHERE kind = ? AND scope = ? AND user_id = ? AND session_id = ?
-		  AND title = ? AND content = ? AND content_hash = ? AND status = 'active'
-		LIMIT 1`, record.Kind, record.Scope, record.UserID, record.SessionID,
-		record.Title, record.Content, record.contentHash).Scan(
+		  AND content_hash = ? AND status = 'active'
+		LIMIT 1`, storage.Kind, storage.Scope, storage.UserID, storage.SessionID,
+		storage.contentHash).Scan(
 		&existing, &existingSensitivity, &existingImportance, &existingConfidence)
 	if err == nil {
 		if err := mergeDuplicateMemoryPolicy(ctx, exec, existing, existingSensitivity,
@@ -361,9 +384,48 @@ func rememberMemory(ctx context.Context, exec sqlExecer, record MemoryRecord) (s
 		return existing, false, nil
 	}
 	if errors.Is(err, sql.ErrNoRows) {
+		byID, idErr := memoryOwnerByID(ctx, exec, record.ID)
+		if idErr == nil && byID.Kind == record.Kind && sameMemoryOwner(byID, record) &&
+			memoryContentHash(byID.Title, byID.Content) == memoryContentHash(record.Title, record.Content) {
+			if err := mergeDuplicateMemoryPolicy(ctx, exec, byID.ID, byID.Sensitivity,
+				byID.Importance, byID.Confidence, record); err != nil {
+				return "", false, err
+			}
+			return byID.ID, false, nil
+		}
 		return "", false, fmt.Errorf("memory id %q already exists with different content", record.ID)
 	}
 	return "", false, fmt.Errorf("find duplicate memory: %w", err)
+}
+
+func prepareMemoryStorage(ctx context.Context, record MemoryRecord, purpose string) (MemoryRecord, string, error) {
+	metadata, err := json.Marshal(record.Metadata)
+	if err != nil {
+		return MemoryRecord{}, "", fmt.Errorf("encode memory metadata: %w", err)
+	}
+	if string(metadata) == "null" {
+		metadata = []byte("{}")
+	}
+	if record.Sensitivity != MemorySecret {
+		record.encryptedPayload = nil
+		record.encryptionKeyID = ""
+		record.encryptionNonce = nil
+		record.encryptionVersion = 0
+		record.blindIndex = ""
+		return record, string(metadata), nil
+	}
+	sealed, err := secretCodecFromContext(ctx).sealMemory(ctx, purpose, record)
+	if err != nil {
+		return MemoryRecord{}, "", fmt.Errorf("encrypt secret memory %q: %w", record.ID, err)
+	}
+	record.Title, record.Content, record.Metadata = "", "", nil
+	record.contentHash = sealed.blindIndex
+	record.encryptedPayload = sealed.payload
+	record.encryptionKeyID = sealed.keyID
+	record.encryptionNonce = sealed.nonce
+	record.encryptionVersion = sealed.version
+	record.blindIndex = sealed.blindIndex
+	return record, "{}", nil
 }
 
 // mergeDuplicateMemoryPolicy makes exact deduplication conservative: a later
@@ -382,6 +444,27 @@ func mergeDuplicateMemoryPolicy(
 	importance := max(currentImportance, candidate.Importance)
 	confidence := max(currentConfidence, candidate.Confidence)
 	if sensitivity == currentSensitivity && importance == currentImportance && confidence == currentConfidence {
+		return nil
+	}
+	if sensitivity == MemorySecret && currentSensitivity != MemorySecret {
+		candidate.ID = id
+		candidate.Sensitivity = MemorySecret
+		storage, _, err := prepareMemoryStorage(ctx, candidate, "memory")
+		if err != nil {
+			return err
+		}
+		if _, err := exec.ExecContext(ctx, `
+			UPDATE memories
+			SET title = '', content = '', content_hash = ?, metadata_json = '{}',
+			    sensitivity = 'secret', importance = ?, confidence = ?, embedding = NULL,
+			    embedding_model = '', embedding_dimension = 0, encrypted_payload = ?,
+			    encryption_key_id = ?, encryption_nonce = ?, encryption_version = ?,
+			    blind_index = ?, revision = revision + 1, updated_at = datetime('now')
+			WHERE id = ? AND status = 'active'`, storage.contentHash, importance, confidence,
+			storage.encryptedPayload, storage.encryptionKeyID, storage.encryptionNonce,
+			storage.encryptionVersion, storage.blindIndex, id); err != nil {
+			return fmt.Errorf("encrypt tightened memory policy: %w", err)
+		}
 		return nil
 	}
 	if _, err := exec.ExecContext(ctx, `
@@ -418,12 +501,9 @@ func upsertMemoryByID(ctx context.Context, exec sqlExecer, record MemoryRecord) 
 	if err != nil {
 		return err
 	}
-	metadata, err := json.Marshal(record.Metadata)
+	storage, metadata, err := prepareMemoryStorage(ctx, record, "memory")
 	if err != nil {
-		return fmt.Errorf("encode memory metadata: %w", err)
-	}
-	if string(metadata) == "null" {
-		metadata = []byte("{}")
+		return err
 	}
 	res, err := exec.ExecContext(ctx, `
 		UPDATE memories SET
@@ -433,14 +513,18 @@ func upsertMemoryByID(ctx context.Context, exec sqlExecer, record MemoryRecord) 
 			supersedes_id = ?, metadata_json = ?, embedding = NULL,
 			embedding_model = '', embedding_dimension = 0,
 			confirmation_state = ?, trust_level = ?, conflict_state = ?, storage_tier = ?,
-			expires_at = ?, actor_type = ?, revision = revision + 1, updated_at = ?
+			expires_at = ?, actor_type = ?, encrypted_payload = ?, encryption_key_id = ?,
+			encryption_nonce = ?, encryption_version = ?, blind_index = ?,
+			revision = revision + 1, updated_at = ?
 		WHERE id = ?`,
-		record.Kind, record.Scope, record.UserID, record.SessionID, record.Title,
-		record.Content, record.contentHash, record.Sensitivity, record.Importance,
-		record.Confidence, record.Source, record.SourceEpisode, record.ValidFrom,
-		record.SupersedesID, string(metadata), record.ConfirmationState, record.TrustLevel,
-		record.ConflictState, record.StorageTier, nullableMemoryTime(record.ExpiresAt),
-		record.ActorType, record.UpdatedAt, record.ID)
+		storage.Kind, storage.Scope, storage.UserID, storage.SessionID, storage.Title,
+		storage.Content, storage.contentHash, storage.Sensitivity, storage.Importance,
+		storage.Confidence, storage.Source, storage.SourceEpisode, storage.ValidFrom,
+		storage.SupersedesID, metadata, storage.ConfirmationState, storage.TrustLevel,
+		storage.ConflictState, storage.StorageTier, nullableMemoryTime(storage.ExpiresAt),
+		storage.ActorType, storage.encryptedPayload, storage.encryptionKeyID,
+		storage.encryptionNonce, storage.encryptionVersion, storage.blindIndex,
+		storage.UpdatedAt, storage.ID)
 	if err != nil {
 		return fmt.Errorf("update stable memory %q: %w", record.ID, err)
 	}
@@ -475,6 +559,7 @@ func (s *Store) ForgetMemoryCAS(ctx context.Context, id string, expectedRevision
 	if err := s.ensure(); err != nil {
 		return err
 	}
+	ctx = s.withSecretCodec(ctx)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin forget memory: %w", err)
@@ -577,6 +662,7 @@ func (s *Store) SupersedeMemoryCAS(ctx context.Context, oldID string, expectedRe
 	if err := s.ensure(); err != nil {
 		return "", false, err
 	}
+	ctx = s.withSecretCodec(ctx)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", false, fmt.Errorf("begin supersede memory: %w", err)
@@ -615,11 +701,10 @@ func (s *Store) SupersedeMemoryCAS(ctx context.Context, oldID string, expectedRe
 	if err != nil {
 		return "", false, err
 	}
-	if err := appendMemoryEvidence(ctx, tx, MemoryEvidence{
-		MemoryID: id, EvidenceType: policy.WriteContext.EvidenceType,
-		EvidenceRef: policy.WriteContext.EvidenceRef, Actor: policy.WriteContext.Actor,
+	if err := appendMemoryRecordEvidence(ctx, tx, newRecord, MemoryEvidence{
+		EvidenceType: policy.WriteContext.EvidenceType,
+		EvidenceRef:  policy.WriteContext.EvidenceRef, Actor: policy.WriteContext.Actor,
 		SourceEpisode: policy.WriteContext.SourceEpisode, Confidence: newRecord.Confidence,
-		PayloadHash: memoryContentHash(newRecord.Title, newRecord.Content),
 	}); err != nil {
 		return "", false, err
 	}
@@ -665,6 +750,7 @@ func (s *Store) PutSystemMemory(ctx context.Context, record MemoryRecord) error 
 	if err := s.ensure(); err != nil {
 		return err
 	}
+	ctx = s.withSecretCodec(ctx)
 	if strings.TrimSpace(record.ID) == "" {
 		return fmt.Errorf("system memory id is required")
 	}
@@ -696,11 +782,10 @@ func (s *Store) PutSystemMemory(ctx context.Context, record MemoryRecord) error 
 	if err != nil {
 		return err
 	}
-	if err := appendMemoryEvidence(ctx, tx, MemoryEvidence{
-		MemoryID: stored.ID, EvidenceType: policy.WriteContext.EvidenceType,
-		EvidenceRef: policy.WriteContext.EvidenceRef, Actor: policy.WriteContext.Actor,
+	if err := appendMemoryRecordEvidence(ctx, tx, stored, MemoryEvidence{
+		EvidenceType: policy.WriteContext.EvidenceType,
+		EvidenceRef:  policy.WriteContext.EvidenceRef, Actor: policy.WriteContext.Actor,
 		SourceEpisode: policy.WriteContext.SourceEpisode, Confidence: stored.Confidence,
-		PayloadHash: memoryContentHash(stored.Title, stored.Content),
 	}); err != nil {
 		return err
 	}
@@ -734,6 +819,7 @@ func (s *Store) ReconcileMemoriesCAS(ctx context.Context, staleID string, staleR
 	if err := s.ensure(); err != nil {
 		return err
 	}
+	ctx = s.withSecretCodec(ctx)
 	staleID, canonicalID = strings.TrimSpace(staleID), strings.TrimSpace(canonicalID)
 	if staleID == "" || canonicalID == "" || staleID == canonicalID {
 		return fmt.Errorf("distinct stale and canonical memory ids are required")
@@ -852,7 +938,8 @@ func (s *Store) GetMemory(ctx context.Context, id string) (MemoryRecord, error) 
 	if err := s.ensure(); err != nil {
 		return MemoryRecord{}, err
 	}
-	record, err := scanMemoryRow(s.db.QueryRowContext(ctx, memorySelect+` WHERE id = ?`, strings.TrimSpace(id)))
+	ctx = s.withSecretCodec(ctx)
+	record, err := scanMemoryRow(ctx, s.db.QueryRowContext(ctx, memorySelect+` WHERE id = ?`, strings.TrimSpace(id)))
 	if err != nil {
 		return MemoryRecord{}, err
 	}
@@ -870,6 +957,7 @@ func (s *Store) ListMemories(ctx context.Context, q MemoryQuery) ([]MemoryRecord
 	if err := s.ensure(); err != nil {
 		return nil, err
 	}
+	ctx = s.withSecretCodec(ctx)
 	access := DataAccessFromContext(ctx, UseToolSearch)
 	if q.AllOwners && !access.AllOwners {
 		q.AllOwners = false
@@ -894,7 +982,7 @@ func (s *Store) ListMemories(ctx context.Context, q MemoryQuery) ([]MemoryRecord
 	defer rows.Close()
 	result := make([]MemoryRecord, 0)
 	for rows.Next() {
-		record, err := scanMemoryRow(rows)
+		record, err := scanMemoryRow(ctx, rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan memory: %w", err)
 		}
@@ -915,7 +1003,18 @@ const memorySelect = `SELECT id, kind, scope, user_id, session_id, title, conten
 	blind_index, created_at, updated_at
 	FROM memories`
 
-func scanMemoryRow(row rowScanner) (MemoryRecord, error) {
+func scanMemoryRow(ctx context.Context, row rowScanner) (MemoryRecord, error) {
+	record, err := scanMemoryRowRaw(row)
+	if err != nil {
+		return MemoryRecord{}, err
+	}
+	if record.Sensitivity == MemorySecret {
+		return secretCodecFromContext(ctx).openMemory(ctx, "memory", record)
+	}
+	return record, nil
+}
+
+func scanMemoryRowRaw(row rowScanner) (MemoryRecord, error) {
 	var record MemoryRecord
 	var metadata string
 	if err := row.Scan(
@@ -1031,7 +1130,7 @@ func memoryVisibleToOwner(ctx context.Context, exec sqlExecer, id string, owner 
 }
 
 func memoryOwnerByID(ctx context.Context, exec sqlExecer, id string) (MemoryRecord, error) {
-	return scanMemoryRow(queryRowContext(ctx, exec, memorySelect+` WHERE id = ?`, strings.TrimSpace(id)))
+	return scanMemoryRow(ctx, queryRowContext(ctx, exec, memorySelect+` WHERE id = ?`, strings.TrimSpace(id)))
 }
 
 func stringInClause(column string, values []string) (string, []any) {

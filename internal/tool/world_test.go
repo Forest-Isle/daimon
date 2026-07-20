@@ -16,6 +16,7 @@ import (
 
 func openToolWorldTestDB(t *testing.T) (*store.DB, *world.Store, world.Identity) {
 	t.Helper()
+	t.Setenv("DAIMON_MEMORY_SECRET_KEY", strings.Repeat("02", 32))
 	db, err := store.Open(filepath.Join(t.TempDir(), "world-tools.db"))
 	if err != nil {
 		t.Fatal(err)

@@ -48,6 +48,9 @@ func newMCPCmd() *cobra.Command {
 			defer func() { _ = db.Close() }()
 
 			worldStore := world.NewStore(db.DB)
+			if err := configureWorldSecrets(cmd.Context(), worldStore); err != nil {
+				return err
+			}
 			if cfg.Memory.SemanticRetrieval {
 				if provider := mcpEmbeddingProvider(cfg); provider != nil {
 					worldStore.SetEmbedder(provider)

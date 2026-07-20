@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -59,7 +60,11 @@ func newMemoryMigrateLegacyCmd() *cobra.Command {
 				memoryDir = filepath.Join(filepath.Dir(appdir.BaseDir()), memoryDir[2:])
 			}
 
-			report, err := world.NewStore(db.DB).ImportLegacyDirectory(ctx, memoryDir)
+			worldStore := world.NewStore(db.DB)
+			if err := configureWorldSecrets(ctx, worldStore); err != nil {
+				return err
+			}
+			report, err := worldStore.ImportLegacyDirectory(ctx, memoryDir)
 			if err != nil {
 				return fmt.Errorf("import legacy memory: %w", err)
 			}
@@ -79,4 +84,15 @@ func newMemoryMigrateLegacyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&sourceDir, "source", "", "legacy Markdown memory directory")
 
 	return cmd
+}
+
+func configureWorldSecrets(ctx context.Context, worldStore *world.Store) error {
+	provider, err := world.OpenFileSecretKeyProvider(filepath.Join(appdir.BaseDir(), "world", "memory.key"))
+	if err != nil {
+		return fmt.Errorf("open memory secret key: %w", err)
+	}
+	if _, err := worldStore.ConfigureSecretStorage(ctx, provider); err != nil {
+		return fmt.Errorf("configure memory secret storage: %w", err)
+	}
+	return nil
 }

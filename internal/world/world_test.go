@@ -13,6 +13,7 @@ import (
 
 func openWorldTestDB(t *testing.T) *store.DB {
 	t.Helper()
+	t.Setenv("DAIMON_MEMORY_SECRET_KEY", strings.Repeat("01", 32))
 	db, err := store.Open(filepath.Join(t.TempDir(), "world.db"))
 	if err != nil {
 		t.Fatal(err)

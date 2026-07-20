@@ -25,10 +25,11 @@ const manifestFormatVersion = 1
 // Manifest describes an exported soul archive. FileCount counts regular files;
 // directories and symlinks are restored on import but not counted.
 type Manifest struct {
-	FormatVersion int    `json:"format_version"`
-	CreatedAt     string `json:"created_at"`
-	SourceDir     string `json:"source_dir"`
-	FileCount     int    `json:"file_count"`
+	FormatVersion     int    `json:"format_version"`
+	CreatedAt         string `json:"created_at"`
+	SourceDir         string `json:"source_dir"`
+	FileCount         int    `json:"file_count"`
+	SecretKeyIncluded bool   `json:"secret_key_included"`
 }
 
 // Export packs srcDir into an encrypted soul archive at outPath. It refuses to
@@ -110,10 +111,11 @@ func buildPayload(srcDir string) (Manifest, []byte, error) {
 		return Manifest{}, nil, err
 	}
 	manifest := Manifest{
-		FormatVersion: manifestFormatVersion,
-		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
-		SourceDir:     absSrc,
-		FileCount:     preCount,
+		FormatVersion:     manifestFormatVersion,
+		CreatedAt:         time.Now().UTC().Format(time.RFC3339),
+		SourceDir:         absSrc,
+		FileCount:         preCount,
+		SecretKeyIncluded: regularFileExists(filepath.Join(srcDir, "world", "memory.key")),
 	}
 	var gzBuf bytes.Buffer
 	gz := gzip.NewWriter(&gzBuf)
@@ -135,6 +137,11 @@ func buildPayload(srcDir string) (Manifest, []byte, error) {
 		return Manifest{}, nil, fmt.Errorf("finalize gzip: %w", err)
 	}
 	return manifest, gzBuf.Bytes(), nil
+}
+
+func regularFileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
 }
 
 func countRegularFiles(srcDir string) (int, error) {

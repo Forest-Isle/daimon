@@ -57,6 +57,9 @@ func OutcomePairs(sessions []replay.Session) []Pair {
 func groupByPrompt(sessions []replay.Session) (map[string][]labeledExchange, []string) {
 	groups := make(map[string][]labeledExchange)
 	for _, s := range sessions {
+		if s.TrainingExcluded {
+			continue
+		}
 		for _, le := range labelSession(s) {
 			key := PromptKey(le.ex)
 			groups[key] = append(groups[key], le)

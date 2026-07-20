@@ -35,6 +35,7 @@ func (s *Store) ImportLegacyDirectory(ctx context.Context, baseDir string) (Lega
 	if err := s.ensure(); err != nil {
 		return report, err
 	}
+	ctx = s.withSecretCodec(ctx)
 	baseDir = strings.TrimSpace(baseDir)
 	if baseDir == "" {
 		return report, nil

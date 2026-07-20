@@ -65,7 +65,11 @@ func newInspectTestGateway(t *testing.T) (*Gateway, *store.DB, *action.Store, *w
 			actor_type TEXT NOT NULL DEFAULT '',
 			embedding BLOB,
 			embedding_model TEXT NOT NULL DEFAULT '',
-			embedding_dimension INTEGER NOT NULL DEFAULT 0
+			embedding_dimension INTEGER NOT NULL DEFAULT 0,
+			encrypted_payload BLOB,
+			encryption_key_id TEXT NOT NULL DEFAULT '',
+			encryption_nonce BLOB,
+			encryption_version INTEGER NOT NULL DEFAULT 0
 		);
 		CREATE TABLE proposals (
 			id                TEXT PRIMARY KEY,

@@ -30,6 +30,11 @@ type Commitment struct {
 	Revision      int               `json:"revision,omitempty"`
 	CreatedAt     string            `json:"created_at,omitempty"`
 	UpdatedAt     string            `json:"updated_at,omitempty"`
+
+	encryptedPayload  []byte
+	encryptionKeyID   string
+	encryptionNonce   []byte
+	encryptionVersion int
 }
 
 type JournalEntry struct {
@@ -45,6 +50,11 @@ type JournalEntry struct {
 	SessionID   string            `json:"session_id,omitempty"`
 	Sensitivity MemorySensitivity `json:"sensitivity,omitempty"`
 	ActorType   ActorType         `json:"actor_type,omitempty"`
+
+	encryptedPayload  []byte
+	encryptionKeyID   string
+	encryptionNonce   []byte
+	encryptionVersion int
 }
 
 // Mutation is one element of an episode Outcome's WorldWrites.
@@ -58,12 +68,37 @@ type Mutation struct {
 }
 
 type Store struct {
-	db       *sql.DB
-	embedder Embedder
+	db          *sql.DB
+	embedder    Embedder
+	secretCodec *SecretCodec
 }
 
 func NewStore(db *sql.DB) *Store {
-	return &Store{db: db}
+	store := &Store{db: db}
+	if provider := secretKeyProviderFromEnvironment(); provider != nil {
+		store.SetSecretKeyProvider(provider)
+	}
+	return store
+}
+
+func NewStoreWithSecretKey(db *sql.DB, provider SecretKeyProvider) *Store {
+	store := NewStore(db)
+	store.SetSecretKeyProvider(provider)
+	return store
+}
+
+func (s *Store) SetSecretKeyProvider(provider SecretKeyProvider) {
+	if s == nil || provider == nil {
+		return
+	}
+	s.secretCodec = NewSecretCodec(provider)
+}
+
+func (s *Store) withSecretCodec(ctx context.Context) context.Context {
+	if s == nil {
+		return ctx
+	}
+	return withSecretCodec(ctx, s.secretCodec)
 }
 
 // SetEmbedder configures the optional semantic retrieval channel. Passing nil
@@ -76,6 +111,7 @@ func (s *Store) Apply(ctx context.Context, episodeID string, muts []Mutation) er
 	if err := s.ensure(); err != nil {
 		return err
 	}
+	ctx = s.withSecretCodec(ctx)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin world transaction: %w", err)
@@ -135,6 +171,7 @@ func (s *Store) ApplyOutcome(ctx context.Context, episodeID string, muts []Mutat
 	if err := s.ensure(); err != nil {
 		return err
 	}
+	ctx = s.withSecretCodec(ctx)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin world transaction: %w", err)
@@ -182,6 +219,7 @@ func (s *Store) CreateCommitment(ctx context.Context, c Commitment) error {
 	if err := s.ensure(); err != nil {
 		return err
 	}
+	ctx = s.withSecretCodec(ctx)
 	access := DataAccessFromContext(ctx, UseToolSearch)
 	if !access.AllOwners {
 		stampCommitmentOwner(&c, OutcomeMeta{UserID: access.Principal.UserID, SessionID: access.Principal.SessionID})
@@ -224,6 +262,7 @@ func (s *Store) UpdateCommitmentCAS(ctx context.Context, id string, expectedRevi
 	if err := s.ensure(); err != nil {
 		return err
 	}
+	ctx = s.withSecretCodec(ctx)
 	principal := PrincipalFromContext(ctx)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -273,6 +312,7 @@ func (s *Store) ListCommitments(ctx context.Context, states []string, dueBefore 
 	if err := s.ensure(); err != nil {
 		return nil, err
 	}
+	ctx = s.withSecretCodec(ctx)
 	return s.listCommitments(ctx, states, dueBefore, 0)
 }
 
@@ -336,6 +376,7 @@ func (s *Store) AppendJournal(ctx context.Context, entry JournalEntry) error {
 	if err := s.ensure(); err != nil {
 		return err
 	}
+	ctx = s.withSecretCodec(ctx)
 	access := DataAccessFromContext(ctx, UseToolSearch)
 	if !access.AllOwners {
 		stampJournalOwner(&entry, OutcomeMeta{
@@ -379,12 +420,14 @@ func (s *Store) ListJournal(ctx context.Context, sinceOccurredAt string, limit i
 	if err := s.ensure(); err != nil {
 		return nil, err
 	}
+	ctx = s.withSecretCodec(ctx)
 	if limit <= 0 {
 		limit = 20
 	}
 	query := `
 		SELECT id, episode_id, kind, summary, detail, occurred_at, rollup_id,
-		       scope, user_id, session_id, sensitivity, actor_type
+		       scope, user_id, session_id, sensitivity, actor_type,
+		       encrypted_payload, encryption_key_id, encryption_nonce, encryption_version
 		FROM journal`
 	var where []string
 	var args []any
@@ -407,7 +450,7 @@ func (s *Store) ListJournal(ctx context.Context, sinceOccurredAt string, limit i
 
 	var out []JournalEntry
 	for rows.Next() {
-		entry, err := scanJournalEntry(rows)
+		entry, err := scanJournalEntry(ctx, rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan journal entry: %w", err)
 		}
@@ -430,12 +473,14 @@ func (s *Store) ListOutcomes(ctx context.Context, limit int) ([]JournalEntry, er
 	if err := s.ensure(); err != nil {
 		return nil, err
 	}
+	ctx = s.withSecretCodec(ctx)
 	if limit <= 0 {
 		limit = 200
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, episode_id, kind, summary, detail, occurred_at, rollup_id,
-		       scope, user_id, session_id, sensitivity, actor_type
+		       scope, user_id, session_id, sensitivity, actor_type,
+		       encrypted_payload, encryption_key_id, encryption_nonce, encryption_version
 		FROM journal
 		WHERE kind = 'outcome' AND `+mustJournalReadPolicy(ctx, "")+`
 		ORDER BY occurred_at DESC, id DESC LIMIT ?`, append(journalReadPolicyArgs(ctx, ""), limit)...)
@@ -446,7 +491,7 @@ func (s *Store) ListOutcomes(ctx context.Context, limit int) ([]JournalEntry, er
 
 	var out []JournalEntry
 	for rows.Next() {
-		entry, err := scanJournalEntry(rows)
+		entry, err := scanJournalEntry(ctx, rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan outcome entry: %w", err)
 		}
@@ -472,12 +517,14 @@ func (s *Store) ListDistillCandidatesWithoutDraft(ctx context.Context, limit int
 	if err := s.ensure(); err != nil {
 		return nil, err
 	}
+	ctx = s.withSecretCodec(ctx)
 	if limit <= 0 {
 		limit = 20
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT c.id, c.episode_id, c.kind, c.summary, c.detail, c.occurred_at, c.rollup_id,
-		       c.scope, c.user_id, c.session_id, c.sensitivity, c.actor_type
+		       c.scope, c.user_id, c.session_id, c.sensitivity, c.actor_type,
+		       c.encrypted_payload, c.encryption_key_id, c.encryption_nonce, c.encryption_version
 		FROM journal c
 		WHERE c.kind = 'decision'
 		  AND c.summary LIKE 'distill candidate: %'
@@ -492,7 +539,7 @@ func (s *Store) ListDistillCandidatesWithoutDraft(ctx context.Context, limit int
 
 	var out []JournalEntry
 	for rows.Next() {
-		entry, err := scanJournalEntry(rows)
+		entry, err := scanJournalEntry(ctx, rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan distill candidate: %w", err)
 		}
@@ -514,6 +561,7 @@ func (s *Store) UnrolledBeyond(ctx context.Context, keepRecent, limit int) ([]Jo
 	if err := s.ensure(); err != nil {
 		return nil, err
 	}
+	ctx = s.withSecretCodec(ctx)
 	if keepRecent < 0 {
 		keepRecent = 0
 	}
@@ -524,6 +572,7 @@ func (s *Store) UnrolledBeyond(ctx context.Context, keepRecent, limit int) ([]Jo
 		WITH ranked AS (
 			SELECT id, episode_id, kind, summary, detail, occurred_at, rollup_id,
 			       scope, user_id, session_id, sensitivity, actor_type,
+			       encrypted_payload, encryption_key_id, encryption_nonce, encryption_version,
 			       ROW_NUMBER() OVER (
 			           PARTITION BY scope, user_id, session_id
 			           ORDER BY occurred_at DESC, id DESC
@@ -541,7 +590,8 @@ func (s *Store) UnrolledBeyond(ctx context.Context, keepRecent, limit int) ([]Jo
 			LIMIT 1
 		)
 		SELECT e.id, e.episode_id, e.kind, e.summary, e.detail, e.occurred_at,
-		       e.rollup_id, e.scope, e.user_id, e.session_id, e.sensitivity, e.actor_type
+		       e.rollup_id, e.scope, e.user_id, e.session_id, e.sensitivity, e.actor_type,
+		       e.encrypted_payload, e.encryption_key_id, e.encryption_nonce, e.encryption_version
 		FROM eligible e
 		JOIN selected_owner o USING (scope, user_id, session_id)
 		ORDER BY e.occurred_at ASC, e.id ASC
@@ -553,7 +603,7 @@ func (s *Store) UnrolledBeyond(ctx context.Context, keepRecent, limit int) ([]Jo
 
 	var out []JournalEntry
 	for rows.Next() {
-		entry, err := scanJournalEntry(rows)
+		entry, err := scanJournalEntry(ctx, rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan journal entry: %w", err)
 		}
@@ -644,6 +694,7 @@ func (s *Store) CommitmentsDigest(ctx context.Context, dueWithin string) (string
 	if err := s.ensure(); err != nil {
 		return "", err
 	}
+	ctx = s.withSecretCodec(ctx)
 	commitments, err := s.listCommitments(ctx, []string{"active"}, dueWithin, 20)
 	if err != nil {
 		return "", err
@@ -862,11 +913,10 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 				return err
 			}
 			oldRevision, newRevision := oldRecord.Revision, newRecord.Revision
-			if err := appendMemoryEvidence(ctx, exec, MemoryEvidence{
-				MemoryID: newID, EvidenceType: policy.WriteContext.EvidenceType,
-				EvidenceRef: policy.WriteContext.EvidenceRef, Actor: policy.WriteContext.Actor,
+			if err := appendMemoryRecordEvidence(ctx, exec, newRecord, MemoryEvidence{
+				EvidenceType: policy.WriteContext.EvidenceType,
+				EvidenceRef:  policy.WriteContext.EvidenceRef, Actor: policy.WriteContext.Actor,
 				SourceEpisode: episodeID, Confidence: newRecord.Confidence,
-				PayloadHash: memoryContentHash(newRecord.Title, newRecord.Content),
 			}); err != nil {
 				return err
 			}
@@ -931,6 +981,21 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 				Detail: compactLine(mut.Reason), Scope: string(restored.Scope), UserID: restored.UserID,
 				SessionID: restored.SessionID, Sensitivity: restored.Sensitivity, ActorType: owner.Actor,
 			}); err != nil {
+				return err
+			}
+		case "memory.purge":
+			id := strings.TrimSpace(mut.Target)
+			if mut.ExpectedRevision <= 0 || compactLine(mut.Reason) == "" {
+				return fmt.Errorf("memory.purge requires expected_revision and reason")
+			}
+			if err := memoryVisibleToOwner(ctx, exec, id, owner); err != nil {
+				return err
+			}
+			actor := owner.Actor
+			if actor == ActorUnknown {
+				actor = ActorUser
+			}
+			if err := hardPurgeMemory(ctx, exec, id, mut.ExpectedRevision, mut.Reason, actor); err != nil {
 				return err
 			}
 		case "memory.forget":
@@ -1016,11 +1081,10 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 			if err != nil {
 				return err
 			}
-			if err := appendMemoryEvidence(ctx, exec, MemoryEvidence{
-				MemoryID: stored.ID, EvidenceType: policy.WriteContext.EvidenceType,
-				EvidenceRef: policy.WriteContext.EvidenceRef, Actor: policy.WriteContext.Actor,
+			if err := appendMemoryRecordEvidence(ctx, exec, stored, MemoryEvidence{
+				EvidenceType: policy.WriteContext.EvidenceType,
+				EvidenceRef:  policy.WriteContext.EvidenceRef, Actor: policy.WriteContext.Actor,
 				SourceEpisode: episodeID, Confidence: stored.Confidence,
-				PayloadHash: memoryContentHash(stored.Title, stored.Content),
 			}); err != nil {
 				return err
 			}
@@ -1207,13 +1271,21 @@ func createCommitment(ctx context.Context, exec sqlExecer, c Commitment) error {
 	if c.Revision <= 0 {
 		c.Revision = 1
 	}
+	storage, err := prepareCommitmentStorage(ctx, c)
+	if err != nil {
+		return err
+	}
 	_, err = exec.ExecContext(ctx, `
 		INSERT INTO commitments
 			(id, kind, title, body, state, due_at, horizon, source_episode,
-			 scope, user_id, session_id, sensitivity, revision)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		c.ID, c.Kind, c.Title, c.Body, c.State, nullableDue(c.DueAt), c.Horizon, c.SourceEpisode,
-		c.Scope, c.UserID, c.SessionID, c.Sensitivity, c.Revision)
+			 scope, user_id, session_id, sensitivity, revision, encrypted_payload,
+			 encryption_key_id, encryption_nonce, encryption_version)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		storage.ID, storage.Kind, storage.Title, storage.Body, storage.State,
+		nullableDue(storage.DueAt), storage.Horizon, storage.SourceEpisode,
+		storage.Scope, storage.UserID, storage.SessionID, storage.Sensitivity, storage.Revision,
+		storage.encryptedPayload, storage.encryptionKeyID, storage.encryptionNonce,
+		storage.encryptionVersion)
 	if err != nil {
 		return fmt.Errorf("create commitment: %w", err)
 	}
@@ -1238,8 +1310,39 @@ func updateCommitment(ctx context.Context, exec sqlExecer, id string, set map[st
 	if stampSource {
 		normalized["source_episode"] = sourceEpisode
 	}
+	current, err := commitmentOwnerByID(ctx, exec, id)
+	if err != nil {
+		return fmt.Errorf("read commitment for update: %w", err)
+	}
+	if value, ok := normalized["title"]; ok {
+		title, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("commitment title must be a string")
+		}
+		current.Title = title
+	}
+	if value, ok := normalized["body"]; ok {
+		body, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("commitment body must be a string")
+		}
+		current.Body = body
+	}
+	storage, err := prepareCommitmentStorage(ctx, current)
+	if err != nil {
+		return err
+	}
+	// Always rewrite the payload columns together. For a secret row this prevents
+	// an update from putting new title/body plaintext beside an old envelope.
+	normalized["title"] = storage.Title
+	normalized["body"] = storage.Body
+	normalized["encrypted_payload"] = storage.encryptedPayload
+	normalized["encryption_key_id"] = storage.encryptionKeyID
+	normalized["encryption_nonce"] = storage.encryptionNonce
+	normalized["encryption_version"] = storage.encryptionVersion
 
-	order := []string{"title", "body", "state", "due_at", "horizon", "source_episode"}
+	order := []string{"title", "body", "state", "due_at", "horizon", "source_episode",
+		"encrypted_payload", "encryption_key_id", "encryption_nonce", "encryption_version"}
 	sets := make([]string, 0, len(normalized)+1)
 	args := make([]any, 0, len(normalized)+1)
 	for _, column := range order {
@@ -1296,14 +1399,24 @@ func claimOutcomeJournal(ctx context.Context, exec sqlExecer, episodeID string, 
 		detail = fmt.Sprintf("unverified_actions=%d", meta.UnverifiedActions)
 	}
 	scope, userID, sessionID := normalizedOutcomeOwner(meta)
+	entry, err := prepareJournalStorage(ctx, JournalEntry{
+		ID: "journal_outcome_" + episodeID, EpisodeID: episodeID, Kind: "outcome",
+		Summary: summary, Detail: detail, Scope: scope, UserID: userID, SessionID: sessionID,
+		Sensitivity: defaultSensitivity(meta.Sensitivity), ActorType: meta.Actor,
+	})
+	if err != nil {
+		return false, err
+	}
 	res, err := exec.ExecContext(ctx, `
 			INSERT OR IGNORE INTO journal
 				(id, episode_id, kind, summary, detail, parent_episode_id, value_created_usd,
-				 scope, user_id, session_id, sensitivity, actor_type)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		"journal_outcome_"+episodeID, episodeID, "outcome", summary, detail,
-		meta.ParentEpisodeID, meta.ValueCreatedUSD, scope, userID, sessionID,
-		defaultSensitivity(meta.Sensitivity), meta.Actor)
+				 scope, user_id, session_id, sensitivity, actor_type, encrypted_payload,
+				 encryption_key_id, encryption_nonce, encryption_version)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		entry.ID, episodeID, entry.Kind, entry.Summary, entry.Detail,
+		meta.ParentEpisodeID, meta.ValueCreatedUSD, entry.Scope, entry.UserID, entry.SessionID,
+		entry.Sensitivity, entry.ActorType, entry.encryptedPayload, entry.encryptionKeyID,
+		entry.encryptionNonce, entry.encryptionVersion)
 	if err != nil {
 		return false, fmt.Errorf("append outcome journal: %w", err)
 	}
@@ -1354,28 +1467,36 @@ func appendJournal(ctx context.Context, exec sqlExecer, entry JournalEntry) erro
 	if entry.ID == "" {
 		entry.ID = "journal_" + uuid.NewString()
 	}
+	storage, err := prepareJournalStorage(ctx, entry)
+	if err != nil {
+		return err
+	}
 	if entry.OccurredAt == "" {
 		_, err := exec.ExecContext(ctx, `
 				INSERT INTO journal
 					(id, episode_id, kind, summary, detail, rollup_id, scope, user_id, session_id,
-					 sensitivity, actor_type)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			entry.ID, entry.EpisodeID, entry.Kind, entry.Summary, entry.Detail,
-			entry.RollupID, entry.Scope, entry.UserID, entry.SessionID,
-			defaultSensitivity(entry.Sensitivity), entry.ActorType)
+					 sensitivity, actor_type, encrypted_payload, encryption_key_id,
+					 encryption_nonce, encryption_version)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			storage.ID, storage.EpisodeID, storage.Kind, storage.Summary, storage.Detail,
+			storage.RollupID, storage.Scope, storage.UserID, storage.SessionID,
+			storage.Sensitivity, storage.ActorType, storage.encryptedPayload,
+			storage.encryptionKeyID, storage.encryptionNonce, storage.encryptionVersion)
 		if err != nil {
 			return fmt.Errorf("append journal: %w", err)
 		}
 		return nil
 	}
-	_, err := exec.ExecContext(ctx, `
+	_, err = exec.ExecContext(ctx, `
 			INSERT INTO journal
 				(id, episode_id, kind, summary, detail, occurred_at, rollup_id, scope, user_id, session_id,
-				 sensitivity, actor_type)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		entry.ID, entry.EpisodeID, entry.Kind, entry.Summary, entry.Detail,
-		entry.OccurredAt, entry.RollupID, entry.Scope, entry.UserID, entry.SessionID,
-		defaultSensitivity(entry.Sensitivity), entry.ActorType)
+				 sensitivity, actor_type, encrypted_payload, encryption_key_id,
+				 encryption_nonce, encryption_version)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		storage.ID, storage.EpisodeID, storage.Kind, storage.Summary, storage.Detail,
+		storage.OccurredAt, storage.RollupID, storage.Scope, storage.UserID, storage.SessionID,
+		storage.Sensitivity, storage.ActorType, storage.encryptedPayload,
+		storage.encryptionKeyID, storage.encryptionNonce, storage.encryptionVersion)
 	if err != nil {
 		return fmt.Errorf("append journal: %w", err)
 	}
@@ -1451,12 +1572,13 @@ func journalReadPolicyArgs(ctx context.Context, prefix string) []any {
 	return args
 }
 
+const commitmentSelect = `id, kind, title, body, state, horizon, source_episode,
+	COALESCE(due_at, ''), scope, user_id, session_id, sensitivity,
+	revision, created_at, updated_at, encrypted_payload, encryption_key_id,
+	encryption_nonce, encryption_version`
+
 func (s *Store) listCommitments(ctx context.Context, states []string, dueBefore string, limit int) ([]Commitment, error) {
-	query := `
-		SELECT id, kind, title, body, state, horizon, source_episode,
-		       COALESCE(due_at, ''), scope, user_id, session_id, sensitivity,
-		       revision, created_at, updated_at
-		FROM commitments`
+	query := `SELECT ` + commitmentSelect + ` FROM commitments`
 	var where []string
 	var args []any
 	access := DataAccessFromContext(ctx, UseToolSearch)
@@ -1498,7 +1620,7 @@ func (s *Store) listCommitments(ctx context.Context, states []string, dueBefore 
 
 	var out []Commitment
 	for rows.Next() {
-		c, err := scanCommitment(rows)
+		c, err := scanCommitment(ctx, rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan commitment: %w", err)
 		}
@@ -1510,7 +1632,7 @@ func (s *Store) listCommitments(ctx context.Context, states []string, dueBefore 
 	return out, nil
 }
 
-func scanCommitment(row rowScanner) (Commitment, error) {
+func scanCommitment(ctx context.Context, row rowScanner) (Commitment, error) {
 	var c Commitment
 	err := row.Scan(
 		&c.ID,
@@ -1528,8 +1650,15 @@ func scanCommitment(row rowScanner) (Commitment, error) {
 		&c.Revision,
 		&c.CreatedAt,
 		&c.UpdatedAt,
+		&c.encryptedPayload,
+		&c.encryptionKeyID,
+		&c.encryptionNonce,
+		&c.encryptionVersion,
 	)
-	return c, err
+	if err != nil {
+		return Commitment{}, err
+	}
+	return openCommitmentStorage(ctx, c)
 }
 
 func commitmentVisibleToOwner(ctx context.Context, exec sqlExecer, id string, owner OutcomeMeta) error {
@@ -1551,14 +1680,11 @@ func commitmentVisibleToOwner(ctx context.Context, exec sqlExecer, id string, ow
 }
 
 func commitmentOwnerByID(ctx context.Context, exec sqlExecer, id string) (Commitment, error) {
-	return scanCommitment(queryRowContext(ctx, exec, `
-		SELECT id, kind, title, body, state, horizon, source_episode,
-		       COALESCE(due_at, ''), scope, user_id, session_id, sensitivity,
-		       revision, created_at, updated_at
-		FROM commitments WHERE id = ?`, strings.TrimSpace(id)))
+	return scanCommitment(ctx, queryRowContext(ctx, exec, `
+		SELECT `+commitmentSelect+` FROM commitments WHERE id = ?`, strings.TrimSpace(id)))
 }
 
-func scanJournalEntry(row rowScanner) (JournalEntry, error) {
+func scanJournalEntry(ctx context.Context, row rowScanner) (JournalEntry, error) {
 	var entry JournalEntry
 	err := row.Scan(
 		&entry.ID,
@@ -1573,8 +1699,15 @@ func scanJournalEntry(row rowScanner) (JournalEntry, error) {
 		&entry.SessionID,
 		&entry.Sensitivity,
 		&entry.ActorType,
+		&entry.encryptedPayload,
+		&entry.encryptionKeyID,
+		&entry.encryptionNonce,
+		&entry.encryptionVersion,
 	)
-	return entry, err
+	if err != nil {
+		return JournalEntry{}, err
+	}
+	return openJournalStorage(ctx, entry)
 }
 
 func rollupOwner(ctx context.Context, tx *sql.Tx, ids []string) (MemoryRecord, error) {

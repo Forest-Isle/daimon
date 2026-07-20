@@ -48,3 +48,46 @@ func TestProposalInheritsCommitmentOwnerAndRejectsForeignDecision(t *testing.T) 
 		t.Fatalf("proposal change rows=%d", changes)
 	}
 }
+
+func TestSecretProposalStoresOnlyProtectedSourceReference(t *testing.T) {
+	store := openTestStore(t)
+	sensitiveTitle := "renew credential lunar-991"
+	sensitiveBody := "the replacement token is cobalt-731"
+	if err := store.Create(context.Background(), Proposal{
+		ID: "proposal_secret_reference", Title: sensitiveTitle, Body: sensitiveBody,
+		ActionPlan: "send cobalt-731 to the provider", CreatedAt: 1,
+		Scope: world.MemoryScopeUser, UserID: "u1", Sensitivity: world.MemorySecret,
+		SourceKind: "memory_relation", SourceRef: "relation_123",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var title, body, actionPlan, sourceKind, sourceRef string
+	if err := store.db.QueryRow(`
+		SELECT title, body, action_plan, source_kind, source_ref
+		FROM proposals WHERE id = 'proposal_secret_reference'`).Scan(
+		&title, &body, &actionPlan, &sourceKind, &sourceRef); err != nil {
+		t.Fatal(err)
+	}
+	if title != protectedProposalTitle || body != protectedProposalBody || actionPlan != "" ||
+		sourceKind != "memory_relation" || sourceRef != "relation_123" {
+		t.Fatalf("protected proposal title=%q body=%q plan=%q source=%s/%s",
+			title, body, actionPlan, sourceKind, sourceRef)
+	}
+	u1ctx := world.WithPrincipal(context.Background(), world.Principal{UserID: "u1"})
+	if pending, err := store.ListPending(u1ctx, 2); err != nil || len(pending) != 0 {
+		t.Fatalf("ordinary secret proposal read=%+v err=%v", pending, err)
+	}
+	secretCtx := world.WithDataAccess(context.Background(), world.DataAccess{
+		Principal: world.Principal{UserID: "u1"}, Use: world.UseToolSearch, IncludeSecret: true,
+	})
+	pending, err := store.ListPending(secretCtx, 2)
+	if err != nil || len(pending) != 1 || pending[0].Title != protectedProposalTitle {
+		t.Fatalf("explicit secret proposal read=%+v err=%v", pending, err)
+	}
+	if err := store.Create(context.Background(), Proposal{
+		ID: "proposal_secret_no_source", Title: sensitiveTitle, CreatedAt: 1,
+		Sensitivity: world.MemorySecret,
+	}); err == nil {
+		t.Fatal("source-less secret proposal was accepted")
+	}
+}

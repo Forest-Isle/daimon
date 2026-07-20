@@ -124,6 +124,16 @@ func TestTrajectoryPairsDropsEmptyRollouts(t *testing.T) {
 	}
 }
 
+func TestTrajectoryPairsExcludeClassifiedRolloutsByDefault(t *testing.T) {
+	trajs := []Trajectory{
+		{Task: "t", SessionID: "public-win", Passed: true, Exchanges: []agent.ProviderExchange{trajExchange("public-win", 0, "good")}},
+		{Task: "t", SessionID: "private-loss", Passed: false, TrainingExcluded: true, Exchanges: []agent.ProviderExchange{trajExchange("private-loss", 0, "bad")}},
+	}
+	if pairs := TrajectoryPairs(trajs); len(pairs) != 0 {
+		t.Fatalf("training-excluded trajectory produced %d pair(s)", len(pairs))
+	}
+}
+
 func TestSyncBusDeliversInOrderAndComplete(t *testing.T) {
 	bus := NewSyncBus()
 	rec := NewRecorder()

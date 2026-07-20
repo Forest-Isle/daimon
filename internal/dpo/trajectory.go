@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/Forest-Isle/daimon/internal/agent"
+	"github.com/Forest-Isle/daimon/internal/telemetry"
 )
 
 // SourceTaskOutcome labels pairs derived from whole-trajectory task outcome: a
@@ -70,11 +71,12 @@ func (s *syncSub) Unsubscribe() {
 type Recorder struct {
 	mu        sync.Mutex
 	bySession map[string][]agent.ProviderExchange
+	excluded  map[string]bool
 }
 
 // NewRecorder returns an empty Recorder ready to Subscribe to a bus.
 func NewRecorder() *Recorder {
-	return &Recorder{bySession: make(map[string][]agent.ProviderExchange)}
+	return &Recorder{bySession: make(map[string][]agent.ProviderExchange), excluded: make(map[string]bool)}
 }
 
 // Subscribe attaches the recorder to bus. It keeps only ProviderExchange events;
@@ -91,8 +93,20 @@ func (r *Recorder) Subscribe(bus agent.EventBus) agent.Subscription {
 		}
 		r.mu.Lock()
 		r.bySession[ex.SessionID] = append(r.bySession[ex.SessionID], ex)
+		if telemetry.ClassifyReplayEvent(ex) != telemetry.ClassificationPublic {
+			r.excluded[ex.SessionID] = true
+		}
 		r.mu.Unlock()
 	})
+}
+
+func (r *Recorder) TrainingExcluded(sessionID string) bool {
+	if r == nil {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.excluded[sessionID]
 }
 
 // Trajectory returns the exchanges captured for sessionID in recorded order, or
@@ -130,10 +144,11 @@ func cloneRaw(raw []byte) []byte {
 // passed that task's checks. The caller builds these from canary trial results
 // so this package stays free of a canary dependency.
 type Trajectory struct {
-	Task      string
-	SessionID string
-	Exchanges []agent.ProviderExchange
-	Passed    bool
+	Task             string
+	SessionID        string
+	Exchanges        []agent.ProviderExchange
+	Passed           bool
+	TrainingExcluded bool
 }
 
 // RenderTrajectory renders a rollout's exchanges into one response string, one
@@ -192,6 +207,9 @@ func TrajectoryPairs(trajectories []Trajectory) []Pair {
 func groupByTask(trajectories []Trajectory) (map[string][]Trajectory, []string) {
 	byTask := make(map[string][]Trajectory)
 	for _, t := range trajectories {
+		if t.TrainingExcluded {
+			continue
+		}
 		byTask[t.Task] = append(byTask[t.Task], t)
 	}
 	tasks := make([]string, 0, len(byTask))

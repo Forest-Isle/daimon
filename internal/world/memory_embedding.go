@@ -64,7 +64,7 @@ func (s *Store) ListPendingEmbeddings(ctx context.Context, model string, dimensi
 			SELECT 'journal' AS aggregate_kind, id,
 			       trim(summary || ' ' || detail) AS text,
 			       occurred_at
-			FROM journal WHERE `+condition+`
+			FROM journal WHERE sensitivity != 'secret' AND `+condition+`
 			UNION ALL
 			SELECT 'memory' AS aggregate_kind, id,
 			       trim(title || ' ' || content) AS text,
@@ -103,7 +103,8 @@ func (s *Store) SetEmbedding(ctx context.Context, kind EmbeddingTargetKind, id s
 	var query string
 	switch kind {
 	case EmbeddingTargetJournal:
-		query = `UPDATE journal SET embedding = ?, embedding_model = ?, embedding_dimension = ? WHERE id = ?`
+		query = `UPDATE journal SET embedding = ?, embedding_model = ?, embedding_dimension = ?
+			WHERE id = ? AND sensitivity != 'secret'`
 	case EmbeddingTargetMemory:
 		query = `UPDATE memories SET embedding = ?, embedding_model = ?, embedding_dimension = ?
 			WHERE id = ? AND status = 'active' AND sensitivity != 'secret'`

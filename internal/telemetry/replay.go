@@ -12,9 +12,12 @@ import (
 )
 
 type ReplayRecord struct {
-	TS      string          `json:"ts"`
-	Type    string          `json:"type"`
-	Payload json.RawMessage `json:"payload"`
+	TS               string             `json:"ts"`
+	Type             string             `json:"type"`
+	Classification   DataClassification `json:"classification,omitempty"`
+	Redacted         bool               `json:"redacted,omitempty"`
+	TrainingEligible *bool              `json:"training_eligible,omitempty"`
+	Payload          json.RawMessage    `json:"payload"`
 }
 
 type ReplayRecorder struct {
@@ -48,16 +51,22 @@ func (r *ReplayRecorder) Record(event agent.Event) error {
 	if r == nil || event == nil || !isReplayEvent(event) {
 		return nil
 	}
+	classification := ClassifyReplayEvent(event)
+	redacted := classification == ClassificationSecret
+	if redacted {
+		event = redactSecretReplayEvent(event)
+	}
 	payload, err := json.Marshal(event)
 	if err != nil {
 		return fmt.Errorf("marshal replay payload: %w", err)
 	}
 
 	now := r.currentTime().UTC()
+	trainingEligible := classification == ClassificationPublic
 	record := ReplayRecord{
-		TS:      now.Format(time.RFC3339Nano),
-		Type:    event.EventType(),
-		Payload: payload,
+		TS: now.Format(time.RFC3339Nano), Type: event.EventType(),
+		Classification: classification, Redacted: redacted,
+		TrainingEligible: &trainingEligible, Payload: payload,
 	}
 	line, err := json.Marshal(record)
 	if err != nil {
@@ -106,11 +115,11 @@ func (r *ReplayRecorder) openForDateLocked(date string) error {
 		}
 		r.file = nil
 	}
-	if err := os.MkdirAll(r.dir, 0o755); err != nil {
+	if err := os.MkdirAll(r.dir, 0o700); err != nil {
 		return fmt.Errorf("create replay dir: %w", err)
 	}
 	path := filepath.Join(r.dir, date+".jsonl")
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("open replay file: %w", err)
 	}

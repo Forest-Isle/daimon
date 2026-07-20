@@ -192,7 +192,7 @@ func findWriteConflict(ctx context.Context, exec sqlExecer, record MemoryRecord,
 	}
 	defer rows.Close()
 	for rows.Next() {
-		existing, err := scanMemoryRow(rows)
+		existing, err := scanMemoryRow(ctx, rows)
 		if err != nil {
 			return MemoryRecord{}, "", fmt.Errorf("scan write conflict: %w", err)
 		}
@@ -312,6 +312,7 @@ func (s *Store) RelateMemories(ctx context.Context, relation MemoryRelation) (st
 	if err := s.ensure(); err != nil {
 		return "", err
 	}
+	ctx = s.withSecretCodec(ctx)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", fmt.Errorf("begin relate memories: %w", err)
@@ -418,6 +419,7 @@ func (s *Store) ResolveMemoryRelation(ctx context.Context, id string, accept boo
 	if err := s.ensure(); err != nil {
 		return err
 	}
+	ctx = s.withSecretCodec(ctx)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin resolve memory relation: %w", err)
