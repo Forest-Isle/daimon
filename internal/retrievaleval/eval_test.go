@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/Forest-Isle/daimon/internal/world"
 )
@@ -17,6 +18,7 @@ func TestMetrics(t *testing.T) {
 		wantPrecision float64
 		wantF1        float64
 		wantMRR       float64
+		wantNDCG      float64
 	}{
 		{
 			name: "empty gold",
@@ -35,6 +37,7 @@ func TestMetrics(t *testing.T) {
 			wantPrecision: 1,
 			wantF1:        1,
 			wantMRR:       1,
+			wantNDCG:      1,
 		},
 		{
 			name:          "partial hit",
@@ -44,6 +47,7 @@ func TestMetrics(t *testing.T) {
 			wantPrecision: 1.0 / 3.0,
 			wantF1:        0.4,
 			wantMRR:       0.5,
+			wantNDCG:      0.38685280723454163,
 		},
 		{
 			name:          "mrr first gold rank",
@@ -53,6 +57,7 @@ func TestMetrics(t *testing.T) {
 			wantPrecision: 1.0 / 3.0,
 			wantF1:        0.5,
 			wantMRR:       1.0 / 3.0,
+			wantNDCG:      0.5,
 		},
 	}
 
@@ -63,7 +68,16 @@ func TestMetrics(t *testing.T) {
 			assertFloat(t, "precision", gotPrecision, tc.wantPrecision)
 			assertFloat(t, "f1", gotF1, tc.wantF1)
 			assertFloat(t, "mrr", gotMRR, tc.wantMRR)
+			assertFloat(t, "ndcg", CalculateMetrics(tc.hits, tc.gold).NDCG, tc.wantNDCG)
 		})
+	}
+}
+
+func TestNDCGDeduplicatesRelevantIDs(t *testing.T) {
+	hits := []world.Hit{{ID: "a"}, {ID: "a"}, {ID: "b"}}
+	got := CalculateMetrics(hits, map[string]bool{"a": true, "b": true}).NDCG
+	if got <= 0 || got > 1 {
+		t.Fatalf("NDCG = %.6f, want in (0, 1]", got)
 	}
 }
 
@@ -109,6 +123,7 @@ func TestRun(t *testing.T) {
 				Precision:      0.75,
 				F1:             5.0 / 6.0,
 				MRR:            0.75,
+				NDCG:           0.8154648767857287,
 				TokensPerQuery: 3,
 				StoreSize:      9,
 			},
@@ -136,7 +151,28 @@ func TestRun(t *testing.T) {
 				t.Fatalf("Run() error = %v", err)
 			}
 			assertReport(t, got, tc.want)
+			if tc.name == "averages metrics and tokens" {
+				if len(got.Queries) != 2 || got.Queries[0].Name != "one" || got.Queries[1].Name != "two" {
+					t.Fatalf("per-query results = %#v", got.Queries)
+				}
+				if got.Queries[0].Metrics.NDCG != 1 || got.Queries[1].HitIDs[1] != "b" {
+					t.Fatalf("per-query evidence = %#v", got.Queries)
+				}
+				if got.LatencyP95 < got.LatencyP50 {
+					t.Fatalf("latency p95 %s < p50 %s", got.LatencyP95, got.LatencyP50)
+				}
+			}
 		})
+	}
+}
+
+func TestLatencyPercentile(t *testing.T) {
+	samples := []time.Duration{4 * time.Millisecond, time.Millisecond, 3 * time.Millisecond, 2 * time.Millisecond}
+	if got := latencyPercentile(samples, 0.50); got != 2*time.Millisecond {
+		t.Fatalf("p50 = %s, want 2ms", got)
+	}
+	if got := latencyPercentile(samples, 0.95); got != 4*time.Millisecond {
+		t.Fatalf("p95 = %s, want 4ms", got)
 	}
 }
 
@@ -154,6 +190,7 @@ func assertReport(t *testing.T, got, want SystemReport) {
 	assertFloat(t, "Precision", got.Precision, want.Precision)
 	assertFloat(t, "F1", got.F1, want.F1)
 	assertFloat(t, "MRR", got.MRR, want.MRR)
+	assertFloat(t, "NDCG", got.NDCG, want.NDCG)
 	assertFloat(t, "TokensPerQuery", got.TokensPerQuery, want.TokensPerQuery)
 	if got.StoreSize != want.StoreSize {
 		t.Fatalf("StoreSize = %d, want %d", got.StoreSize, want.StoreSize)

@@ -46,6 +46,18 @@ func (ConceptEmbedder) Embed(ctx context.Context, text string) ([]float32, error
 			vec[dim]++
 		}
 	}
+	// CJK text is not reliably split into semantic words by whitespace. These
+	// deterministic phrase aliases make multilingual paraphrase fixtures useful
+	// without introducing a tokenizer or a network embedding dependency.
+	for phrase, dim := range map[string]int{
+		"住所": 0, "迁居": 0, "搬家": 0, "住在": 0, "居住": 0,
+		"凭据": 1, "凭证": 1, "密码": 1, "轮换": 1, "更新": 1,
+		"日程": 2, "清晨": 2, "早上": 2, "早晨": 2, "安排": 2,
+	} {
+		if strings.Contains(text, phrase) {
+			vec[dim]++
+		}
+	}
 	return vec, nil
 }
 

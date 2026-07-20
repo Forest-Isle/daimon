@@ -63,9 +63,11 @@ func TestSeedCorpusBoostedReport(t *testing.T) {
 		Precision:      0.4583333333333333,
 		F1:             0.625,
 		MRR:            1,
+		NDCG:           1,
 		TokensPerQuery: 30.25,
 		StoreSize:      13,
 	})
+	t.Logf("retrieval latency p50=%s p95=%s", report.LatencyP50, report.LatencyP95)
 }
 
 func TestSeedParaphraseCorpusSemanticRecall(t *testing.T) {
@@ -112,6 +114,37 @@ func TestSeedParaphraseCorpusSemanticRecall(t *testing.T) {
 			t.Fatalf("%s semantic recall=%.3f, want 1 hits=%v", q.Name, semanticRecall, hitIDs(semanticHits))
 		}
 	}
+}
+
+func TestSeedChineseParaphraseCorpusSemanticRecall(t *testing.T) {
+	ctx := context.Background()
+	lexicalStore, qs := seedChineseParaphraseBenchStore(t, ctx)
+	lexicalReport, err := Run(ctx, lexicalStore.Retrieve, qs, 4)
+	if err != nil {
+		t.Fatalf("Run Chinese lexical error = %v", err)
+	}
+
+	semanticStore, semanticQs := seedChineseParaphraseBenchStore(t, ctx)
+	if !reflect.DeepEqual(qs, semanticQs) {
+		t.Fatalf("SeedChineseParaphraseCorpus queries differ:\n%#v\n%#v", qs, semanticQs)
+	}
+	semanticStore.SetEmbedder(ConceptEmbedder{})
+	embedWorldEntries(t, ctx, semanticStore, ConceptEmbedder{})
+	semanticReport, err := Run(ctx, semanticStore.Retrieve, semanticQs, 4)
+	if err != nil {
+		t.Fatalf("Run Chinese semantic error = %v", err)
+	}
+
+	if lexicalReport.Recall >= 1 {
+		t.Fatalf("Chinese lexical recall = %.3f, want < 1", lexicalReport.Recall)
+	}
+	if semanticReport.Recall != 1 || semanticReport.NDCG != 1 {
+		t.Fatalf("Chinese semantic report = %+v, want recall and NDCG 1", semanticReport)
+	}
+	if len(semanticReport.Queries) != len(semanticQs) {
+		t.Fatalf("Chinese per-query results = %d, want %d", len(semanticReport.Queries), len(semanticQs))
+	}
+	t.Logf("Chinese semantic latency p50=%s p95=%s", semanticReport.LatencyP50, semanticReport.LatencyP95)
 }
 
 func TestRankRobustness(t *testing.T) {
@@ -204,6 +237,22 @@ func seedParaphraseBenchStore(t *testing.T, ctx context.Context) (*world.Store, 
 	qs, err := SeedParaphraseCorpus(ctx, ws)
 	if err != nil {
 		t.Fatalf("SeedParaphraseCorpus() error = %v", err)
+	}
+	return ws, qs
+}
+
+func seedChineseParaphraseBenchStore(t *testing.T, ctx context.Context) (*world.Store, []LabeledQuery) {
+	t.Helper()
+	db, err := store.Open(filepath.Join(t.TempDir(), "world.db"))
+	if err != nil {
+		t.Fatalf("open Chinese paraphrase test db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	ws := world.NewStore(db.DB)
+	qs, err := SeedChineseParaphraseCorpus(ctx, ws)
+	if err != nil {
+		t.Fatalf("SeedChineseParaphraseCorpus() error = %v", err)
 	}
 	return ws, qs
 }
