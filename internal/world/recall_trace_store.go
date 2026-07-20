@@ -22,7 +22,8 @@ const (
 	// score explanation is captured by this schema.
 	RecallRankingVersion = "memory-quality-v4"
 
-	recallTraceTimeLayout = "2006-01-02T15:04:05.000000000Z"
+	recallTraceTimeLayout          = "2006-01-02T15:04:05.000000000Z"
+	defaultRecallTraceCleanupLimit = 500
 )
 
 // ErrRecallTraceNotFound hides whether a trace is absent, expired, or owned by
@@ -64,6 +65,13 @@ type RecallTraceRecord struct {
 	Items          []RecallTraceItemRecord             `json:"items,omitempty"`
 	CreatedAt      time.Time                           `json:"created_at"`
 	ExpiresAt      time.Time                           `json:"expires_at"`
+}
+
+type RecallTraceStorageReport struct {
+	Total    int64 `json:"total"`
+	Expired  int64 `json:"expired"`
+	Items    int64 `json:"items"`
+	Feedback int64 `json:"feedback"`
 }
 
 // BuildRecallTraceRecord projects an in-memory retrieval trace into the only
@@ -347,18 +355,84 @@ func (s *Store) RecallTraceContainsMemory(
 	return present, nil
 }
 
-// CleanupExpiredRecallTraces is the only all-owner trace operation. It is
-// intentionally restricted to maintenance access; item rows cascade.
-func (s *Store) CleanupExpiredRecallTraces(ctx context.Context, now time.Time) (int64, error) {
+// HasExpiredRecallTraces reports whether lifecycle maintenance has trace work
+// even when no canonical World aggregate changed.
+func (s *Store) HasExpiredRecallTraces(ctx context.Context, now time.Time) (bool, error) {
+	if err := s.ensure(); err != nil {
+		return false, err
+	}
+	if err := requireRecallTraceMaintenance(ctx); err != nil {
+		return false, err
+	}
+	var backlog bool
+	err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM recall_traces WHERE expires_at <= ? LIMIT 1)`,
+		formatRecallTraceTime(recallTraceNow(now))).Scan(&backlog)
+	if err != nil {
+		return false, fmt.Errorf("check expired recall traces: %w", err)
+	}
+	return backlog, nil
+}
+
+func (s *Store) RecallTraceStorageReport(ctx context.Context, now time.Time) (RecallTraceStorageReport, error) {
+	if err := s.ensure(); err != nil {
+		return RecallTraceStorageReport{}, err
+	}
+	if err := requireRecallTraceMaintenance(ctx); err != nil {
+		return RecallTraceStorageReport{}, err
+	}
+	var report RecallTraceStorageReport
+	err := s.db.QueryRowContext(ctx, `
+		SELECT
+			(SELECT COUNT(*) FROM recall_traces),
+			(SELECT COUNT(*) FROM recall_traces WHERE expires_at <= ?),
+			(SELECT COUNT(*) FROM recall_trace_items),
+			(SELECT COUNT(*) FROM memory_feedback WHERE trace_id != '')`,
+		formatRecallTraceTime(recallTraceNow(now))).Scan(
+		&report.Total, &report.Expired, &report.Items, &report.Feedback)
+	if err != nil {
+		return RecallTraceStorageReport{}, fmt.Errorf("read recall trace storage report: %w", err)
+	}
+	return report, nil
+}
+
+// CleanupExpiredRecallTraces removes one bounded expiry batch. Feedback detail
+// rows share the trace retention window; durable aggregate ranking signals in
+// memory_access_stats remain available. Trace items cascade with their parent.
+func (s *Store) CleanupExpiredRecallTraces(ctx context.Context, now time.Time, limits ...int) (int64, error) {
 	if err := s.ensure(); err != nil {
 		return 0, err
 	}
-	access := DataAccessFromContext(ctx, UseMaintenance)
-	if access.Use != UseMaintenance || !access.AllOwners {
-		return 0, fmt.Errorf("recall trace cleanup requires all-owner maintenance access")
+	if err := requireRecallTraceMaintenance(ctx); err != nil {
+		return 0, err
 	}
-	result, err := s.db.ExecContext(ctx, `DELETE FROM recall_traces WHERE expires_at <= ?`,
-		formatRecallTraceTime(recallTraceNow(now)))
+	limit := defaultRecallTraceCleanupLimit
+	if len(limits) > 0 && limits[0] > 0 {
+		limit = limits[0]
+	}
+	expiresAt := formatRecallTraceTime(recallTraceNow(now))
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin recall trace cleanup: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM memory_feedback WHERE trace_id IN (
+			SELECT id FROM recall_traces WHERE expires_at <= ?
+			ORDER BY expires_at, id LIMIT ?
+		)`, expiresAt, limit); err != nil {
+		return 0, fmt.Errorf("cleanup expired recall feedback: %w", err)
+	}
+	result, err := tx.ExecContext(ctx, `
+		DELETE FROM recall_traces WHERE id IN (
+			SELECT id FROM recall_traces WHERE expires_at <= ?
+			ORDER BY expires_at, id LIMIT ?
+		)`, expiresAt, limit)
 	if err != nil {
 		return 0, fmt.Errorf("cleanup expired recall traces: %w", err)
 	}
@@ -366,7 +440,19 @@ func (s *Store) CleanupExpiredRecallTraces(ctx context.Context, now time.Time) (
 	if err != nil {
 		return 0, fmt.Errorf("count expired recall traces: %w", err)
 	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit recall trace cleanup: %w", err)
+	}
+	committed = true
 	return deleted, nil
+}
+
+func requireRecallTraceMaintenance(ctx context.Context) error {
+	access := DataAccessFromContext(ctx, UseMaintenance)
+	if access.Use != UseMaintenance || !access.AllOwners {
+		return fmt.Errorf("recall trace maintenance requires all-owner maintenance access")
+	}
+	return nil
 }
 
 func recallTraceScopedAccess(ctx context.Context) (DataAccess, Owner, error) {

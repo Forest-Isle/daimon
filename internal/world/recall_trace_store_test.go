@@ -235,45 +235,97 @@ func TestRecallTraceExpiryAndMaintenanceCleanup(t *testing.T) {
 	db := openWorldTestDB(t)
 	store := NewStore(db.DB)
 	ctx := WithPrincipal(context.Background(), Principal{UserID: "u1"})
-	firstNow := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
-	secondNow := firstNow.Add(24 * time.Hour)
+	if _, _, err := store.Remember(context.Background(), MemoryRecord{
+		ID: "memory-1", Scope: MemoryScopeUser, UserID: "u1", Content: "trace cleanup memory",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	firstNow := now.Add(-29 * 24 * time.Hour)
+	thirdNow := now.Add(-28 * 24 * time.Hour)
+	secondNow := now
 	first := testRetrievalTrace("recall-expired")
+	third := testRetrievalTrace("recall-expired-next")
 	second := testRetrievalTrace("recall-live")
 	if _, err := store.PersistRecallTrace(ctx, first, Query{Text: "first"}, firstNow); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.PersistRecallTrace(ctx, third, Query{Text: "third"}, thirdNow); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.PersistRecallTrace(ctx, second, Query{Text: "second"}, secondNow); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordMemoryFeedback(ctx, MemoryFeedback{
+		TraceID: first.TraceID, MemoryID: "memory-1", Feedback: "stale",
+	}); err != nil {
 		t.Fatal(err)
 	}
 	firstExpiry := firstNow.Add(RecallTraceTTL)
 	if _, err := store.GetRecallTrace(ctx, first.TraceID, firstExpiry); !errors.Is(err, ErrRecallTraceNotFound) {
 		t.Fatalf("trace remained readable at expiry: %v", err)
 	}
-	if _, err := store.CleanupExpiredRecallTraces(ctx, firstExpiry.Add(time.Hour)); err == nil {
+	cleanupAt := now.Add(3 * 24 * time.Hour)
+	if _, err := store.CleanupExpiredRecallTraces(ctx, cleanupAt); err == nil {
 		t.Fatal("ordinary principal ran all-owner trace cleanup")
 	}
-	deleted, err := store.CleanupExpiredRecallTraces(
-		WithMaintenanceAccess(context.Background()), firstExpiry.Add(time.Hour))
+	maintenance := WithMaintenanceAccess(context.Background())
+	backlog, err := store.HasExpiredRecallTraces(maintenance, cleanupAt)
+	if err != nil || !backlog {
+		t.Fatalf("trace backlog=%v err=%v", backlog, err)
+	}
+	report, err := store.RecallTraceStorageReport(maintenance, cleanupAt)
+	if err != nil || report.Total != 3 || report.Expired != 2 || report.Items != 3 || report.Feedback != 1 {
+		t.Fatalf("trace report=%+v err=%v", report, err)
+	}
+	changesBefore, err := store.MaxWorldChangeSeq(maintenance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := store.CleanupExpiredRecallTraces(maintenance, cleanupAt, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if deleted != 1 {
 		t.Fatalf("deleted=%d want=1", deleted)
 	}
-	if _, err := store.GetRecallTrace(ctx, second.TraceID, firstExpiry.Add(time.Hour)); err != nil {
+	report, err = store.RecallTraceStorageReport(maintenance, cleanupAt)
+	if err != nil || report.Total != 2 || report.Expired != 1 || report.Feedback != 0 {
+		t.Fatalf("bounded cleanup report=%+v err=%v", report, err)
+	}
+	deleted, err = store.CleanupExpiredRecallTraces(maintenance, cleanupAt, 1)
+	if err != nil || deleted != 1 {
+		t.Fatalf("second cleanup deleted=%d err=%v", deleted, err)
+	}
+	if _, err := store.GetRecallTrace(ctx, second.TraceID, cleanupAt); err != nil {
 		t.Fatalf("live trace removed: %v", err)
 	}
-	var expiredParents, expiredItems int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM recall_traces WHERE id = ?`, first.TraceID).
+	var expiredParents, expiredItems, expiredFeedback int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM recall_traces WHERE id IN (?, ?)`, first.TraceID, third.TraceID).
 		Scan(&expiredParents); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.QueryRow(`SELECT COUNT(*) FROM recall_trace_items WHERE trace_id = ?`, first.TraceID).
+	if err := db.QueryRow(`SELECT COUNT(*) FROM recall_trace_items WHERE trace_id IN (?, ?)`, first.TraceID, third.TraceID).
 		Scan(&expiredItems); err != nil {
 		t.Fatal(err)
 	}
-	if expiredParents != 0 || expiredItems != 0 {
-		t.Fatalf("expired trace retained parent=%d items=%d", expiredParents, expiredItems)
+	if err := db.QueryRow(`SELECT COUNT(*) FROM memory_feedback WHERE trace_id IN (?, ?)`, first.TraceID, third.TraceID).
+		Scan(&expiredFeedback); err != nil {
+		t.Fatal(err)
+	}
+	changesAfter, err := store.MaxWorldChangeSeq(maintenance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backlog, err = store.HasExpiredRecallTraces(maintenance, cleanupAt)
+	if expiredParents != 0 || expiredItems != 0 || expiredFeedback != 0 || changesAfter != changesBefore ||
+		err != nil || backlog {
+		t.Fatalf("cleanup parent=%d items=%d feedback=%d changes=%d->%d backlog=%v err=%v",
+			expiredParents, expiredItems, expiredFeedback, changesBefore, changesAfter, backlog, err)
+	}
+	stats, err := store.GetMemoryAccessStats(ctx, "memory-1")
+	if err != nil || stats.LastFeedback != "stale" {
+		t.Fatalf("durable aggregate feedback stats=%+v err=%v", stats, err)
 	}
 }
 

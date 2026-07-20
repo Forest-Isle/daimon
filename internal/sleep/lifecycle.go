@@ -2,6 +2,7 @@ package sleep
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -30,12 +31,13 @@ func (j *LifecycleJob) Run(ctx context.Context) (string, error) {
 	options := j.options
 	options.Now = j.now().UTC()
 	options.DryRun = false
-	report, err := j.world.RunMemoryGC(ctx, options)
-	if err != nil {
+	report, gcErr := j.world.RunMemoryGC(ctx, options)
+	traces, traceErr := j.world.CleanupExpiredRecallTraces(ctx, options.Now)
+	if err := errors.Join(gcErr, traceErr); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("forgot %d, purged %d, and expired %d memory candidates",
-		report.Forgotten, report.Purged, report.ExpiredCandidates), nil
+	return fmt.Sprintf("forgot %d, purged %d, expired %d memory candidates, and deleted %d recall traces",
+		report.Forgotten, report.Purged, report.ExpiredCandidates, traces), nil
 }
 
 func (j *LifecycleJob) HasMaintenanceBacklog(ctx context.Context) (bool, error) {
@@ -45,6 +47,8 @@ func (j *LifecycleJob) HasMaintenanceBacklog(ctx context.Context) (bool, error) 
 	options := j.options
 	options.Now = j.now().UTC()
 	options.DryRun = true
-	report, err := j.world.RunMemoryGC(ctx, options)
-	return len(report.Actions) > 0 || report.ExpiredCandidates > 0, err
+	report, gcErr := j.world.RunMemoryGC(ctx, options)
+	traceBacklog, traceErr := j.world.HasExpiredRecallTraces(ctx, options.Now)
+	return len(report.Actions) > 0 || report.ExpiredCandidates > 0 || traceBacklog,
+		errors.Join(gcErr, traceErr)
 }
