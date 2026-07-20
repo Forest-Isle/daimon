@@ -260,9 +260,14 @@ func (s *Store) GetRecallTrace(ctx context.Context, traceID string, now time.Tim
 	if traceID == "" {
 		return RecallTraceRecord{}, fmt.Errorf("recall trace id is required")
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RecallTraceRecord{}, fmt.Errorf("begin recall trace read: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
 	record := RecallTraceRecord{ID: traceID, Owner: owner}
 	var sourceSummary, createdAt, expiresAt string
-	err = s.db.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 		SELECT data_use, intent, query_hash, query_bytes, ranking_version,
 		       candidate_count, selected_count, source_summary_json, created_at, expires_at
 		FROM recall_traces
@@ -289,7 +294,7 @@ func (s *Store) GetRecallTrace(ctx context.Context, traceID string, now time.Tim
 	if err != nil {
 		return RecallTraceRecord{}, fmt.Errorf("decode recall trace expiry: %w", err)
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := tx.QueryContext(ctx, `
 		SELECT source, item_id, original_rank, selected_rank, drop_reason,
 		       fusion_score, relevance_score, quality_score, planner_score,
 		       feedback_score, diversity_penalty, final_score
@@ -298,7 +303,6 @@ func (s *Store) GetRecallTrace(ctx context.Context, traceID string, now time.Tim
 	if err != nil {
 		return RecallTraceRecord{}, fmt.Errorf("read recall trace items: %w", err)
 	}
-	defer rows.Close()
 	for rows.Next() {
 		var item RecallTraceItemRecord
 		if err := rows.Scan(&item.Source, &item.ItemID, &item.OriginalRank,
@@ -311,7 +315,14 @@ func (s *Store) GetRecallTrace(ctx context.Context, traceID string, now time.Tim
 		record.Items = append(record.Items, item)
 	}
 	if err := rows.Err(); err != nil {
+		_ = rows.Close()
 		return RecallTraceRecord{}, fmt.Errorf("iterate recall trace items: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return RecallTraceRecord{}, fmt.Errorf("close recall trace items: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return RecallTraceRecord{}, fmt.Errorf("commit recall trace read: %w", err)
 	}
 	return record, nil
 }
@@ -475,8 +486,8 @@ func recallTraceScopedAccess(ctx context.Context) (DataAccess, Owner, error) {
 
 func validateRecallTraceRecord(record RecallTraceRecord) error {
 	record.ID = strings.TrimSpace(record.ID)
-	if record.ID == "" {
-		return fmt.Errorf("recall trace id is required")
+	if err := validateRecallTraceIdentifier("id", record.ID); err != nil {
+		return err
 	}
 	if !validRecallTraceDataUse(record.DataUse) {
 		return fmt.Errorf("invalid recall trace data use %q", record.DataUse)
@@ -495,8 +506,9 @@ func validateRecallTraceRecord(record RecallTraceRecord) error {
 	if err := validateRecallTraceToken("ranking version", record.RankingVersion, false); err != nil {
 		return err
 	}
-	if record.CreatedAt.IsZero() || record.ExpiresAt.IsZero() || !record.ExpiresAt.After(record.CreatedAt) {
-		return fmt.Errorf("recall trace requires a valid creation time and later expiry")
+	if record.CreatedAt.IsZero() || record.ExpiresAt.IsZero() ||
+		record.ExpiresAt.Sub(record.CreatedAt) != RecallTraceTTL {
+		return fmt.Errorf("recall trace expiry must equal the %s retention window", RecallTraceTTL)
 	}
 	selected := 0
 	seen := make(map[string]struct{}, len(record.Items))
@@ -547,8 +559,8 @@ func validateRecallTraceItem(item RecallTraceItemRecord) error {
 	if err := validateRecallTraceToken("source", item.Source, false); err != nil {
 		return err
 	}
-	if strings.TrimSpace(item.ItemID) == "" {
-		return fmt.Errorf("recall trace item id is required")
+	if err := validateRecallTraceIdentifier("item id", item.ItemID); err != nil {
+		return err
 	}
 	if item.OriginalRank < 1 || item.SelectedRank < 0 {
 		return fmt.Errorf("invalid recall trace ranks for %q/%q", item.Source, item.ItemID)
@@ -569,6 +581,21 @@ func validateRecallTraceItem(item RecallTraceItemRecord) error {
 		if math.IsNaN(value) || math.IsInf(value, 0) {
 			return fmt.Errorf("non-finite recall trace score for %q/%q", item.Source, item.ItemID)
 		}
+	}
+	return nil
+}
+
+func validateRecallTraceIdentifier(name, value string) error {
+	if value == "" || len(value) > 128 {
+		return fmt.Errorf("invalid recall trace %s", name)
+	}
+	for _, char := range value {
+		if (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') ||
+			(char >= '0' && char <= '9') || char == '_' || char == '-' ||
+			char == '.' || char == ':' {
+			continue
+		}
+		return fmt.Errorf("invalid recall trace %s", name)
 	}
 	return nil
 }

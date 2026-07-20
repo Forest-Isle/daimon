@@ -186,7 +186,8 @@ func TestMemoryToolStagesDuplicatePolicyMergeAtomically(t *testing.T) {
 		t.Fatalf("policy changed before outcome: %+v err=%v", before, err)
 	}
 	search, err := memoryTool.Execute(ctx, []byte(`{"operation":"search","content":"classify"}`))
-	if err != nil || search.Error != "" || search.Output != "No matching memories found." {
+	if err != nil || search.Error != "" || !strings.Contains(search.Output, "No matching memories found.") ||
+		!strings.HasPrefix(search.Output, "Recall trace: ") {
 		t.Fatalf("staged secret remained visible: %+v err=%v", search, err)
 	}
 	if err := store.ApplyOutcome(context.Background(), "episode-policy", buffer.Snapshot(), "tightened policy",
@@ -325,5 +326,20 @@ func TestMemoryToolSearchReturnsTraceAndRecordsFeedback(t *testing.T) {
 	stats, err := store.GetMemoryAccessStats(ctx, "memory_feedback_tool")
 	if err != nil || stats.LastFeedback != "helpful" {
 		t.Fatalf("stats=%+v err=%v", stats, err)
+	}
+	result, err = tool.Execute(ctx, []byte(`{"operation":"search","content":"no_such_memory_marker_7f2a"}`))
+	if err != nil || result.Error != "" || !strings.Contains(result.Output, "No matching memories found.") {
+		t.Fatalf("missing search result=%+v err=%v", result, err)
+	}
+	missingTrace := strings.TrimSpace(strings.TrimPrefix(strings.SplitN(result.Output, "\n", 2)[0], "Recall trace:"))
+	if missingTrace == "" {
+		t.Fatalf("missing search omitted recall trace: %q", result.Output)
+	}
+	result, err = tool.Execute(ctx, []byte(`{
+		"operation":"feedback","trace_id":"`+missingTrace+`","feedback":"missing",
+		"reason":"expected a remembered value"
+	}`))
+	if err != nil || result.Error != "" || !strings.Contains(result.Output, "feedback recorded") {
+		t.Fatalf("missing feedback result=%+v err=%v", result, err)
 	}
 }

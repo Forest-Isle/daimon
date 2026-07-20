@@ -123,6 +123,7 @@ func (s *Store) RetrieveWithTrace(ctx context.Context, q Query) ([]Hit, Retrieva
 		hits, err := s.recentJournal(ctx, q, limit)
 		trace.Sources["journal_recent"] = RetrievalSourceTrace{Candidates: len(hits)}
 		trace.TotalCandidates = len(hits)
+		trace.Rankings = directRecallRankings(hits)
 		s.persistRecallTraceBestEffort(ctx, q, &trace)
 		return hits, trace, err
 	}
@@ -203,6 +204,27 @@ func (s *Store) RetrieveWithTrace(ctx context.Context, q Query) ([]Hit, Retrieva
 	s.persistRecallTraceBestEffort(ctx, q, &trace)
 	return hits, trace, errors.Join(journalErr, commitErr, memoryErr, archiveErr,
 		embedErr, journalSemanticErr, memorySemanticErr, accessErr)
+}
+
+func directRecallRankings(hits []Hit) []RecallRankTrace {
+	rankings := make([]RecallRankTrace, len(hits))
+	for i, hit := range hits {
+		breakdown := hit.ScoreBreakdown
+		if breakdown.Feedback == 0 {
+			breakdown.Feedback = 1
+		}
+		if breakdown.Planner == 0 {
+			breakdown.Planner = 1
+		}
+		if breakdown.Final == 0 {
+			breakdown.Final = hit.Score
+		}
+		rankings[i] = RecallRankTrace{
+			Source: hit.Source, ID: hit.ID, Kind: hit.Kind,
+			OriginalRank: i + 1, SelectedRank: i + 1, ScoreBreakdown: breakdown,
+		}
+	}
+	return rankings
 }
 
 func (s *Store) persistRecallTraceBestEffort(ctx context.Context, q Query, trace *RetrievalTrace) {

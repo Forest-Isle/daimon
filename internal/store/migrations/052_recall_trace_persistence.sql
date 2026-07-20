@@ -62,3 +62,9 @@ WHEN NOT ((NEW.scope = 'global' AND NEW.user_id = '' AND NEW.session_id = '') OR
           (NEW.scope = 'user' AND NEW.user_id != '' AND NEW.session_id = '') OR
           (NEW.scope = 'session' AND NEW.session_id != ''))
 BEGIN SELECT RAISE(ABORT, 'invalid recall_traces owner shape'); END;
+
+-- Feedback written before this migration cannot prove exact-owner trace
+-- membership. Keep access counters, but remove unverifiable detail rows and
+-- ranking labels so only V4-validated feedback can affect future retrieval.
+DELETE FROM memory_feedback;
+UPDATE memory_access_stats SET last_feedback = '' WHERE last_feedback != '';

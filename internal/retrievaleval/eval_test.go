@@ -75,9 +75,12 @@ func TestMetrics(t *testing.T) {
 
 func TestNDCGDeduplicatesRelevantIDs(t *testing.T) {
 	hits := []world.Hit{{ID: "a"}, {ID: "a"}, {ID: "b"}}
-	got := CalculateMetrics(hits, map[string]bool{"a": true, "b": true}).NDCG
-	if got <= 0 || got > 1 {
-		t.Fatalf("NDCG = %.6f, want in (0, 1]", got)
+	got := CalculateMetrics(hits, map[string]bool{"a": true, "b": true, "ignored": false})
+	if got.Recall != 1 || got.Precision != 2.0/3.0 {
+		t.Fatalf("duplicate-aware metrics = %+v", got)
+	}
+	if got.NDCG <= 0 || got.NDCG > 1 {
+		t.Fatalf("NDCG = %.6f, want in (0, 1]", got.NDCG)
 	}
 }
 

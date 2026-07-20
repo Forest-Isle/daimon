@@ -67,18 +67,21 @@ func Metrics(hits []world.Hit, gold map[string]bool) (recall, precision, f1, mrr
 // package and allowing rankers with different limits to be compared directly.
 func CalculateMetrics(hits []world.Hit, gold map[string]bool) QualityMetrics {
 	var metrics QualityMetrics
+	goldTotal := relevantLabelCount(gold)
 	hitGold := 0
 	firstRank := 0
+	seen := make(map[string]bool, min(len(hits), goldTotal))
 	for i, hit := range hits {
-		if gold[hit.ID] {
+		if gold[hit.ID] && !seen[hit.ID] {
+			seen[hit.ID] = true
 			hitGold++
 			if firstRank == 0 {
 				firstRank = i + 1
 			}
 		}
 	}
-	if len(gold) > 0 {
-		metrics.Recall = float64(hitGold) / float64(len(gold))
+	if goldTotal > 0 {
+		metrics.Recall = float64(hitGold) / float64(goldTotal)
 	}
 	if len(hits) > 0 {
 		metrics.Precision = float64(hitGold) / float64(len(hits))
@@ -144,7 +147,8 @@ func Run(ctx context.Context, rank Ranker, qs []LabeledQuery, storeSize int) (Sy
 }
 
 func ndcg(hits []world.Hit, gold map[string]bool) float64 {
-	if len(hits) == 0 || len(gold) == 0 {
+	goldTotal := relevantLabelCount(gold)
+	if len(hits) == 0 || goldTotal == 0 {
 		return 0
 	}
 	seen := make(map[string]bool, len(hits))
@@ -155,7 +159,7 @@ func ndcg(hits []world.Hit, gold map[string]bool) float64 {
 			seen[hit.ID] = true
 		}
 	}
-	idealRelevant := min(len(gold), len(hits))
+	idealRelevant := min(goldTotal, len(hits))
 	var ideal float64
 	for i := 0; i < idealRelevant; i++ {
 		ideal += 1 / math.Log2(float64(i+2))
@@ -164,6 +168,16 @@ func ndcg(hits []world.Hit, gold map[string]bool) float64 {
 		return 0
 	}
 	return dcg / ideal
+}
+
+func relevantLabelCount(labels map[string]bool) int {
+	count := 0
+	for _, relevant := range labels {
+		if relevant {
+			count++
+		}
+	}
+	return count
 }
 
 func latencyPercentile(samples []time.Duration, percentile float64) time.Duration {

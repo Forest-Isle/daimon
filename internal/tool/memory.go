@@ -385,7 +385,7 @@ func (t *MemoryTool) search(ctx context.Context, in MemoryInput) (Result, error)
 	}
 	hits = projectStagedMemoryHits(ctx, hits, query, kinds, owner, normalizedMemoryLimit(in.Limit, 10))
 	if len(hits) == 0 {
-		return Result{Output: "No matching memories found."}, nil
+		return Result{Output: fmt.Sprintf("Recall trace: %s\nNo matching memories found.", trace.TraceID)}, nil
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Recall trace: %s\n", trace.TraceID)

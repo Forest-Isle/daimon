@@ -123,7 +123,7 @@ func TestRetrieveWithTracePersistsNormalZeroAndDegradedOutcomes(t *testing.T) {
 		Principal: Principal{UserID: "u1"}, Use: UsePromptInjection,
 	})
 
-	hits, normal, err := store.RetrieveWithTrace(ctx, Query{Text: "trace preference sapphire", Limit: 3})
+	hits, normal, err := store.RetrieveWithTrace(ctx, Query{Text: "online preference sapphire", Limit: 3})
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("normal hits=%+v err=%v", hits, err)
 	}
@@ -147,9 +147,26 @@ func TestRetrieveWithTracePersistsNormalZeroAndDegradedOutcomes(t *testing.T) {
 	if persistedZero.CandidateCount != 0 || persistedZero.SelectedCount != 0 || len(persistedZero.Items) != 0 {
 		t.Fatalf("persisted zero-result trace=%+v", persistedZero)
 	}
+	if err := store.AppendJournal(context.Background(), JournalEntry{
+		ID: "trace-recent-journal", Kind: "outcome", Summary: "recent trace entry",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recentHits, recent, err := store.RetrieveWithTrace(ctx, Query{Limit: 1})
+	if err != nil || len(recentHits) != 1 {
+		t.Fatalf("recent hits=%+v err=%v", recentHits, err)
+	}
+	persistedRecent, err := store.GetRecallTrace(ctx, recent.TraceID, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persistedRecent.CandidateCount != 1 || persistedRecent.SelectedCount != 1 ||
+		len(persistedRecent.Items) != 1 || persistedRecent.Items[0].ItemID != "trace-recent-journal" {
+		t.Fatalf("persisted recent trace=%+v", persistedRecent)
+	}
 
 	store.SetEmbedder(failingRecallEmbedder{})
-	hits, degraded, err := store.RetrieveWithTrace(ctx, Query{Text: "trace preference sapphire", Limit: 3})
+	hits, degraded, err := store.RetrieveWithTrace(ctx, Query{Text: "online preference sapphire", Limit: 3})
 	if err == nil || len(hits) != 1 {
 		t.Fatalf("degraded hits=%+v err=%v", hits, err)
 	}
@@ -163,7 +180,7 @@ func TestRetrieveWithTracePersistsNormalZeroAndDegradedOutcomes(t *testing.T) {
 		BEGIN SELECT RAISE(ABORT, 'forced trace persistence failure'); END`); err != nil {
 		t.Fatal(err)
 	}
-	hits, failed, err := store.RetrieveWithTrace(ctx, Query{Text: "trace preference sapphire", Limit: 3})
+	hits, failed, err := store.RetrieveWithTrace(ctx, Query{Text: "online preference sapphire", Limit: 3})
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("persistence failure changed retrieval hits=%+v err=%v", hits, err)
 	}
@@ -172,7 +189,7 @@ func TestRetrieveWithTracePersistsNormalZeroAndDegradedOutcomes(t *testing.T) {
 	}
 
 	_, background, err := store.RetrieveWithTrace(context.Background(), Query{
-		Text: "trace preference sapphire", UserID: "u1", Limit: 3,
+		Text: "online preference sapphire", UserID: "u1", Limit: 3,
 	})
 	if err != nil || background.PersistenceError != "" {
 		t.Fatalf("background trace err=%v diagnostic=%q", err, background.PersistenceError)
@@ -348,6 +365,19 @@ func TestBuildRecallTraceRecordRejectsContentBearingOrInvalidMetadata(t *testing
 	trace.Rankings[0].ScoreBreakdown.Feedback = math.NaN()
 	if _, err := BuildRecallTraceRecord(ctx, trace, Query{Text: "query"}, now); err == nil {
 		t.Fatal("non-finite feedback score crossed persistence boundary")
+	}
+	trace = testRetrievalTrace("recall-invalid-item")
+	trace.Rankings[0].ID = "memory id contains private text"
+	if _, err := BuildRecallTraceRecord(ctx, trace, Query{Text: "query"}, now); err == nil {
+		t.Fatal("content-bearing item id crossed persistence boundary")
+	}
+	record, err := BuildRecallTraceRecord(ctx, testRetrievalTrace("recall-invalid-ttl"), Query{Text: "query"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.ExpiresAt = record.ExpiresAt.Add(time.Hour)
+	if err := NewStore(openWorldTestDB(t).DB).SaveRecallTrace(ctx, record); err == nil {
+		t.Fatal("caller-controlled trace retention was accepted")
 	}
 }
 

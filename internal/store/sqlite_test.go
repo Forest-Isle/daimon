@@ -746,13 +746,18 @@ func TestMemoryGovernanceUpgradeFromMemoryV2BackfillsReviewProposals(t *testing.
 			(id, title, created_at, action_kind, scope, user_id, source_kind, source_ref)
 		VALUES ('proposal-relation-upgrade', 'review relation', 1, 'episode',
 		        'user', 'u1', 'memory_relation', 'relation-upgrade');
+		INSERT INTO memory_access_stats (memory_id, recall_count, last_feedback)
+		VALUES ('v2-memory', 3, 'wrong');
+		INSERT INTO memory_feedback (id, trace_id, memory_id, owner_hash, feedback, detail)
+		VALUES ('legacy-feedback', 'unverifiable-trace', 'v2-memory', 'legacy-owner',
+		        'wrong', 'sha256:legacy');
 	`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`UPDATE memories SET scope='user', user_id='' WHERE id='v2-memory'`); err != nil {
 		t.Fatal(err)
 	}
-	applyRange("050_memory_review_proposals.sql", "051_memory_owner_invariants.sql")
+	applyRange("050_memory_review_proposals.sql", "052_recall_trace_persistence.sql")
 
 	var revision int
 	var confirmation, tier, memoryScope string
@@ -806,10 +811,25 @@ func TestMemoryGovernanceUpgradeFromMemoryV2BackfillsReviewProposals(t *testing.
 	if actionKind != "memory_relation" || actionRef != "relation-upgrade" {
 		t.Fatalf("upgraded relation proposal action=%s/%s", actionKind, actionRef)
 	}
+	var feedbackRows, recallCount int
+	var lastFeedback string
+	if err := db.QueryRow(`SELECT COUNT(*) FROM memory_feedback`).Scan(&feedbackRows); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`
+		SELECT recall_count, last_feedback FROM memory_access_stats WHERE memory_id='v2-memory'`).
+		Scan(&recallCount, &lastFeedback); err != nil {
+		t.Fatal(err)
+	}
+	if feedbackRows != 0 || recallCount != 3 || lastFeedback != "" {
+		t.Fatalf("legacy feedback rows=%d recall_count=%d last_feedback=%q",
+			feedbackRows, recallCount, lastFeedback)
+	}
 	for _, name := range []string{
 		"046_memory_governance_v3.sql", "047_memory_recall_quality.sql",
 		"048_memory_privacy_lifecycle.sql", "049_memory_vector_maintenance.sql",
 		"050_memory_review_proposals.sql", "051_memory_owner_invariants.sql",
+		"052_recall_trace_persistence.sql",
 	} {
 		var applied int
 		if err := db.QueryRow(`SELECT COUNT(*) FROM _migrations WHERE name = ?`, name).Scan(&applied); err != nil {
