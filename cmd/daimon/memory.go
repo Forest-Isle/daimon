@@ -24,7 +24,9 @@ func newMemoryCmd() *cobra.Command {
 	cmd.AddCommand(
 		newMemoryMigrateLegacyCmd(),
 		newMemoryBenchCmd(),
+		newMemoryEvalCmd(),
 		newMemoryStatusCmd(),
+		newMemoryTraceCmd(),
 		newMemoryVectorRebuildCmd(),
 		newMemoryGCCmd(),
 		newMemoryCandidatesCmd(),
@@ -128,6 +130,10 @@ func writeMemoryStatus(ctx context.Context, cmd *cobra.Command, worldStore *worl
 	if err != nil {
 		return fmt.Errorf("read vector index status: %w", err)
 	}
+	traceReport, err := worldStore.RecallTraceStorageReport(ctx, time.Time{})
+	if err != nil {
+		return fmt.Errorf("read recall trace status: %w", err)
+	}
 	states, err := worldStore.ListMaintenanceJobStates(ctx, stateLimit)
 	if err != nil {
 		return fmt.Errorf("read maintenance status: %w", err)
@@ -158,6 +164,11 @@ func writeMemoryStatus(ctx context.Context, cmd *cobra.Command, worldStore *worl
 			vectorHealth.EntryCount, active.BuiltThroughSeq, vectorHealth.Building,
 			vectorHealth.Failed, vectorHealth.Retired)
 	}
+
+	fmt.Fprintln(out, "\nRecall traces")
+	fmt.Fprintf(out, "total=%d active=%d expired=%d items=%d feedback=%d ttl=%s\n",
+		traceReport.Total, traceReport.Total-traceReport.Expired, traceReport.Expired,
+		traceReport.Items, traceReport.Feedback, world.RecallTraceTTL)
 
 	fmt.Fprintln(out, "\nMaintenance")
 	if len(states) == 0 {

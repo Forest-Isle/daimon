@@ -16,7 +16,7 @@ import (
 func TestMemoryCommandRegistersGovernanceOperations(t *testing.T) {
 	command := newMemoryCmd()
 	want := map[string]bool{
-		"bench": false, "migrate-legacy": false, "status": false,
+		"bench": false, "eval": false, "migrate-legacy": false, "status": false, "trace": false,
 		"vector-rebuild": false, "gc": false, "candidates": false,
 		"accept-candidate": false, "reject-candidate": false,
 		"conflicts": false, "resolve": false,
@@ -69,11 +69,68 @@ func TestWriteMemoryStatusReportsStorageVectorAndMaintenance(t *testing.T) {
 	}
 	text := output.String()
 	for _, fragment := range []string{
-		"Memory storage", "status-model", "dimension=2", "Maintenance",
+		"Memory storage", "status-model", "dimension=2", "Recall traces", "Maintenance",
 		"vector_index", "status-worker",
 	} {
 		if !strings.Contains(text, fragment) {
 			t.Fatalf("status output missing %q:\n%s", fragment, text)
+		}
+	}
+}
+
+func TestWriteMemoryTraceShowsOnlyPrivacySafeRankingMetadata(t *testing.T) {
+	now := time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC)
+	record := world.RecallTraceRecord{
+		ID: "recall-test", Owner: world.Owner{Scope: world.MemoryScopeUser, UserID: "u1"},
+		DataUse: world.UsePromptInjection, Intent: world.RecallPreference,
+		QueryHash: strings.Repeat("a", 64), QueryBytes: 42, RankingVersion: world.RecallRankingVersion,
+		CandidateCount: 2, SelectedCount: 1, CreatedAt: now, ExpiresAt: now.Add(world.RecallTraceTTL),
+		SourceSummary: map[string]world.RecallTraceSourceSummary{
+			"memory_lexical": {Candidates: 2, LatencyMS: 3},
+		},
+		Items: []world.RecallTraceItemRecord{
+			{
+				Source: "memory", ItemID: "memory-safe", OriginalRank: 1, SelectedRank: 1,
+				ScoreBreakdown: world.RecallScoreBreakdown{
+					Fusion: 0.8, Relevance: 0.9, Quality: 1, Feedback: 1.05,
+					Planner: 1.2, DiversityPenalty: 0.1, Final: 0.7,
+				},
+			},
+		},
+	}
+	var output bytes.Buffer
+	if err := writeMemoryTrace(&output, record); err != nil {
+		t.Fatal(err)
+	}
+	text := output.String()
+	for _, fragment := range []string{
+		"recall-test", "owner=user/u1", strings.Repeat("a", 64),
+		"memory_lexical", "memory-safe", "1.0500",
+	} {
+		if !strings.Contains(text, fragment) {
+			t.Fatalf("trace output missing %q:\n%s", fragment, text)
+		}
+	}
+	for _, forbidden := range []string{"query_text=", "content=", "title="} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("trace output exposed content field %q:\n%s", forbidden, text)
+		}
+	}
+}
+
+func TestRunMemoryEvalReportsQualityAndSafetyGates(t *testing.T) {
+	var output bytes.Buffer
+	if err := runMemoryEval(context.Background(), &output, true); err != nil {
+		t.Fatal(err)
+	}
+	text := output.String()
+	for _, fragment := range []string{
+		"canonical", "robustness", "semantic-en", "semantic-zh", "NDCG",
+		"stale_injection=0/2", "owner_leaks=0", "secret_leaks=0",
+		"prompt_boundary=true", "Per-query evidence", "GATES PASS",
+	} {
+		if !strings.Contains(text, fragment) {
+			t.Fatalf("eval output missing %q:\n%s", fragment, text)
 		}
 	}
 }

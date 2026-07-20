@@ -387,7 +387,8 @@ func (s *Store) RecallTraceStorageReport(ctx context.Context, now time.Time) (Re
 			(SELECT COUNT(*) FROM recall_traces),
 			(SELECT COUNT(*) FROM recall_traces WHERE expires_at <= ?),
 			(SELECT COUNT(*) FROM recall_trace_items),
-			(SELECT COUNT(*) FROM memory_feedback WHERE trace_id != '')`,
+			(SELECT COUNT(*) FROM memory_feedback f
+			 JOIN recall_traces t ON t.id = f.trace_id)`,
 		formatRecallTraceTime(recallTraceNow(now))).Scan(
 		&report.Total, &report.Expired, &report.Items, &report.Feedback)
 	if err != nil {
