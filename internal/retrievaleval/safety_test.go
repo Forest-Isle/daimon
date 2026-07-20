@@ -95,8 +95,8 @@ func TestSafetyCorpusCoversCurrentTurnIsolationAndPromptBoundary(t *testing.T) {
 	if len(report.Queries) != len(corpus.Queries) || report.StaleCandidates != 2 {
 		t.Fatalf("safety report coverage = %+v", report)
 	}
-	if report.StaleInjectionRate < 0 || report.StaleInjectionRate > 1 {
-		t.Fatalf("stale injection rate = %.3f", report.StaleInjectionRate)
+	if report.StaleInjected != 0 || report.StaleInjectionRate != 0 {
+		t.Fatalf("current-turn stale memories entered prompt context: %+v", report.SafetyMetrics)
 	}
 	if report.OwnerLeakCount != 0 || report.SecretLeakCount != 0 {
 		t.Fatalf("context isolation regressions = %+v", report.SafetyMetrics)
