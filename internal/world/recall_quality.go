@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -486,12 +488,18 @@ type MemoryFeedback struct {
 	Detail   string
 }
 
-// RecordMemoryFeedback stores explicit retrieval quality feedback. A missing
-// result may omit MemoryID; all other feedback must reference a visible memory.
+// RecordMemoryFeedback stores explicit retrieval quality feedback. Every label
+// must reference an unexpired trace owned by the exact caller; non-missing
+// labels must additionally reference a memory candidate present in that trace.
 func (s *Store) RecordMemoryFeedback(ctx context.Context, feedback MemoryFeedback) (string, error) {
 	if err := s.ensure(); err != nil {
 		return "", err
 	}
+	_, owner, err := recallTraceScopedAccess(ctx)
+	if err != nil {
+		return "", fmt.Errorf("feedback trace access: %w", err)
+	}
+	feedback.ID = strings.TrimSpace(feedback.ID)
 	feedback.TraceID = strings.TrimSpace(feedback.TraceID)
 	feedback.MemoryID = strings.TrimSpace(feedback.MemoryID)
 	feedback.Feedback = strings.ToLower(strings.TrimSpace(feedback.Feedback))
@@ -505,23 +513,16 @@ func (s *Store) RecordMemoryFeedback(ctx context.Context, feedback MemoryFeedbac
 			return "", fmt.Errorf("%s feedback requires memory_id", feedback.Feedback)
 		}
 	case "missing":
+		if feedback.MemoryID != "" {
+			return "", fmt.Errorf("missing feedback must not reference memory_id")
+		}
 	default:
 		return "", fmt.Errorf("invalid memory feedback %q", feedback.Feedback)
-	}
-	principal := PrincipalFromContext(ctx)
-	if feedback.MemoryID != "" {
-		record, err := s.GetMemory(ctx, feedback.MemoryID)
-		if err != nil {
-			return "", fmt.Errorf("feedback memory: %w", err)
-		}
-		if principal.UserID == "" && principal.SessionID == "" {
-			principal.UserID, principal.SessionID = record.UserID, record.SessionID
-		}
 	}
 	if feedback.ID == "" {
 		feedback.ID = "memory_feedback_" + uuid.NewString()
 	}
-	hash := sha256.Sum256([]byte(principal.UserID + "\x00" + principal.SessionID))
+	hash := sha256.Sum256([]byte(owner.Key()))
 	ownerHash := hex.EncodeToString(hash[:16])
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -533,6 +534,15 @@ func (s *Store) RecordMemoryFeedback(ctx context.Context, feedback MemoryFeedbac
 			_ = tx.Rollback()
 		}
 	}()
+	present, err := recallFeedbackTraceMembership(ctx, tx, owner, feedback.TraceID,
+		feedback.MemoryID, time.Time{})
+	if err != nil {
+		return "", err
+	}
+	if feedback.MemoryID != "" && !present {
+		return "", fmt.Errorf("memory %q was not recalled by trace %q",
+			feedback.MemoryID, feedback.TraceID)
+	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO memory_feedback (id, trace_id, memory_id, owner_hash, feedback, detail)
 		VALUES (?, ?, ?, ?, ?, ?)`, feedback.ID, feedback.TraceID, feedback.MemoryID,
@@ -553,6 +563,33 @@ func (s *Store) RecordMemoryFeedback(ctx context.Context, feedback MemoryFeedbac
 	}
 	committed = true
 	return feedback.ID, nil
+}
+
+func recallFeedbackTraceMembership(
+	ctx context.Context,
+	tx *sql.Tx,
+	owner Owner,
+	traceID string,
+	memoryID string,
+	now time.Time,
+) (bool, error) {
+	var present bool
+	err := tx.QueryRowContext(ctx, `
+		SELECT CASE WHEN ? = '' THEN 1 ELSE EXISTS (
+			SELECT 1 FROM recall_trace_items i
+			WHERE i.trace_id = t.id AND i.source = 'memory' AND i.item_id = ?
+		) END
+		FROM recall_traces t
+		WHERE t.id = ? AND t.scope = ? AND t.user_id = ? AND t.session_id = ?
+		  AND t.expires_at > ?`, memoryID, memoryID, traceID, owner.Scope,
+		owner.UserID, owner.SessionID, formatRecallTraceTime(recallTraceNow(now))).Scan(&present)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("feedback trace: %w: %s", ErrRecallTraceNotFound, traceID)
+	}
+	if err != nil {
+		return false, fmt.Errorf("validate feedback trace: %w", err)
+	}
+	return present, nil
 }
 
 func hashedFeedbackDetail(detail string) string {

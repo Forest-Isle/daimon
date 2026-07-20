@@ -87,8 +87,13 @@ func TestMemoryPurgeCascadesAndBulkForgetRespectsOwner(t *testing.T) {
 	if _, err := store.db.Exec(`INSERT INTO memory_access_stats(memory_id, recall_count) VALUES ('u1_a', 2)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.RecordMemoryFeedback(context.Background(), MemoryFeedback{
-		TraceID: "trace-purge", MemoryID: "u1_a", Feedback: "stale",
+	ctxU1 := WithPrincipal(context.Background(), Principal{UserID: "u1"})
+	_, trace, err := store.RetrieveWithTrace(ctxU1, Query{Text: "alpha", Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordMemoryFeedback(ctxU1, MemoryFeedback{
+		TraceID: trace.TraceID, MemoryID: "u1_a", Feedback: "stale",
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -110,6 +110,81 @@ func TestRecallTracePersistenceStoresOnlyPrivacySafeProjection(t *testing.T) {
 	}
 }
 
+func TestRetrieveWithTracePersistsNormalZeroAndDegradedOutcomes(t *testing.T) {
+	db := openWorldTestDB(t)
+	store := NewStore(db.DB)
+	if _, _, err := store.Remember(context.Background(), MemoryRecord{
+		ID: "trace-online-memory", Kind: MemoryProfile, Scope: MemoryScopeUser,
+		UserID: "u1", Content: "online trace preference sapphire",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithDataAccess(context.Background(), DataAccess{
+		Principal: Principal{UserID: "u1"}, Use: UsePromptInjection,
+	})
+
+	hits, normal, err := store.RetrieveWithTrace(ctx, Query{Text: "trace preference sapphire", Limit: 3})
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("normal hits=%+v err=%v", hits, err)
+	}
+	persisted, err := store.GetRecallTrace(ctx, normal.TraceID, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.DataUse != UsePromptInjection || persisted.CandidateCount == 0 ||
+		persisted.SelectedCount != 1 || len(persisted.Items) != len(normal.Rankings) {
+		t.Fatalf("persisted normal trace=%+v", persisted)
+	}
+
+	_, zero, err := store.RetrieveWithTrace(ctx, Query{Text: "!!!", Limit: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	persistedZero, err := store.GetRecallTrace(ctx, zero.TraceID, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persistedZero.CandidateCount != 0 || persistedZero.SelectedCount != 0 || len(persistedZero.Items) != 0 {
+		t.Fatalf("persisted zero-result trace=%+v", persistedZero)
+	}
+
+	store.SetEmbedder(failingRecallEmbedder{})
+	hits, degraded, err := store.RetrieveWithTrace(ctx, Query{Text: "trace preference sapphire", Limit: 3})
+	if err == nil || len(hits) != 1 {
+		t.Fatalf("degraded hits=%+v err=%v", hits, err)
+	}
+	if _, err := store.GetRecallTrace(ctx, degraded.TraceID, time.Time{}); err != nil {
+		t.Fatalf("degraded trace not persisted: %v", err)
+	}
+
+	store.SetEmbedder(nil)
+	if _, err := db.Exec(`
+		CREATE TRIGGER fail_recall_trace_insert BEFORE INSERT ON recall_traces
+		BEGIN SELECT RAISE(ABORT, 'forced trace persistence failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	hits, failed, err := store.RetrieveWithTrace(ctx, Query{Text: "trace preference sapphire", Limit: 3})
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("persistence failure changed retrieval hits=%+v err=%v", hits, err)
+	}
+	if !strings.Contains(failed.PersistenceError, "forced trace persistence failure") {
+		t.Fatalf("persistence diagnostic=%q", failed.PersistenceError)
+	}
+
+	_, background, err := store.RetrieveWithTrace(context.Background(), Query{
+		Text: "trace preference sapphire", UserID: "u1", Limit: 3,
+	})
+	if err != nil || background.PersistenceError != "" {
+		t.Fatalf("background trace err=%v diagnostic=%q", err, background.PersistenceError)
+	}
+}
+
+type failingRecallEmbedder struct{}
+
+func (failingRecallEmbedder) Embed(context.Context, string) ([]float32, error) {
+	return nil, errors.New("forced embedding degradation")
+}
+
 func TestRecallTraceAccessIsExactOwnerScoped(t *testing.T) {
 	db := openWorldTestDB(t)
 	store := NewStore(db.DB)

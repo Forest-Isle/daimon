@@ -54,7 +54,6 @@ type RecallScoreBreakdown struct {
 	Quality          float64 `json:"quality"`
 	Feedback         float64 `json:"feedback"`
 	Planner          float64 `json:"planner"`
-	Feedback         float64 `json:"feedback"`
 	DiversityPenalty float64 `json:"diversity_penalty"`
 	Final            float64 `json:"final"`
 }
@@ -75,6 +74,7 @@ type RetrievalTrace struct {
 	QuotaRelaxations int                             `json:"quota_relaxations,omitempty"`
 	AccessStatsError string                          `json:"access_stats_error,omitempty"`
 	FeedbackError    string                          `json:"feedback_error,omitempty"`
+	PersistenceError string                          `json:"persistence_error,omitempty"`
 }
 
 const defaultRetrieveLimit = 8
@@ -123,6 +123,7 @@ func (s *Store) RetrieveWithTrace(ctx context.Context, q Query) ([]Hit, Retrieva
 		hits, err := s.recentJournal(ctx, q, limit)
 		trace.Sources["journal_recent"] = RetrievalSourceTrace{Candidates: len(hits)}
 		trace.TotalCandidates = len(hits)
+		s.persistRecallTraceBestEffort(ctx, q, &trace)
 		return hits, trace, err
 	}
 	text := sanitizeFTSQuery(rawText)
@@ -131,6 +132,7 @@ func (s *Store) RetrieveWithTrace(ctx context.Context, q Query) ([]Hit, Retrieva
 		// empty-query request for recent history. Returning no candidates avoids
 		// surprising disclosure and lets the caller ask a meaningful query.
 		trace.Query = ""
+		s.persistRecallTraceBestEffort(ctx, q, &trace)
 		return nil, trace, nil
 	}
 	trace.Query = text
@@ -198,8 +200,22 @@ func (s *Store) RetrieveWithTrace(ctx context.Context, q Query) ([]Hit, Retrieva
 	if accessErr != nil {
 		trace.AccessStatsError = accessErr.Error()
 	}
+	s.persistRecallTraceBestEffort(ctx, q, &trace)
 	return hits, trace, errors.Join(journalErr, commitErr, memoryErr, archiveErr,
 		embedErr, journalSemanticErr, memorySemanticErr, accessErr)
+}
+
+func (s *Store) persistRecallTraceBestEffort(ctx context.Context, q Query, trace *RetrievalTrace) {
+	if trace == nil {
+		return
+	}
+	access := DataAccessFromContext(ctx, UseToolSearch)
+	if access.AllOwners || access.Use == UseMaintenance {
+		return
+	}
+	if _, err := s.PersistRecallTrace(ctx, *trace, q, time.Time{}); err != nil {
+		trace.PersistenceError = err.Error()
+	}
 }
 
 func authorizeRetrievalQuery(ctx context.Context, q Query) Query {

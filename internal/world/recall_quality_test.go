@@ -2,10 +2,12 @@ package world
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPlanRecallInfersStableIntentWeights(t *testing.T) {
@@ -74,8 +76,9 @@ func TestRetrieveTracksAccessAndOwnerAwareFeedback(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	hits, trace, err := store.RetrieveWithTrace(context.Background(), Query{
-		Text: "preferred dark mode", UserID: "u1", Limit: 3,
+	ctxU1 := WithPrincipal(context.Background(), Principal{UserID: "u1"})
+	hits, trace, err := store.RetrieveWithTrace(ctxU1, Query{
+		Text: "preferred dark mode", Limit: 3,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -86,7 +89,6 @@ func TestRetrieveTracksAccessAndOwnerAwareFeedback(t *testing.T) {
 	if trace.TraceID == "" || trace.Plan.Intent != RecallPreference || len(trace.Rankings) == 0 {
 		t.Fatalf("trace=%+v", trace)
 	}
-	ctxU1 := WithPrincipal(context.Background(), Principal{UserID: "u1"})
 	stats, err := store.GetMemoryAccessStats(ctxU1, "memory_recall_stats")
 	if err != nil || stats.RecallCount != 1 || stats.SelectedCount != 1 {
 		t.Fatalf("stats=%+v err=%v", stats, err)
@@ -120,6 +122,64 @@ func TestRetrieveTracksAccessAndOwnerAwareFeedback(t *testing.T) {
 		TraceID: trace.TraceID, Feedback: "missing", Detail: "expected a timezone memory",
 	}); err != nil {
 		t.Fatalf("missing-result feedback: %v", err)
+	}
+}
+
+func TestRecordMemoryFeedbackRejectsUnprovenTraceReferences(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	for _, record := range []MemoryRecord{
+		{ID: "feedback_recalled", Scope: MemoryScopeUser, UserID: "u1", Content: "alpha preference marker"},
+		{ID: "feedback_not_recalled", Scope: MemoryScopeUser, UserID: "u1", Content: "unrelated zulu record"},
+	} {
+		if _, _, err := store.Remember(context.Background(), record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctxU1 := WithPrincipal(context.Background(), Principal{UserID: "u1"})
+	hits, trace, err := store.RetrieveWithTrace(ctxU1, Query{Text: "alpha preference marker", Limit: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].ID != "feedback_recalled" {
+		t.Fatalf("hits=%+v", hits)
+	}
+
+	tests := []MemoryFeedback{
+		{TraceID: "forged-trace", MemoryID: "feedback_recalled", Feedback: "helpful"},
+		{TraceID: "forged-trace", Feedback: "missing"},
+		{TraceID: trace.TraceID, MemoryID: "feedback_not_recalled", Feedback: "wrong"},
+		{TraceID: trace.TraceID, MemoryID: "feedback_recalled", Feedback: "missing"},
+	}
+	for _, feedback := range tests {
+		if _, err := store.RecordMemoryFeedback(ctxU1, feedback); err == nil {
+			t.Fatalf("unproven feedback succeeded: %+v", feedback)
+		}
+	}
+
+	expired := testRetrievalTrace("feedback-expired")
+	expired.Rankings[0].ID = "feedback_recalled"
+	if _, err := store.PersistRecallTrace(ctxU1, expired, Query{Text: "old query"},
+		time.Now().Add(-RecallTraceTTL-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordMemoryFeedback(ctxU1, MemoryFeedback{
+		TraceID: expired.TraceID, MemoryID: "feedback_recalled", Feedback: "helpful",
+	}); !errors.Is(err, ErrRecallTraceNotFound) {
+		t.Fatalf("expired trace feedback err=%v", err)
+	}
+
+	ctxU2 := WithPrincipal(context.Background(), Principal{UserID: "u2"})
+	if _, err := store.RecordMemoryFeedback(ctxU2, MemoryFeedback{
+		TraceID: trace.TraceID, MemoryID: "feedback_recalled", Feedback: "helpful",
+	}); !errors.Is(err, ErrRecallTraceNotFound) {
+		t.Fatalf("cross-owner trace feedback err=%v", err)
+	}
+	var count int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM memory_feedback`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("rejected feedback rows=%d", count)
 	}
 }
 
@@ -173,6 +233,67 @@ func TestApplyRecallFeedbackSignalsUsesBoundedDeterministicWeights(t *testing.T)
 		if got := recallFeedbackWeight(test.feedback); got != test.want {
 			t.Fatalf("recallFeedbackWeight(%q)=%f want=%f", test.feedback, got, test.want)
 		}
+	}
+}
+
+func TestRecallFeedbackReordersNextRetrievalAndRoundTripsTraceScores(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	for _, record := range []MemoryRecord{
+		{ID: "feedback_helpful_e2e", Scope: MemoryScopeUser, UserID: "u1", Content: "quartz editor preference helpful marker"},
+		{ID: "feedback_wrong_e2e", Scope: MemoryScopeUser, UserID: "u1", Content: "quartz editor preference wrong marker"},
+	} {
+		if _, _, err := store.Remember(context.Background(), record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := WithPrincipal(context.Background(), Principal{UserID: "u1"})
+	_, firstTrace, err := store.RetrieveWithTrace(ctx, Query{Text: "quartz editor preference", Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(firstTrace.Rankings) != 2 {
+		t.Fatalf("initial trace rankings=%+v", firstTrace.Rankings)
+	}
+	for id, label := range map[string]string{
+		"feedback_helpful_e2e": "helpful",
+		"feedback_wrong_e2e":   "wrong",
+	} {
+		if _, err := store.RecordMemoryFeedback(ctx, MemoryFeedback{
+			TraceID: firstTrace.TraceID, MemoryID: id, Feedback: label,
+		}); err != nil {
+			t.Fatalf("record %s feedback: %v", label, err)
+		}
+	}
+
+	hits, trace, err := store.RetrieveWithTrace(ctx, Query{Text: "quartz editor preference", Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 2 || hits[0].ID != "feedback_helpful_e2e" || hits[1].ID != "feedback_wrong_e2e" {
+		t.Fatalf("feedback ordering=%v", uniqueMemoryHitIDs(hits))
+	}
+	wantWeight := map[string]float64{"feedback_helpful_e2e": 1.05, "feedback_wrong_e2e": 0.35}
+	for _, hit := range hits {
+		if hit.ScoreBreakdown.Feedback != wantWeight[hit.ID] {
+			t.Fatalf("hit %s feedback score=%f", hit.ID, hit.ScoreBreakdown.Feedback)
+		}
+	}
+	stored, err := store.GetRecallTrace(ctx, trace.TraceID, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range stored.Items {
+		if want, ok := wantWeight[item.ItemID]; ok && item.ScoreBreakdown.Feedback != want {
+			t.Fatalf("stored item %s feedback score=%f want=%f", item.ItemID,
+				item.ScoreBreakdown.Feedback, want)
+		}
+	}
+	var relations int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM memory_relations`).Scan(&relations); err != nil {
+		t.Fatal(err)
+	}
+	if relations != 0 {
+		t.Fatalf("feedback created %d relation(s) without a replacement memory", relations)
 	}
 }
 
