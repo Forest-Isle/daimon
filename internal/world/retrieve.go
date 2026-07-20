@@ -25,18 +25,23 @@ type Query struct {
 
 // Hit is one retrieved world item, ranked across sources.
 type Hit struct {
-	Source     string  `json:"source"` // "memory" | "journal" | "journal_archive" | "commitment"
-	ID         string  `json:"id"`
-	Kind       string  `json:"kind,omitempty"`
-	Title      string  `json:"title"` // journal summary / commitment title
-	Text       string  `json:"text,omitempty"`
-	OccurredAt string  `json:"occurred_at,omitempty"`
-	Scope      string  `json:"scope,omitempty"`
-	UserID     string  `json:"user_id,omitempty"`
-	SessionID  string  `json:"session_id,omitempty"`
-	Importance int     `json:"importance,omitempty"`
-	Confidence float64 `json:"confidence,omitempty"`
-	Score      float64 `json:"score"`
+	Source            string            `json:"source"` // "memory" | "journal" | "journal_archive" | "commitment"
+	ID                string            `json:"id"`
+	Kind              string            `json:"kind,omitempty"`
+	Title             string            `json:"title"` // journal summary / commitment title
+	Text              string            `json:"text,omitempty"`
+	OccurredAt        string            `json:"occurred_at,omitempty"`
+	Scope             string            `json:"scope,omitempty"`
+	UserID            string            `json:"user_id,omitempty"`
+	SessionID         string            `json:"session_id,omitempty"`
+	Importance        int               `json:"importance,omitempty"`
+	Confidence        float64           `json:"confidence,omitempty"`
+	Sensitivity       MemorySensitivity `json:"sensitivity,omitempty"`
+	TrustLevel        TrustLevel        `json:"trust_level,omitempty"`
+	ConfirmationState ConfirmationState `json:"confirmation_state,omitempty"`
+	ConflictState     ConflictState     `json:"conflict_state,omitempty"`
+	Revision          int               `json:"revision,omitempty"`
+	Score             float64           `json:"score"`
 }
 
 type RetrievalSourceTrace struct {
@@ -286,6 +291,17 @@ func rankBoost(h Hit, recencyRank, recencyTotal int) float64 {
 			confidence = 1
 		}
 		kindWeight *= 0.75 + 0.25*confidence
+		switch h.TrustLevel {
+		case TrustUntrusted:
+			kindWeight *= 0.55
+		case TrustInferred:
+			kindWeight *= 0.75
+		case TrustVerified, TrustUserConfirmed, TrustSystem:
+			kindWeight *= 1.05
+		}
+		if h.ConflictState == ConflictNeedsReview || h.ConflictState == ConflictContested {
+			kindWeight *= 0.5
+		}
 	}
 
 	recencyWeight := neutralRankWeight

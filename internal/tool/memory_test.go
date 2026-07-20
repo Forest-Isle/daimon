@@ -177,3 +177,96 @@ func TestMemoryToolStagesDuplicatePolicyMergeAtomically(t *testing.T) {
 		t.Fatalf("committed policy=%+v err=%v", after, err)
 	}
 }
+
+func TestMemoryToolStagesCASGovernedSupersedeForgetAndRestore(t *testing.T) {
+	_, store, _ := openToolWorldTestDB(t)
+	if _, _, err := store.Remember(context.Background(), world.MemoryRecord{
+		ID: "memory_editor_v1", Kind: world.MemoryProfile, Scope: world.MemoryScopeUser,
+		UserID: "u1", Content: "The user primarily uses Neovim.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ownerCtx := world.WithMemoryOwner(context.Background(), world.MemoryOwner{UserID: "u1", SessionID: "s1"})
+	tool := NewMemoryTool(store)
+
+	supersedeBuffer := &WorldMutationBuffer{}
+	supersedeCtx := WithWorldMutationBuffer(ownerCtx, supersedeBuffer)
+	result, err := tool.Execute(supersedeCtx, []byte(`{
+		"operation":"supersede","memory_id":"memory_editor_v1",
+		"content":"The user primarily uses Zed.","expected_revision":1,
+		"reason":"user corrected editor"
+	}`))
+	if err != nil || result.Error != "" || !strings.Contains(result.Output, "supersede staged") {
+		t.Fatalf("supersede result=%+v err=%v", result, err)
+	}
+	mutations := supersedeBuffer.Snapshot()
+	if len(mutations) != 1 || mutations[0].Op != "memory.supersede" ||
+		mutations[0].ExpectedRevision != 1 || mutations[0].RelationHint != world.RelationSupersedes {
+		t.Fatalf("supersede mutations=%+v", mutations)
+	}
+	var replacement world.MemoryRecord
+	if err := json.Unmarshal(mutations[0].Body, &replacement); err != nil {
+		t.Fatal(err)
+	}
+	meta := world.OutcomeMeta{
+		Scope: world.MemoryScopeUser, UserID: "u1", SessionID: "s1",
+		Actor: world.ActorModel, EvidenceType: world.EvidenceUserExplicit, ExplicitMemoryIntent: true,
+	}
+	if err := store.ApplyOutcome(context.Background(), "episode_supersede", mutations, "corrected editor", meta); err != nil {
+		t.Fatal(err)
+	}
+	old, err := store.GetMemory(context.Background(), "memory_editor_v1")
+	if err != nil || old.Status != world.MemorySuperseded {
+		t.Fatalf("old=%+v err=%v", old, err)
+	}
+	current, err := store.GetMemory(context.Background(), replacement.ID)
+	if err != nil || current.Status != world.MemoryActive || current.TrustLevel != world.TrustUserConfirmed {
+		t.Fatalf("current=%+v err=%v", current, err)
+	}
+
+	staleBuffer := &WorldMutationBuffer{}
+	staleResult, err := tool.Execute(WithWorldMutationBuffer(ownerCtx, staleBuffer), []byte(`{
+		"operation":"delete","memory_id":"`+replacement.ID+`","expected_revision":99
+	}`))
+	if err != nil || staleResult.Error == "" || len(staleBuffer.Snapshot()) != 0 {
+		t.Fatalf("stale delete result=%+v mutations=%+v err=%v", staleResult, staleBuffer.Snapshot(), err)
+	}
+
+	forgetBuffer := &WorldMutationBuffer{}
+	forgetCtx := WithWorldMutationBuffer(ownerCtx, forgetBuffer)
+	result, err = tool.Execute(forgetCtx, []byte(`{
+		"operation":"delete","memory_id":"`+replacement.ID+`","expected_revision":1,
+		"reason":"temporary removal"
+	}`))
+	if err != nil || result.Error != "" {
+		t.Fatalf("forget result=%+v err=%v", result, err)
+	}
+	if err := store.ApplyOutcome(context.Background(), "episode_forget", forgetBuffer.Snapshot(), "forgot memory", meta); err != nil {
+		t.Fatal(err)
+	}
+	forgotten, err := store.GetMemory(context.Background(), replacement.ID)
+	if err != nil || forgotten.Status != world.MemoryForgotten || forgotten.Revision != 2 {
+		t.Fatalf("forgotten=%+v err=%v", forgotten, err)
+	}
+
+	restoreBuffer := &WorldMutationBuffer{}
+	restoreCtx := WithWorldMutationBuffer(ownerCtx, restoreBuffer)
+	result, err = tool.Execute(restoreCtx, []byte(`{
+		"operation":"restore","memory_id":"`+replacement.ID+`","expected_revision":2,
+		"reason":"user undid removal"
+	}`))
+	if err != nil || result.Error != "" || !strings.Contains(result.Output, "restore staged") {
+		t.Fatalf("restore result=%+v err=%v", result, err)
+	}
+	listed, err := tool.Execute(restoreCtx, []byte(`{"operation":"list"}`))
+	if err != nil || listed.Error != "" || !strings.Contains(listed.Output, replacement.ID) {
+		t.Fatalf("restored memory missing from staged list: %+v err=%v", listed, err)
+	}
+	if err := store.ApplyOutcome(context.Background(), "episode_restore", restoreBuffer.Snapshot(), "restored memory", meta); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := store.GetMemory(context.Background(), replacement.ID)
+	if err != nil || restored.Status != world.MemoryActive || restored.Revision != 3 {
+		t.Fatalf("restored=%+v err=%v", restored, err)
+	}
+}

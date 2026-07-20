@@ -256,6 +256,10 @@ type MemoryWriteContext struct {
 	Stability          float64
 	ImplicitWrites     int
 	ImplicitWriteLimit int
+	RelatedMemoryID    string
+	RelationHint       RelationType
+	ExpectedRevision   int
+	Reason             string
 }
 
 type memoryWriteContextKey struct{}
@@ -282,6 +286,7 @@ type MemoryWriteResult struct {
 	CandidateID string              `json:"candidate_id,omitempty"`
 	Created     bool                `json:"created,omitempty"`
 	ReasonCodes []string            `json:"reason_codes,omitempty"`
+	Relations   []string            `json:"relations,omitempty"`
 }
 
 // EvaluateMemoryWrite is deliberately deterministic. Extraction may use an

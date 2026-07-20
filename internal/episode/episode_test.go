@@ -1050,7 +1050,7 @@ func TestComposeSystemFusesCanonicalMemoryAndJournal(t *testing.T) {
 	if !strings.Contains(system, "Back up SQLite before changing the storage schema") {
 		t.Fatalf("expected canonical procedural memory in the same context pack:\n%s", system)
 	}
-	if !strings.Contains(system, "[world/journal/decision]") {
+	if !strings.Contains(system, "[world/journal/decision id=j_storage trust=unknown state=current rev=0]") {
 		t.Fatalf("expected kind label in memories section:\n%s", system)
 	}
 }

@@ -25,7 +25,8 @@ func (s *Store) searchMemories(ctx context.Context, text string, q Query, limit 
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT m.id, m.kind, m.scope, m.user_id, m.session_id, m.title, m.content,
-		       m.updated_at, m.source, m.importance, m.confidence
+		       m.updated_at, m.source, m.importance, m.confidence, m.sensitivity,
+		       m.trust_level, m.confirmation_state, m.conflict_state, m.revision
 		FROM memories_fts f
 		JOIN memories m ON m.id = f.memory_id
 		WHERE memories_fts MATCH ? AND `+where+`
@@ -64,7 +65,8 @@ func (s *Store) likeMemories(ctx context.Context, text string, q Query, limit in
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, kind, scope, user_id, session_id, title, content, updated_at, source,
-		       importance, confidence
+		       importance, confidence, sensitivity, trust_level, confirmation_state,
+		       conflict_state, revision
 		FROM memories
 		WHERE (title LIKE ? OR content LIKE ?) AND `+where+`
 		ORDER BY updated_at DESC, id DESC
@@ -82,8 +84,14 @@ func scanMemoryHits(rows *sql.Rows, limit int, terms []string) ([]rankedHit, err
 		var id, kind, scope, userID, sessionID, title, content, updatedAt, source string
 		var importance int
 		var confidence float64
+		var sensitivity MemorySensitivity
+		var trust TrustLevel
+		var confirmation ConfirmationState
+		var conflict ConflictState
+		var revision int
 		if err := rows.Scan(&id, &kind, &scope, &userID, &sessionID, &title, &content,
-			&updatedAt, &source, &importance, &confidence); err != nil {
+			&updatedAt, &source, &importance, &confidence, &sensitivity, &trust,
+			&confirmation, &conflict, &revision); err != nil {
 			return nil, err
 		}
 		if source == "fact_compat" || source == "world_fact_migration" {
@@ -93,7 +101,9 @@ func scanMemoryHits(rows *sql.Rows, limit int, terms []string) ([]rankedHit, err
 			hit: Hit{
 				Source: "memory", ID: id, Kind: kind, Title: title, Text: content,
 				OccurredAt: updatedAt, Scope: scope, UserID: userID, SessionID: sessionID,
-				Importance: importance, Confidence: confidence,
+				Importance: importance, Confidence: confidence, Sensitivity: sensitivity,
+				TrustLevel: trust, ConfirmationState: confirmation, ConflictState: conflict,
+				Revision: revision,
 			},
 			rank:      len(result),
 			relevance: matchFraction(terms, title+" "+content),
@@ -132,7 +142,8 @@ func (s *Store) searchSemanticMemories(ctx context.Context, queryVec []float32, 
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, kind, scope, user_id, session_id, title, content, updated_at,
-		       embedding, source, importance, confidence
+		       embedding, source, importance, confidence, sensitivity, trust_level,
+		       confirmation_state, conflict_state, revision
 		FROM memories
 		WHERE embedding IS NOT NULL AND `+where, args...)
 	if err != nil {
@@ -148,9 +159,15 @@ func (s *Store) searchSemanticMemories(ctx context.Context, queryVec []float32, 
 		var id, kind, scope, userID, sessionID, title, content, updatedAt, source string
 		var importance int
 		var confidence float64
+		var sensitivity MemorySensitivity
+		var trust TrustLevel
+		var confirmation ConfirmationState
+		var conflict ConflictState
+		var revision int
 		var blob []byte
 		if err := rows.Scan(&id, &kind, &scope, &userID, &sessionID, &title, &content,
-			&updatedAt, &blob, &source, &importance, &confidence); err != nil {
+			&updatedAt, &blob, &source, &importance, &confidence, &sensitivity,
+			&trust, &confirmation, &conflict, &revision); err != nil {
 			return nil, err
 		}
 		if source == "fact_compat" || source == "world_fact_migration" {
@@ -164,7 +181,9 @@ func (s *Store) searchSemanticMemories(ctx context.Context, queryVec []float32, 
 			hit: Hit{
 				Source: "memory", ID: id, Kind: kind, Title: title, Text: content,
 				OccurredAt: updatedAt, Scope: scope, UserID: userID, SessionID: sessionID,
-				Importance: importance, Confidence: confidence,
+				Importance: importance, Confidence: confidence, Sensitivity: sensitivity,
+				TrustLevel: trust, ConfirmationState: confirmation, ConflictState: conflict,
+				Revision: revision,
 			},
 			similarity: similarity,
 		})

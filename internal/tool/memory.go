@@ -18,23 +18,27 @@ type MemoryTool struct {
 }
 
 type MemoryInput struct {
-	Operation   string `json:"operation"`
-	Content     string `json:"content"`
-	Title       string `json:"title"`
-	Category    string `json:"category"`
-	Kind        string `json:"kind"`
-	MemoryID    string `json:"memory_id"`
-	Limit       int    `json:"limit"`
-	Scope       string `json:"scope"`
-	Sensitivity string `json:"sensitivity"`
-	Importance  int    `json:"importance"`
+	Operation        string `json:"operation"`
+	Content          string `json:"content"`
+	Title            string `json:"title"`
+	Category         string `json:"category"`
+	Kind             string `json:"kind"`
+	MemoryID         string `json:"memory_id"`
+	RelatedMemoryID  string `json:"related_memory_id"`
+	RelationHint     string `json:"relation_hint"`
+	ExpectedRevision int    `json:"expected_revision"`
+	Reason           string `json:"reason"`
+	Limit            int    `json:"limit"`
+	Scope            string `json:"scope"`
+	Sensitivity      string `json:"sensitivity"`
+	Importance       int    `json:"importance"`
 }
 
 func NewMemoryTool(store *world.Store) *MemoryTool { return &MemoryTool{store: store} }
 
 func (t *MemoryTool) Name() string { return "memory" }
 func (t *MemoryTool) Description() string {
-	return "Manage canonical long-term memory. Writes commit atomically with the episode outcome; delete is a recoverable soft-forget."
+	return "Search and govern canonical long-term memory. Save, supersede, restore, and soft-forget writes commit atomically with the episode outcome and support revision checks."
 }
 func (t *MemoryTool) RequiresApproval() bool { return true }
 func (t *MemoryTool) Capabilities() ToolCapabilities {
@@ -50,15 +54,25 @@ func (t *MemoryTool) InputSchema() map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"operation": map[string]any{"type": "string", "enum": []string{"save", "search", "delete", "list"}},
+			"operation": map[string]any{"type": "string", "enum": []string{"save", "supersede", "restore", "search", "delete", "list"}},
 			"content":   map[string]any{"type": "string", "description": "Fact to save or query text to search."},
 			"title":     map[string]any{"type": "string", "description": "Optional concise title for save."},
 			"category":  map[string]any{"type": "string", "description": "Optional domain category stored as metadata."},
 			"kind": map[string]any{
 				"type": "string", "enum": []string{"semantic", "episodic", "procedural", "profile", "autobiographical"},
 			},
-			"memory_id": map[string]any{"type": "string", "description": "Required for delete."},
-			"limit":     map[string]any{"type": "integer", "description": "Maximum search/list results."},
+			"memory_id": map[string]any{"type": "string", "description": "Target for supersede, restore, or delete."},
+			"related_memory_id": map[string]any{
+				"type": "string", "description": "Optional active memory related to a save; use with relation_hint and expected_revision.",
+			},
+			"relation_hint": map[string]any{
+				"type": "string", "enum": []string{"duplicate", "supersedes", "contradicts", "supports", "coexists", "uncertain"},
+			},
+			"expected_revision": map[string]any{
+				"type": "integer", "minimum": 1, "description": "Optimistic concurrency revision observed by the caller.",
+			},
+			"reason": map[string]any{"type": "string", "description": "Human-readable reason recorded in the audit trail."},
+			"limit":  map[string]any{"type": "integer", "description": "Maximum search/list results."},
 			"scope": map[string]any{
 				"type": "string", "enum": []string{"session", "user", "global"},
 			},
@@ -82,6 +96,10 @@ func (t *MemoryTool) Execute(ctx context.Context, input []byte) (Result, error) 
 	switch strings.ToLower(strings.TrimSpace(in.Operation)) {
 	case "save":
 		return t.save(ctx, in)
+	case "supersede":
+		return t.supersede(ctx, in)
+	case "restore":
+		return t.restore(ctx, in)
 	case "search":
 		return t.search(ctx, in)
 	case "delete":
@@ -97,6 +115,14 @@ func (t *MemoryTool) save(ctx context.Context, in MemoryInput) (Result, error) {
 	content := strings.TrimSpace(in.Content)
 	if content == "" {
 		return Result{Error: "memory save: content is required"}, nil
+	}
+	relatedID := strings.TrimSpace(in.RelatedMemoryID)
+	relation, err := normalizedMemoryRelationHint(in.RelationHint)
+	if err != nil {
+		return Result{Error: "memory save: " + err.Error()}, nil
+	}
+	if relatedID == "" && relation != "" {
+		return Result{Error: "memory save: relation_hint requires related_memory_id"}, nil
 	}
 	owner := world.MemoryOwnerFromContext(ctx)
 	record := world.MemoryRecord{
@@ -119,12 +145,45 @@ func (t *MemoryTool) save(ctx context.Context, in MemoryInput) (Result, error) {
 	if in.Category != "" {
 		record.Metadata = map[string]string{"category": strings.ToLower(strings.TrimSpace(in.Category))}
 	}
-	var err error
+	relatedRevision := in.ExpectedRevision
+	if relatedID != "" {
+		related, relatedErr := t.memoryForMutation(ctx, relatedID)
+		if relatedErr != nil {
+			return Result{Error: "memory save: " + relatedErr.Error()}, nil
+		}
+		if related.Status != world.MemoryActive {
+			return Result{Error: "memory save: related memory is not active"}, nil
+		}
+		if relatedRevision == 0 {
+			relatedRevision = related.Revision
+		}
+		if related.Revision != relatedRevision {
+			return Result{Error: fmt.Sprintf("memory save: memory %q changed since revision %d", relatedID, relatedRevision)}, nil
+		}
+		record.Scope, record.UserID, record.SessionID = related.Scope, related.UserID, related.SessionID
+		if relation == "" {
+			relation = world.RelationSupersedes
+		}
+		if relation == world.RelationSupersedes {
+			record.SupersedesID = relatedID
+		}
+	}
 	record, err = world.NormalizeMemoryRecord(record)
 	if err != nil {
 		return Result{Error: "memory save: " + err.Error()}, nil
 	}
 	if buffer := WorldMutationBufferFromContext(ctx); buffer != nil {
+		if relatedID != "" {
+			body, marshalErr := json.Marshal(record)
+			if marshalErr != nil {
+				return Result{Error: "memory save: " + marshalErr.Error()}, nil
+			}
+			buffer.Stage(world.Mutation{
+				Op: "memory.remember", Target: relatedID, Body: body,
+				ExpectedRevision: relatedRevision, RelationHint: relation, Reason: strings.TrimSpace(in.Reason),
+			})
+			return Result{Output: "related memory staged: " + record.ID + " (commits with episode outcome)"}, nil
+		}
 		projection := stagedMemories(ctx)
 		existingID := ""
 		if id, ok := exactStagedMemoryID(projection, record); ok {
@@ -151,14 +210,123 @@ func (t *MemoryTool) save(ctx context.Context, in MemoryInput) (Result, error) {
 		}
 		return Result{Output: "memory staged: " + record.ID + " (commits with episode outcome)"}, nil
 	}
-	id, created, err := t.store.Remember(ctx, record)
+	write := world.MemoryWriteContextFromContext(ctx)
+	write.RelatedMemoryID = relatedID
+	write.RelationHint = relation
+	write.ExpectedRevision = relatedRevision
+	write.Reason = strings.TrimSpace(in.Reason)
+	result, err := t.store.SubmitMemory(world.WithMemoryWriteContext(ctx, write), record)
 	if err != nil {
 		return Result{Error: "memory save: " + err.Error()}, nil
 	}
-	if !created {
-		return Result{Output: "memory already exists: " + id}, nil
+	if result.CandidateID != "" {
+		return Result{Output: "memory confirmation requested: " + result.CandidateID}, nil
 	}
-	return Result{Output: "memory saved: " + id}, nil
+	if !result.Created {
+		return Result{Output: "memory already exists: " + result.MemoryID}, nil
+	}
+	return Result{Output: "memory saved: " + result.MemoryID}, nil
+}
+
+func (t *MemoryTool) supersede(ctx context.Context, in MemoryInput) (Result, error) {
+	id := strings.TrimSpace(in.MemoryID)
+	content := strings.TrimSpace(in.Content)
+	if id == "" || content == "" {
+		return Result{Error: "memory supersede: memory_id and content are required"}, nil
+	}
+	old, err := t.memoryForMutation(ctx, id)
+	if err != nil {
+		return Result{Error: "memory supersede: " + err.Error()}, nil
+	}
+	if old.Status != world.MemoryActive {
+		return Result{Error: "memory supersede: target memory is not active"}, nil
+	}
+	expectedRevision := in.ExpectedRevision
+	if expectedRevision == 0 {
+		expectedRevision = old.Revision
+	}
+	if old.Revision != expectedRevision {
+		return Result{Error: fmt.Sprintf("memory supersede: memory %q changed since revision %d", id, expectedRevision)}, nil
+	}
+	replacement := world.MemoryRecord{
+		ID: "memory_" + uuid.NewString(), Kind: old.Kind, Scope: old.Scope,
+		UserID: old.UserID, SessionID: old.SessionID, Title: strings.TrimSpace(in.Title),
+		Content: content, Sensitivity: old.Sensitivity, Importance: in.Importance,
+		Source: "memory_tool", ActorType: world.ActorModel, SupersedesID: id,
+	}
+	if in.Kind != "" {
+		replacement.Kind = world.MemoryKind(strings.TrimSpace(in.Kind))
+	}
+	if in.Scope != "" && world.MemoryScope(strings.TrimSpace(in.Scope)) != old.Scope {
+		return Result{Error: "memory supersede: replacement must keep the target owner scope"}, nil
+	}
+	if in.Sensitivity != "" {
+		replacement.Sensitivity = world.MemorySensitivity(strings.TrimSpace(in.Sensitivity))
+	}
+	if in.Category != "" {
+		replacement.Metadata = map[string]string{"category": strings.ToLower(strings.TrimSpace(in.Category))}
+	}
+	replacement, err = world.NormalizeMemoryRecord(replacement)
+	if err != nil {
+		return Result{Error: "memory supersede: " + err.Error()}, nil
+	}
+	if buffer := WorldMutationBufferFromContext(ctx); buffer != nil {
+		body, marshalErr := json.Marshal(replacement)
+		if marshalErr != nil {
+			return Result{Error: "memory supersede: " + marshalErr.Error()}, nil
+		}
+		buffer.Stage(world.Mutation{
+			Op: "memory.supersede", Target: id, Body: body,
+			ExpectedRevision: expectedRevision, RelationHint: world.RelationSupersedes,
+			Reason: strings.TrimSpace(in.Reason),
+		})
+		return Result{Output: "memory supersede staged: " + replacement.ID + " (commits with episode outcome)"}, nil
+	}
+	write := world.MemoryWriteContextFromContext(ctx)
+	write.RelatedMemoryID, write.RelationHint = id, world.RelationSupersedes
+	write.ExpectedRevision, write.Reason = expectedRevision, strings.TrimSpace(in.Reason)
+	newID, _, err := t.store.SupersedeMemoryCAS(world.WithMemoryWriteContext(ctx, write), id, expectedRevision, replacement)
+	if err != nil {
+		return Result{Error: "memory supersede: " + err.Error()}, nil
+	}
+	return Result{Output: "memory superseded: " + id + " -> " + newID}, nil
+}
+
+func (t *MemoryTool) restore(ctx context.Context, in MemoryInput) (Result, error) {
+	id := strings.TrimSpace(in.MemoryID)
+	if id == "" || in.ExpectedRevision <= 0 {
+		return Result{Error: "memory restore: memory_id and expected_revision are required"}, nil
+	}
+	record, err := t.memoryForMutation(ctx, id)
+	if err != nil {
+		return Result{Error: "memory restore: " + err.Error()}, nil
+	}
+	if record.Status != world.MemoryForgotten {
+		return Result{Error: "memory restore: target memory is not forgotten"}, nil
+	}
+	if record.Revision != in.ExpectedRevision {
+		return Result{Error: fmt.Sprintf("memory restore: memory %q changed since revision %d", id, in.ExpectedRevision)}, nil
+	}
+	if buffer := WorldMutationBufferFromContext(ctx); buffer != nil {
+		projected := record
+		projected.Status, projected.StorageTier = world.MemoryActive, world.StorageHot
+		projected.ValidTo, projected.Revision = "", record.Revision+1
+		body, marshalErr := json.Marshal(projected)
+		if marshalErr != nil {
+			return Result{Error: "memory restore: " + marshalErr.Error()}, nil
+		}
+		buffer.Stage(world.Mutation{
+			Op: "memory.restore", Target: id, Body: body,
+			ExpectedRevision: in.ExpectedRevision, Reason: strings.TrimSpace(in.Reason),
+		})
+		return Result{Output: "memory restore staged: " + id + " (commits with episode outcome)"}, nil
+	}
+	write := world.MemoryWriteContextFromContext(ctx)
+	write.ExpectedRevision, write.Reason = in.ExpectedRevision, strings.TrimSpace(in.Reason)
+	if err := t.store.RestoreMemory(world.WithMemoryWriteContext(ctx, write), id, in.ExpectedRevision); err != nil {
+		return Result{Error: "memory restore: " + err.Error()}, nil
+	}
+	return Result{Output: "memory restored: " + id}, nil
 }
 
 func (t *MemoryTool) search(ctx context.Context, in MemoryInput) (Result, error) {
@@ -211,7 +379,17 @@ func (t *MemoryTool) delete(ctx context.Context, in MemoryInput) (Result, error)
 			if record.Status != world.MemoryActive || !memoryVisible(record, owner) {
 				return Result{Error: "memory delete: memory not active in current owner scope"}, nil
 			}
-			buffer.Stage(world.Mutation{Op: "memory.forget", Target: id})
+			expectedRevision := in.ExpectedRevision
+			if expectedRevision == 0 {
+				expectedRevision = record.Revision
+			}
+			if record.Revision != expectedRevision {
+				return Result{Error: fmt.Sprintf("memory delete: memory %q changed since revision %d", id, expectedRevision)}, nil
+			}
+			buffer.Stage(world.Mutation{
+				Op: "memory.forget", Target: id, ExpectedRevision: expectedRevision,
+				Reason: strings.TrimSpace(in.Reason),
+			})
 			return Result{Output: "memory forget staged: " + id + " (commits with episode outcome)"}, nil
 		}
 	}
@@ -222,11 +400,23 @@ func (t *MemoryTool) delete(ctx context.Context, in MemoryInput) (Result, error)
 	if record.Status != world.MemoryActive || !memoryVisible(record, owner) {
 		return Result{Error: "memory delete: memory not active in current owner scope"}, nil
 	}
+	expectedRevision := in.ExpectedRevision
+	if expectedRevision == 0 {
+		expectedRevision = record.Revision
+	}
+	if record.Revision != expectedRevision {
+		return Result{Error: fmt.Sprintf("memory delete: memory %q changed since revision %d", id, expectedRevision)}, nil
+	}
 	if buffer := WorldMutationBufferFromContext(ctx); buffer != nil {
-		buffer.Stage(world.Mutation{Op: "memory.forget", Target: id})
+		buffer.Stage(world.Mutation{
+			Op: "memory.forget", Target: id, ExpectedRevision: expectedRevision,
+			Reason: strings.TrimSpace(in.Reason),
+		})
 		return Result{Output: "memory forget staged: " + id + " (commits with episode outcome)"}, nil
 	}
-	if err := t.store.ForgetMemory(ctx, id); err != nil {
+	write := world.MemoryWriteContextFromContext(ctx)
+	write.ExpectedRevision, write.Reason = expectedRevision, strings.TrimSpace(in.Reason)
+	if err := t.store.ForgetMemoryCAS(world.WithMemoryWriteContext(ctx, write), id, expectedRevision); err != nil {
 		return Result{Error: "memory delete: " + err.Error()}, nil
 	}
 	return Result{Output: "memory forgotten: " + id}, nil
@@ -268,6 +458,44 @@ type stagedMemoryProjection struct {
 	forgotten map[string]bool
 }
 
+func (t *MemoryTool) memoryForMutation(ctx context.Context, id string) (world.MemoryRecord, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return world.MemoryRecord{}, fmt.Errorf("memory_id is required")
+	}
+	projection := stagedMemories(ctx)
+	if record, ok := projection.records[id]; ok {
+		if !memoryVisible(record, world.MemoryOwnerFromContext(ctx)) {
+			return world.MemoryRecord{}, fmt.Errorf("memory %q not found in current owner scope", id)
+		}
+		return record, nil
+	}
+	record, err := t.store.GetMemory(ctx, id)
+	if err != nil {
+		return world.MemoryRecord{}, err
+	}
+	if projection.forgotten[id] && record.Status == world.MemoryActive {
+		record.Status = world.MemoryForgotten
+		record.StorageTier = world.StorageWarm
+		record.Revision++
+	}
+	if !memoryVisible(record, world.MemoryOwnerFromContext(ctx)) {
+		return world.MemoryRecord{}, fmt.Errorf("memory %q not found in current owner scope", id)
+	}
+	return record, nil
+}
+
+func normalizedMemoryRelationHint(value string) (world.RelationType, error) {
+	relation := world.RelationType(strings.ToLower(strings.TrimSpace(value)))
+	switch relation {
+	case "", world.RelationDuplicate, world.RelationSupersedes, world.RelationContradicts,
+		world.RelationSupports, world.RelationCoexists, world.RelationUncertain:
+		return relation, nil
+	default:
+		return "", fmt.Errorf("invalid relation_hint %q", value)
+	}
+}
+
 func exactStagedMemoryID(projection stagedMemoryProjection, candidate world.MemoryRecord) (string, bool) {
 	matched := ""
 	for id, record := range projection.records {
@@ -297,6 +525,10 @@ func stagedMemories(ctx context.Context) stagedMemoryProjection {
 		case "memory.remember":
 			var record world.MemoryRecord
 			if json.Unmarshal(mutation.Body, &record) == nil && record.ID != "" {
+				if mutation.RelationHint == world.RelationSupersedes && strings.TrimSpace(mutation.Target) != "" {
+					projection.forgotten[strings.TrimSpace(mutation.Target)] = true
+					delete(projection.records, strings.TrimSpace(mutation.Target))
+				}
 				if current, ok := projection.records[record.ID]; ok {
 					record = mergeStagedMemoryPolicy(current, record)
 				}
@@ -313,6 +545,13 @@ func stagedMemories(ctx context.Context) stagedMemoryProjection {
 			id := strings.TrimSpace(mutation.Target)
 			projection.forgotten[id] = true
 			delete(projection.records, id)
+		case "memory.restore":
+			id := strings.TrimSpace(mutation.Target)
+			var record world.MemoryRecord
+			if json.Unmarshal(mutation.Body, &record) == nil && record.ID == id {
+				projection.records[id] = record
+				delete(projection.forgotten, id)
+			}
 		}
 	}
 	return projection

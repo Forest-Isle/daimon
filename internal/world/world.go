@@ -49,9 +49,12 @@ type JournalEntry struct {
 
 // Mutation is one element of an episode Outcome's WorldWrites.
 type Mutation struct {
-	Op     string          `json:"op,omitempty"`
-	Target string          `json:"target,omitempty"`
-	Body   json.RawMessage `json:"body,omitempty"`
+	Op               string          `json:"op,omitempty"`
+	Target           string          `json:"target,omitempty"`
+	Body             json.RawMessage `json:"body,omitempty"`
+	ExpectedRevision int             `json:"expected_revision,omitempty"`
+	RelationHint     RelationType    `json:"relation_hint,omitempty"`
+	Reason           string          `json:"reason,omitempty"`
 }
 
 type Store struct {
@@ -790,6 +793,8 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 				Actor: owner.Actor, EvidenceType: owner.EvidenceType, EvidenceRef: owner.EvidenceRef,
 				ExplicitUserIntent: owner.ExplicitMemoryIntent, SourceEpisode: episodeID,
 				ImplicitWrites: implicitMemoryWrites, ImplicitWriteLimit: implicitMemoryWriteLimit,
+				RelatedMemoryID: strings.TrimSpace(mut.Target), RelationHint: mut.RelationHint,
+				ExpectedRevision: mut.ExpectedRevision, Reason: compactLine(mut.Reason),
 			}
 			if _, err := applyMemoryWrite(ctx, exec, record, write); err != nil {
 				return err
@@ -798,6 +803,9 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 				implicitMemoryWrites++
 			}
 		case "memory.supersede":
+			if mut.RelationHint != "" && mut.RelationHint != RelationSupersedes {
+				return fmt.Errorf("memory.supersede only accepts the supersedes relation")
+			}
 			var replacement MemoryRecord
 			if err := json.Unmarshal(mut.Body, &replacement); err != nil {
 				return fmt.Errorf("decode memory.supersede: %w", err)
@@ -816,6 +824,8 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 				Actor: owner.Actor, EvidenceType: owner.EvidenceType, EvidenceRef: owner.EvidenceRef,
 				ExplicitUserIntent: owner.ExplicitMemoryIntent, SourceEpisode: episodeID,
 				ImplicitWrites: implicitMemoryWrites, ImplicitWriteLimit: implicitMemoryWriteLimit,
+				RelatedMemoryID: oldID, RelationHint: RelationSupersedes,
+				ExpectedRevision: mut.ExpectedRevision, Reason: compactLine(mut.Reason),
 			}
 			replacement.SupersedesID = oldID
 			policy := EvaluateMemoryWrite(replacement, write)
@@ -835,7 +845,11 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 			if err != nil {
 				return err
 			}
-			newID, _, err := supersedeMemoryAtRevision(ctx, exec, oldID, oldRecord.Revision, policy.Record)
+			expectedRevision := mut.ExpectedRevision
+			if expectedRevision == 0 {
+				expectedRevision = oldRecord.Revision
+			}
+			newID, _, err := supersedeMemoryAtRevision(ctx, exec, oldID, expectedRevision, policy.Record)
 			if err != nil {
 				return err
 			}
@@ -862,7 +876,7 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 			}
 			if err := appendMemoryRelation(ctx, exec, MemoryRelation{
 				LeftMemoryID: newID, RightMemoryID: oldID, RelationType: RelationSupersedes,
-				DecisionState: "accepted", Confidence: 1, Reason: "explicit memory supersede",
+				DecisionState: "accepted", Confidence: 1, Reason: conflictReason(write, "explicit memory supersede"),
 				LeftRevision: newRevision, RightRevision: oldRevision,
 			}); err != nil {
 				return err
@@ -878,9 +892,44 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 			if err := appendJournal(ctx, exec, JournalEntry{
 				EpisodeID: episodeID, Kind: "correction",
 				Summary: fmt.Sprintf("Memory %s superseded by %s", oldID, newID),
+				Detail:  compactLine(mut.Reason),
 				Scope:   string(oldRecord.Scope), UserID: oldRecord.UserID, SessionID: oldRecord.SessionID,
 				Sensitivity: stricterMemorySensitivity(oldRecord.Sensitivity, newRecord.Sensitivity),
 				ActorType:   policy.WriteContext.Actor,
+			}); err != nil {
+				return err
+			}
+		case "memory.restore":
+			id := strings.TrimSpace(mut.Target)
+			if mut.ExpectedRevision <= 0 {
+				return fmt.Errorf("memory.restore requires expected_revision")
+			}
+			if err := memoryVisibleToOwner(ctx, exec, id, owner); err != nil {
+				return err
+			}
+			restored, err := restoreMemoryAtRevision(ctx, exec, id, mut.ExpectedRevision)
+			if err != nil {
+				return err
+			}
+			write := MemoryWriteContext{
+				Actor: owner.Actor, EvidenceType: owner.EvidenceType, EvidenceRef: owner.EvidenceRef,
+				ExplicitUserIntent: owner.ExplicitMemoryIntent, SourceEpisode: episodeID,
+				ExpectedRevision: mut.ExpectedRevision, Reason: compactLine(mut.Reason),
+			}
+			if err := appendMemoryDecision(ctx, exec, id, "", WriteRemember,
+				[]string{"restored_from_grace"}, write); err != nil {
+				return err
+			}
+			if err := appendWorldChange(ctx, exec, WorldChange{
+				AggregateKind: "memory", AggregateID: id, Owner: ownerFromMemory(restored),
+				ChangeKind: "restored", Revision: restored.Revision, SourceEpisode: episodeID,
+			}); err != nil {
+				return err
+			}
+			if err := appendJournal(ctx, exec, JournalEntry{
+				EpisodeID: episodeID, Kind: "correction", Summary: "Memory restored: " + id,
+				Detail: compactLine(mut.Reason), Scope: string(restored.Scope), UserID: restored.UserID,
+				SessionID: restored.SessionID, Sensitivity: restored.Sensitivity, ActorType: owner.Actor,
 			}); err != nil {
 				return err
 			}
@@ -889,7 +938,7 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 			if err := memoryVisibleToOwner(ctx, exec, id, owner); err != nil {
 				return err
 			}
-			if err := forgetMemory(ctx, exec, id, MemoryForgotten); err != nil {
+			if _, err := forgetMemoryAtRevision(ctx, exec, id, MemoryForgotten, mut.ExpectedRevision); err != nil {
 				return err
 			}
 			forgotten, err := memoryOwnerByID(ctx, exec, id)
@@ -906,6 +955,7 @@ func applyMutations(ctx context.Context, exec sqlExecer, episodeID string, muts 
 				EpisodeID:   episodeID,
 				Kind:        "correction",
 				Summary:     "Memory forgotten: " + id,
+				Detail:      compactLine(mut.Reason),
 				Sensitivity: forgotten.Sensitivity,
 				ActorType:   owner.Actor,
 			}

@@ -64,11 +64,12 @@ func applyMemoryWrite(ctx context.Context, exec sqlExecer, record MemoryRecord, 
 	result := MemoryWriteResult{Decision: policy.Decision, ReasonCodes: append([]string(nil), policy.ReasonCodes...)}
 	switch policy.Decision {
 	case WriteRemember:
-		memoryID, created, err := rememberMemory(ctx, exec, policy.Record)
+		memoryID, created, conflictEffect, err := rememberWithConflictResolution(ctx, exec, policy.Record, policy.WriteContext)
 		if err != nil {
 			return MemoryWriteResult{}, err
 		}
 		result.MemoryID, result.Created = memoryID, created
+		result.Relations = append(result.Relations, conflictEffect.Relations...)
 		revision, err := memoryRevision(ctx, exec, memoryID)
 		if err != nil {
 			return MemoryWriteResult{}, err
@@ -85,13 +86,21 @@ func applyMemoryWrite(ctx context.Context, exec sqlExecer, record MemoryRecord, 
 			policy.ReasonCodes, policy.WriteContext); err != nil {
 			return MemoryWriteResult{}, err
 		}
-		changeKind := "remembered"
-		if !created {
+		changeKind := conflictEffect.ChangeKind
+		if changeKind == "" {
+			changeKind = "remembered"
+		}
+		if !created && changeKind == "remembered" {
 			changeKind = "evidence_appended"
 		}
 		stored, err := memoryOwnerByID(ctx, exec, memoryID)
 		if err != nil {
 			return MemoryWriteResult{}, err
+		}
+		for _, change := range conflictEffect.Changes {
+			if err := appendWorldChange(ctx, exec, change); err != nil {
+				return MemoryWriteResult{}, err
+			}
 		}
 		if err := appendWorldChange(ctx, exec, WorldChange{
 			AggregateKind: "memory", AggregateID: memoryID, Owner: ownerFromMemory(stored),
@@ -419,13 +428,18 @@ func (s *Store) DecideMemoryCandidate(ctx context.Context, id string, accept boo
 	}
 	if accept {
 		state = CandidateAccepted
-		candidate.Record.ConfirmationState = ConfirmationConfirmed
-		candidate.Record.TrustLevel = TrustUserConfirmed
-		candidate.Record.ActorType = ActorUser
 		candidate.Record.Source = "candidate_promotion"
-		memoryID, _, err = rememberMemory(ctx, tx, candidate.Record)
+		policy := EvaluateMemoryWrite(candidate.Record, write)
+		candidate.Record = policy.Record
+		var conflictEffect memoryConflictEffect
+		memoryID, _, conflictEffect, err = rememberWithConflictResolution(ctx, tx, candidate.Record, write)
 		if err != nil {
 			return "", err
+		}
+		for _, change := range conflictEffect.Changes {
+			if err := appendWorldChange(ctx, tx, change); err != nil {
+				return "", err
+			}
 		}
 		revision, err := memoryRevision(ctx, tx, memoryID)
 		if err != nil {
@@ -440,7 +454,7 @@ func (s *Store) DecideMemoryCandidate(ctx context.Context, id string, accept boo
 		}
 		if err := appendWorldChange(ctx, tx, WorldChange{
 			AggregateKind: "memory", AggregateID: memoryID, Owner: ownerFromMemory(candidate.Record),
-			ChangeKind: "candidate_promoted", Revision: revision, SourceEpisode: candidate.Record.SourceEpisode,
+			ChangeKind: "candidate_promoted_" + conflictEffect.ChangeKind, Revision: revision, SourceEpisode: candidate.Record.SourceEpisode,
 		}); err != nil {
 			return "", err
 		}
@@ -517,6 +531,34 @@ func appendMemoryRelation(ctx context.Context, exec sqlExecer, relation MemoryRe
 	if relation.LeftMemoryID == "" || relation.RightMemoryID == "" || relation.LeftMemoryID == relation.RightMemoryID {
 		return fmt.Errorf("memory relation requires distinct memory ids")
 	}
+	switch relation.RelationType {
+	case RelationDuplicate, RelationSupersedes, RelationContradicts, RelationSupports, RelationCoexists, RelationUncertain:
+	default:
+		return fmt.Errorf("invalid memory relation type %q", relation.RelationType)
+	}
+	if relation.Confidence < 0 || relation.Confidence > 1 {
+		return fmt.Errorf("memory relation confidence must be between 0 and 1")
+	}
+	left, err := memoryOwnerByID(ctx, exec, relation.LeftMemoryID)
+	if err != nil {
+		return fmt.Errorf("read left relation memory: %w", err)
+	}
+	right, err := memoryOwnerByID(ctx, exec, relation.RightMemoryID)
+	if err != nil {
+		return fmt.Errorf("read right relation memory: %w", err)
+	}
+	if !sameMemoryOwner(left, right) {
+		return fmt.Errorf("cannot relate memories across owner scopes")
+	}
+	if relation.LeftRevision == 0 {
+		relation.LeftRevision = left.Revision
+	}
+	if relation.RightRevision == 0 {
+		relation.RightRevision = right.Revision
+	}
+	if relation.LeftRevision != left.Revision || relation.RightRevision != right.Revision {
+		return fmt.Errorf("memory relation snapshot is stale")
+	}
 	if relation.ID == "" {
 		relation.ID = relationID(relation.LeftMemoryID, relation.RightMemoryID, relation.RelationType,
 			relation.LeftRevision, relation.RightRevision)
@@ -573,31 +615,13 @@ func (s *Store) RestoreMemory(ctx context.Context, id string, expectedRevision i
 	if (owner.UserID != "" || owner.SessionID != "") && !recordVisibleToPrincipal(record, owner) {
 		return fmt.Errorf("memory %q not found in current owner scope", id)
 	}
-	if record.Status != MemoryForgotten {
-		return fmt.Errorf("memory %q is not forgotten", id)
-	}
-	res, err := tx.ExecContext(ctx, `
-		UPDATE memories SET status = 'active', storage_tier = 'hot', valid_to = NULL,
-		       revision = revision + 1, updated_at = datetime('now')
-		WHERE id = ? AND revision = ? AND status = 'forgotten'
-		  AND NOT EXISTS (
-		      SELECT 1 FROM memories active
-		      WHERE active.id != memories.id AND active.status = 'active'
-		        AND active.kind = memories.kind AND active.scope = memories.scope
-		        AND active.user_id = memories.user_id AND active.session_id = memories.session_id
-		        AND active.content_hash = memories.content_hash
-		  )`, id, expectedRevision)
+	restored, err := restoreMemoryAtRevision(ctx, tx, id, expectedRevision)
 	if err != nil {
-		return fmt.Errorf("restore memory %q: %w", id, err)
+		return err
 	}
-	affected, _ := res.RowsAffected()
-	if affected != 1 {
-		return fmt.Errorf("memory %q changed or conflicts with an active duplicate", id)
-	}
-	revision := expectedRevision + 1
 	if err := appendWorldChange(ctx, tx, WorldChange{
 		AggregateKind: "memory", AggregateID: id, Owner: ownerFromMemory(record),
-		ChangeKind: "restored", Revision: revision,
+		ChangeKind: "restored", Revision: restored.Revision,
 	}); err != nil {
 		return err
 	}
@@ -614,7 +638,8 @@ func (s *Store) RestoreMemory(ctx context.Context, id string, expectedRevision i
 	}
 	if err := appendJournal(ctx, tx, JournalEntry{
 		Kind: "correction", Summary: "Memory restored: " + id,
-		Scope: string(record.Scope), UserID: record.UserID, SessionID: record.SessionID,
+		Detail: compactLine(write.Reason),
+		Scope:  string(record.Scope), UserID: record.UserID, SessionID: record.SessionID,
 		Sensitivity: record.Sensitivity, ActorType: write.Actor,
 	}); err != nil {
 		return err
@@ -624,6 +649,43 @@ func (s *Store) RestoreMemory(ctx context.Context, id string, expectedRevision i
 	}
 	committed = true
 	return nil
+}
+
+func restoreMemoryAtRevision(ctx context.Context, exec sqlExecer, id string, expectedRevision int) (MemoryRecord, error) {
+	id = strings.TrimSpace(id)
+	if id == "" || expectedRevision <= 0 {
+		return MemoryRecord{}, fmt.Errorf("restore memory requires id and expected revision")
+	}
+	record, err := memoryOwnerByID(ctx, exec, id)
+	if err != nil {
+		return MemoryRecord{}, fmt.Errorf("read memory for restore: %w", err)
+	}
+	if record.Status != MemoryForgotten {
+		return MemoryRecord{}, fmt.Errorf("memory %q is not forgotten", id)
+	}
+	res, err := exec.ExecContext(ctx, `
+		UPDATE memories SET status = 'active', storage_tier = 'hot', valid_to = NULL,
+		       revision = revision + 1, updated_at = datetime('now')
+		WHERE id = ? AND revision = ? AND status = 'forgotten'
+		  AND NOT EXISTS (
+		      SELECT 1 FROM memories active
+		      WHERE active.id != memories.id AND active.status = 'active'
+		        AND active.kind = memories.kind AND active.scope = memories.scope
+		        AND active.user_id = memories.user_id AND active.session_id = memories.session_id
+		        AND active.content_hash = memories.content_hash
+		  )`, id, expectedRevision)
+	if err != nil {
+		return MemoryRecord{}, fmt.Errorf("restore memory %q: %w", id, err)
+	}
+	affected, _ := res.RowsAffected()
+	if affected != 1 {
+		return MemoryRecord{}, fmt.Errorf("memory %q changed or conflicts with an active duplicate", id)
+	}
+	record.Status = MemoryActive
+	record.StorageTier = StorageHot
+	record.ValidTo = ""
+	record.Revision = expectedRevision + 1
+	return record, nil
 }
 
 func recordVisibleToPrincipal(record MemoryRecord, principal MemoryOwner) bool {

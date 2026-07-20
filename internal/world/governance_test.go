@@ -251,6 +251,129 @@ func TestSecretMemoryNeverEntersFTS(t *testing.T) {
 	}
 }
 
+func TestWriteTimeConflictResolverHandlesCorrectionCoexistenceAndUncertainty(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	base := MemoryRecord{
+		ID: "memory_editor_old", Kind: MemoryProfile, Scope: MemoryScopeGlobal,
+		Title: "Primary editor", Content: "The user primarily uses Neovim.",
+		Metadata: map[string]string{"entity": "user", "attribute": "primary_editor"},
+	}
+	if _, _, err := store.Remember(context.Background(), base); err != nil {
+		t.Fatal(err)
+	}
+	explicitCtx := WithMemoryWriteContext(context.Background(), MemoryWriteContext{
+		Actor: ActorUser, EvidenceType: EvidenceUserExplicit, ExplicitUserIntent: true,
+		Reason: "user corrected the current editor",
+	})
+	corrected, err := store.SubmitMemory(explicitCtx, MemoryRecord{
+		ID: "memory_editor_new", Kind: MemoryProfile, Scope: MemoryScopeGlobal,
+		Title: "Primary editor", Content: "The user now primarily uses Zed.",
+		Metadata: map[string]string{"entity": "user", "attribute": "primary_editor"},
+	})
+	if err != nil || corrected.MemoryID != "memory_editor_new" || len(corrected.Relations) != 1 {
+		t.Fatalf("corrected=%+v err=%v", corrected, err)
+	}
+	old, err := store.GetMemory(context.Background(), base.ID)
+	if err != nil || old.Status != MemorySuperseded {
+		t.Fatalf("old=%+v err=%v", old, err)
+	}
+
+	for _, record := range []MemoryRecord{
+		{
+			ID: "memory_music_work", Kind: MemoryProfile, Scope: MemoryScopeGlobal,
+			Title: "Music preference", Content: "The user prefers silence while working.",
+			Metadata: map[string]string{"entity": "user", "attribute": "music_preference", "context": "work"},
+		},
+		{
+			ID: "memory_music_sport", Kind: MemoryProfile, Scope: MemoryScopeGlobal,
+			Title: "Music preference", Content: "The user prefers music while exercising.",
+			Metadata: map[string]string{"entity": "user", "attribute": "music_preference", "context": "exercise"},
+		},
+	} {
+		result, err := store.SubmitMemory(explicitCtx, record)
+		if err != nil || result.MemoryID != record.ID {
+			t.Fatalf("coexist submit=%+v err=%v", result, err)
+		}
+	}
+	var coexist int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM memory_relations WHERE relation_type='coexists' AND decision_state='accepted'`).Scan(&coexist); err != nil {
+		t.Fatal(err)
+	}
+	if coexist != 1 {
+		t.Fatalf("coexist relations=%d", coexist)
+	}
+
+	verifiedCtx := WithMemoryWriteContext(context.Background(), MemoryWriteContext{
+		Actor: ActorVerifiedTool, EvidenceType: EvidenceToolVerified,
+	})
+	if _, err := store.SubmitMemory(verifiedCtx, MemoryRecord{
+		ID: "memory_region_a", Kind: MemorySemantic, Scope: MemoryScopeGlobal,
+		Title: "Deployment region", Content: "Deployment is in Shanghai.",
+		Metadata: map[string]string{"entity": "deployment", "attribute": "region"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	uncertain, err := store.SubmitMemory(verifiedCtx, MemoryRecord{
+		ID: "memory_region_b", Kind: MemorySemantic, Scope: MemoryScopeGlobal,
+		Title: "Deployment region", Content: "Deployment is in Beijing.",
+		Metadata: map[string]string{"entity": "deployment", "attribute": "region"},
+	})
+	if err != nil || len(uncertain.Relations) != 1 {
+		t.Fatalf("uncertain=%+v err=%v", uncertain, err)
+	}
+	for _, id := range []string{"memory_region_a", "memory_region_b"} {
+		record, err := store.GetMemory(context.Background(), id)
+		if err != nil || record.Status != MemoryActive || record.ConflictState != ConflictNeedsReview {
+			t.Fatalf("conflicted %s=%+v err=%v", id, record, err)
+		}
+	}
+	var reviewRelations, reviewProposals int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM memory_relations WHERE decision_state='needs_review'`).Scan(&reviewRelations); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM proposals WHERE source_kind='memory_relation' AND state='pending'`).Scan(&reviewProposals); err != nil {
+		t.Fatal(err)
+	}
+	if reviewRelations != 1 || reviewProposals != 1 {
+		t.Fatalf("review relations=%d proposals=%d", reviewRelations, reviewProposals)
+	}
+	if err := store.ResolveMemoryRelation(context.Background(), uncertain.Relations[0], true, "memory_region_b", "verified current region"); err != nil {
+		t.Fatal(err)
+	}
+	regionA, err := store.GetMemory(context.Background(), "memory_region_a")
+	if err != nil || regionA.Status != MemorySuperseded {
+		t.Fatalf("resolved stale region=%+v err=%v", regionA, err)
+	}
+	regionB, err := store.GetMemory(context.Background(), "memory_region_b")
+	if err != nil || regionB.Status != MemoryActive || regionB.ConflictState != ConflictNone {
+		t.Fatalf("resolved canonical region=%+v err=%v", regionB, err)
+	}
+	var acceptedProposal int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM proposals WHERE source_ref=? AND state='accepted'`, uncertain.Relations[0]).Scan(&acceptedProposal); err != nil {
+		t.Fatal(err)
+	}
+	if acceptedProposal != 1 {
+		t.Fatalf("accepted conflict proposals=%d", acceptedProposal)
+	}
+}
+
+func TestRelatedMemoryWriteRejectsStaleRevision(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	if _, _, err := store.Remember(context.Background(), MemoryRecord{ID: "memory_cas_old", Content: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithMemoryWriteContext(context.Background(), MemoryWriteContext{
+		Actor: ActorUser, EvidenceType: EvidenceUserExplicit, ExplicitUserIntent: true,
+		RelatedMemoryID: "memory_cas_old", RelationHint: RelationSupersedes, ExpectedRevision: 99,
+	})
+	if _, err := store.SubmitMemory(ctx, MemoryRecord{ID: "memory_cas_new", Content: "new"}); err == nil {
+		t.Fatal("stale related-memory write succeeded")
+	}
+	if _, err := store.GetMemory(context.Background(), "memory_cas_new"); !isNoRows(err) {
+		t.Fatalf("stale write leaked new record: %v", err)
+	}
+}
+
 func containsJournal(entries []JournalEntry, id string) bool {
 	for _, entry := range entries {
 		if entry.ID == id {

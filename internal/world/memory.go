@@ -515,7 +515,8 @@ func (s *Store) ForgetMemoryCAS(ctx context.Context, id string, expectedRevision
 	}
 	if err := appendJournal(ctx, tx, JournalEntry{
 		Kind: "correction", Summary: "Memory forgotten: " + id,
-		Scope: string(forgotten.Scope), UserID: forgotten.UserID, SessionID: forgotten.SessionID,
+		Detail: compactLine(write.Reason),
+		Scope:  string(forgotten.Scope), UserID: forgotten.UserID, SessionID: forgotten.SessionID,
 		Sensitivity: forgotten.Sensitivity, ActorType: write.Actor,
 	}); err != nil {
 		return err
@@ -628,7 +629,7 @@ func (s *Store) SupersedeMemoryCAS(ctx context.Context, oldID string, expectedRe
 	}
 	if err := appendMemoryRelation(ctx, tx, MemoryRelation{
 		LeftMemoryID: id, RightMemoryID: oldID, RelationType: RelationSupersedes,
-		DecisionState: "accepted", Confidence: 1, Reason: "explicit memory supersede",
+		DecisionState: "accepted", Confidence: 1, Reason: conflictReason(write, "explicit memory supersede"),
 		LeftRevision: newRecord.Revision, RightRevision: oldRecord.Revision,
 	}); err != nil {
 		return "", false, err
@@ -643,7 +644,8 @@ func (s *Store) SupersedeMemoryCAS(ctx context.Context, oldID string, expectedRe
 	}
 	if err := appendJournal(ctx, tx, JournalEntry{
 		Kind: "correction", Summary: fmt.Sprintf("Memory %s superseded by %s", oldID, id),
-		Scope: string(oldRecord.Scope), UserID: oldRecord.UserID, SessionID: oldRecord.SessionID,
+		Detail: compactLine(write.Reason),
+		Scope:  string(oldRecord.Scope), UserID: oldRecord.UserID, SessionID: oldRecord.SessionID,
 		Sensitivity: stricterMemorySensitivity(oldRecord.Sensitivity, newRecord.Sensitivity),
 		ActorType:   policy.WriteContext.Actor,
 	}); err != nil {
