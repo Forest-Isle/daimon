@@ -353,15 +353,27 @@ func filterCurrentTurnConflicts(current string, candidates []RecallCandidate) []
 	if current == "" {
 		return candidates
 	}
+	extractor := CurrentTurnClaimExtractor{}
+	turnClaims := extractor.Extract(current)
 	negated := negatedCurrentTurnUnits(current)
 	result := make([]RecallCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
 		if candidate.ConflictState == ConflictNeedsReview || candidate.ConflictState == ConflictContested {
 			candidate.PossiblyStale = true
 		}
-		if strings.Contains(candidate.Source, "memory") && len(negated) > 0 &&
-			sharesSalientUnit(negated, lexicalUnits(recallContent(candidate))) {
-			continue
+		if strings.Contains(candidate.Source, "memory") {
+			candidateClaims := extractor.Extract(recallContent(candidate))
+			comparable, conflict := compareCurrentTurnClaims(turnClaims, candidateClaims)
+			if conflict {
+				continue
+			}
+			// Preserve the existing lexical negation rule as a fallback when
+			// structured claims cannot make a comparison. A comparable contextual
+			// or historical claim intentionally wins so coexistence is not erased.
+			if !comparable && len(negated) > 0 &&
+				sharesSalientUnit(negated, lexicalUnits(recallContent(candidate))) {
+				continue
+			}
 		}
 		result = append(result, candidate)
 	}
