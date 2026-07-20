@@ -248,7 +248,7 @@ func newMemoryEvalStore(name string) (*world.Store, func(), error) {
 
 func writeMemoryEvalResult(out io.Writer, result memoryEvalResult, details bool) {
 	fmt.Fprintln(out, "Retrieval quality")
-	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', tabwriter.AlignRight)
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	_, _ = fmt.Fprintln(w, "SUITE\tRECALL\tPRECISION\tF1\tMRR\tNDCG\tP50\tP95\tQUERIES")
 	for _, suite := range result.suites {
 		report := suite.report

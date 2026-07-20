@@ -17,10 +17,10 @@ Agent 的身份、价值观、技能、信任、世界模型和审计历史都�
 - **行动受控** — 工具副作用统一经过价值检查、信任等级、可逆性分类、hold 窗口、undo、验证和审计。
 - **本地持久状态** — SQLite 与 `~/.daimon` 保存身份、承诺、记忆、技能、行动回执和运行历史。
 - **长期记忆写入治理** — 确定性写策略把已验证事实与模型推断分开；证据、待确认候选、typed proposal、冲突关系、revision CAS 与变更事件都在同一 World 事务内可审计。
-- **可解释混合召回** — intent planner 对 owner 过滤后的 lexical/semantic 候选做 RRF、确定性特征重排、当前轮冲突抑制、MMR 式多样化、source/kind 配额和 token packing，并保留逐结果分数轨迹。
+- **可度量混合召回** — intent planner 对 owner 过滤后的 lexical/semantic 候选做 RRF、确定性特征重排、有界 Feedback 权重、结构化当前轮 claim 抑制、MMR 式多样化、source/kind 配额和 token packing，并持久化隐私安全的逐结果分数轨迹。
 - **策略化隐私存储** — 精确 owner 分区与 `public`/`private`/`secret` 策略统一约束 prompt、embedding、replay、训练和导出；secret 正文使用 AES-256-GCM envelope，绝不进入 FTS/向量索引。
 - **Episode 记忆原子化** — episode 内产生的 memory、commitment、journal、proposal 与 identity 写入和 Outcome 一起提交；identity 文件通过可幂等重试、可检测冲突的 outbox 落盘。
-- **有界生命周期与维护** — TTL/配额/grace-period GC、批量遗忘、永久删除审计、候选过期、持久化 cursor/lease/backoff 与原子向量 generation 切换，让长期运行状态可运维。
+- **有界生命周期与维护** — TTL/配额/grace-period GC、批量遗忘、永久删除审计、候选与 30 天 Recall Trace 过期、持久化 cursor/lease/backoff 与原子向量 generation 切换，让长期运行状态可运维。
 - **离线持续改进** — sleep 作业整固状态、蒸馏重复工作流、生成提案并维护运行时。
 - **模型回归门控** — replay 与确定性 canary 套件在模型晋升前比较行为变化。
 
@@ -121,7 +121,9 @@ daimon world history identity.md            # 查看自我修改历史
 daimon soul export                          # 导出可迁移的身份状态
 daimon memory migrate-legacy                # 幂等导入旧版 Markdown 记忆
 daimon memory bench                         # 运行召回基准
-daimon memory status                        # 查看存储、向量 generation 与维护 cursor
+daimon memory eval --details                # 离线运行质量/隐私门禁并输出逐 query 证据
+daimon memory trace <id> --user <id>        # 查看 exact-owner、无正文的排序 Trace
+daimon memory status                        # 查看存储、Trace、向量 generation 与维护 cursor
 daimon memory gc                            # 默认预演保留策略；加 --apply 才执行
 daimon memory candidates --user <id>        # 查看等待审核的治理候选
 daimon memory conflicts --user <id>         # 查看未解决的记忆关系
@@ -135,6 +137,8 @@ daimon mcp serve --user-id <id>              # 暴露 owner-scoped MCP 记忆工
 [configs/daimon.example.yaml](configs/daimon.example.yaml) 是权威配置地图。配置依次来自内置默认值、显式 `-c` 文件或自动发现文件、环境变量展开，以及持久化 feature 覆盖。
 
 `memory.context_token_budget` 限制每个 episode prompt 中召回记忆段的估算 token 数，默认值为 `1200`；`memory.semantic_retrieval` 控制可选的 embedding 通道。每条向量都记录 model 与 dimension，切换 Provider 后通过可重建 generation 维护。生产后端当前仍是 exact `O(N)` cosine scan；`VectorIndex` 是未来替换 SQLite ANN 后端的稳定接缝。被 rollup 覆盖的原始 journal 行仍以低权重归档源参与召回，不会变成“存着但想不起来”。
+
+每次绑定 exact owner 的在线检索都会 best-effort 保存 30 天 Trace，其中只有 query 的 SHA-256/字节数、aggregate ID、rank 与数值分解，不保存 query/title/content。Feedback 必须引用未过期 Trace；非 `missing` 标签还必须引用该 Trace 中真实出现的 memory。`helpful`、`irrelevant`、`stale`、`wrong` 在下次召回中分别施加 `1.05`、`0.80`、`0.55`、`0.35` 的确定性有界权重。Trace 写入失败不影响成功 hits；Sleep 会清理过期 Trace/Feedback 明细且不产生 canonical `world_changes`。
 
 secret 记忆默认使用 `~/.daimon/world/memory.key`，也可通过 `DAIMON_MEMORY_SECRET_KEY` 注入 32-byte hex key。轮换期间必须保留旧 key，执行 `daimon soul export` 前应停止 runtime；若使用环境 key，还要单独保管它。`private` 表示仅 owner 可见且不可用于训练，本地 replay 文件仍可能保存其事件，并不等价于“只能由本地模型处理”；`secret` 还会被排除在 prompt injection、FTS、embedding、remote LLM 与普通 replay/DPO payload 之外，只保留脱敏运维元数据。
 

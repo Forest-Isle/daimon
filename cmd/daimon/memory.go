@@ -104,7 +104,7 @@ func newMemoryStatusCmd() *cobra.Command {
 	var stateLimit int
 	cmd := &cobra.Command{
 		Use:   "status",
-		Short: "Inspect memory storage, vector index, and maintenance cursors",
+		Short: "Inspect memory storage, recall traces, vector index, and maintenance cursors",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			_, db, worldStore, err := openMemoryCommandStore(configPath, devMode)

@@ -6,6 +6,9 @@ All notable changes to Daimon are tracked here.
 
 ### Added
 
+- Added Memory Quality V4 with privacy-safe 30-day recall trace persistence, exact-owner/expiry/item membership validation for feedback, and deterministic bounded feedback weights recorded in score breakdowns.
+- Added nDCG, per-query evidence, p50/p95 latency, stale-injection rate, owner-leak count, and secret-leak count to the deterministic retrieval evaluation corpus, including English/Chinese paraphrase, affirmative correction, owner isolation, and prompt-injection-as-data fixtures.
+- Added `daimon memory eval [--details]` for self-contained quality/privacy gates and `daimon memory trace <id>` for content-free ranking inspection; memory status now reports trace storage and expiry backlog.
 - Added Memory Governance V3: deterministic write decisions, candidate/evidence/decision records, typed human-review proposals, same-owner relations, revision CAS, and transactional `world_changes`.
 - Added explainable recall planning with intent-aware source/kind weights, RRF score breakdowns, current-turn conflict suppression, deterministic reranking, MMR-style diversity, quotas, access stats, and privacy-preserving feedback.
 - Added AES-256-GCM secret envelopes for memories, candidates, journal entries, and commitments, with AAD, keyed blind indexes, local/environment key custody, verified migration, and key rotation support.
@@ -21,6 +24,9 @@ All notable changes to Daimon are tracked here.
 
 ### Changed
 
+- Current-turn filtering now extracts conservative Chinese/English residence, preference, and tool-usage claims so affirmative replacements suppress conflicting old memory while historical/contextual claims coexist; the prior lexical negation rule remains the fallback.
+- Exact-owner online recall now persists normal, zero-result, recent-journal, and degraded traces best-effort; persistence failure is diagnostic only, and Sleep incrementally removes expired trace/feedback detail even when no `world_changes` exist.
+- Migration 052 drops unverifiable pre-trace feedback detail and resets its derived ranking labels while preserving canonical memory and access counters.
 - Memory, journal, commitment, proposal, candidate, change-feed, and purge-audit ownership now uses one exact `global|user|session` shape enforced in code and by SQLite triggers; ownerless legacy user/session rows are repaired to global only during migration/import.
 - Prompt recall now renders memory as escaped, structured, provenance-bearing reference data behind an explicit instruction boundary; current user statements win over stale recalled facts.
 - Private replay sessions are local but training-ineligible; secret replay payloads are reduced to redacted operational metadata, and DPO pair generation excludes non-public sessions.
@@ -36,6 +42,8 @@ All notable changes to Daimon are tracked here.
 
 ### Fixed
 
+- Feedback now rejects forged, expired, cross-owner, and non-recalled memory references in the same transaction; zero-result Memory Tool searches expose their trace so `missing` feedback remains usable.
+- Retrieval metrics deduplicate relevant IDs, persisted recent-journal traces retain selected items, prebuilt traces cannot extend the 30-day retention window or persist malformed IDs, unknown sources/drop reasons, or an unrecognized ranking version, and trace reads use one consistent transaction snapshot.
 - Pending memory candidates and needs-review relations now require exactly one matching typed proposal; missing, terminal, duplicated, or ID-colliding review records fail closed and roll back the enclosing transaction.
 - Vector generation activation and cursor advancement now use checked compare-and-swap semantics, preserving the previous active generation if activation fails.
 - Secret codec replacement is data-race free, and failed storage rotation keeps the previously working live codec.

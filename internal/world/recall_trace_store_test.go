@@ -346,7 +346,7 @@ func TestRecallTraceExpiryAndMaintenanceCleanup(t *testing.T) {
 	}
 }
 
-func TestBuildRecallTraceRecordRejectsContentBearingOrInvalidMetadata(t *testing.T) {
+func TestBuildRecallTraceRecordRejectsFreeFormOrInvalidMetadata(t *testing.T) {
 	ctx := WithPrincipal(context.Background(), Principal{UserID: "u1"})
 	now := time.Date(2026, 7, 20, 0, 0, 0, 0, time.UTC)
 	trace := testRetrievalTrace("recall-invalid")
@@ -356,10 +356,21 @@ func TestBuildRecallTraceRecordRejectsContentBearingOrInvalidMetadata(t *testing
 	}
 	trace = testRetrievalTrace("recall-invalid-source")
 	trace.Sources = map[string]RetrievalSourceTrace{
-		"source contains plaintext": {Candidates: 1},
+		"private_value_marker": {Candidates: 1},
 	}
 	if _, err := BuildRecallTraceRecord(ctx, trace, Query{Text: "query"}, now); err == nil {
-		t.Fatal("free-form source label crossed persistence boundary")
+		t.Fatal("unknown source label crossed persistence boundary")
+	}
+	trace = testRetrievalTrace("recall-invalid-item-source")
+	trace.Rankings[0].Source = "private_value_marker"
+	if _, err := BuildRecallTraceRecord(ctx, trace, Query{Text: "query"}, now); err == nil {
+		t.Fatal("unknown item source crossed persistence boundary")
+	}
+	trace = testRetrievalTrace("recall-invalid-drop-reason")
+	trace.Rankings[0].SelectedRank = 0
+	trace.Rankings[0].DropReason = "private_value_marker"
+	if _, err := BuildRecallTraceRecord(ctx, trace, Query{Text: "query"}, now); err == nil {
+		t.Fatal("unknown drop reason crossed persistence boundary")
 	}
 	trace = testRetrievalTrace("recall-invalid-feedback-score")
 	trace.Rankings[0].ScoreBreakdown.Feedback = math.NaN()
@@ -369,15 +380,27 @@ func TestBuildRecallTraceRecordRejectsContentBearingOrInvalidMetadata(t *testing
 	trace = testRetrievalTrace("recall-invalid-item")
 	trace.Rankings[0].ID = "memory id contains private text"
 	if _, err := BuildRecallTraceRecord(ctx, trace, Query{Text: "query"}, now); err == nil {
-		t.Fatal("content-bearing item id crossed persistence boundary")
+		t.Fatal("malformed item id crossed persistence boundary")
 	}
 	record, err := BuildRecallTraceRecord(ctx, testRetrievalTrace("recall-invalid-ttl"), Query{Text: "query"}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	record.ExpiresAt = record.ExpiresAt.Add(time.Hour)
-	if err := NewStore(openWorldTestDB(t).DB).SaveRecallTrace(ctx, record); err == nil {
+	store := NewStore(openWorldTestDB(t).DB)
+	if err := store.SaveRecallTrace(ctx, record); err == nil {
 		t.Fatal("caller-controlled trace retention was accepted")
+	}
+	record.CreatedAt = time.Now().UTC().Add(time.Hour)
+	record.ExpiresAt = record.CreatedAt.Add(RecallTraceTTL)
+	if err := store.SaveRecallTrace(ctx, record); err == nil {
+		t.Fatal("future-dated trace retention was accepted")
+	}
+	record.CreatedAt = now
+	record.ExpiresAt = now.Add(RecallTraceTTL)
+	record.RankingVersion = "private_value_marker"
+	if err := store.SaveRecallTrace(ctx, record); err == nil {
+		t.Fatal("unknown ranking version crossed persistence boundary")
 	}
 }
 

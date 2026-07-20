@@ -104,7 +104,7 @@ flowchart TB
 | `heart` | 心跳：事件源（timer/fs/mail/followup）+ 事件存储 + 分发 | 理解自治怎么被唤醒 |
 | `action` | **行动治理**：value gate→trust→classify→hold→undo→verify | 理解"自治动作"的护栏 |
 | `tool` | 工具实现（bash/file/http/...）+ 拦截器链（权限/hook/审计/...） | 理解每个工具调用经过什么 |
-| `world` | **世界模型**：治理写策略、candidate/evidence/relation、memories/journal/commitments、可解释召回、lifecycle、增量维护、identity outbox | 理解“真相源”、记忆治理、召回和原子落账 |
+| `world` | **世界模型**：治理写策略、candidate/evidence/relation、memories/journal/commitments、可度量召回、privacy-safe Trace/Feedback、lifecycle、增量维护、identity outbox | 理解“真相源”、记忆治理、召回和原子落账 |
 | `values` | 用户价值模型（markdown 持久化）——自治动作的"许可源" | 理解 value gate 凭什么放行 |
 | `sleep` | 维护作业：digest/drift/reconcile/rollup/distill/proposals/synthesize | 理解后台"消化" |
 | `proposals` | 预判闭环：sleep 填队列 → 决策 → Telegram 投递 → dismiss 学习 | 理解主动提案 |
@@ -246,7 +246,7 @@ channel(telegram/tui) 收到消息
           └ Sessions.Persist(sess)
 ```
 
-**`runKernel`（`agent.go:187`）做了什么**：把这一轮组装成 `CognitiveRequest`（固定 chat goal、真实 trigger、session/user principal、persona/rules、memory token budget、toolDefs + 一个 `Invoke` 闭包）→ 调 `kernel.Execute` → 把 `Outcome.Reply` 经 `ch.Send` 回给用户。Agent 不预取记忆；Composer 以 Trigger 为主查询，World 先做 owner/sensitivity hard filter，再经 intent planner、lexical/semantic RRF、确定性 rerank、当前轮冲突抑制、MMR/quota 与 token packing。召回项以 untrusted structured reference 注入。原始用户消息不会自动成为长期事实；模型 memory write 还必须通过 Candidate/Evidence policy。
+**`runKernel`（`agent.go:187`）做了什么**：把这一轮组装成 `CognitiveRequest`（固定 chat goal、真实 trigger、session/user principal、persona/rules、memory token budget、toolDefs + 一个 `Invoke` 闭包）→ 调 `kernel.Execute` → 把 `Outcome.Reply` 经 `ch.Send` 回给用户。Agent 不预取记忆；Composer 以 Trigger 为主查询，World 先做 owner/sensitivity hard filter，再经 intent planner、lexical/semantic RRF、有界 Feedback、确定性 rerank + MMR/quota、跨源去重、结构化 current-turn claim filter 与 token packing。召回项以 untrusted structured reference 注入，排序过程 best-effort 落 30 天无正文 Trace。原始用户消息不会自动成为长期事实；模型 memory write 还必须通过 Candidate/Evidence policy。
 
 - 内核失败或 `Status=="failed"` → 默认直接 surface 失败，**不回退 legacy loop**；只有 `agent.kernel_fallback_enabled: true` 时聊天路径才回退。子代理路径始终 terminal，已交账不回退，避免双跑+绕过治理。
 - `Invoke` 闭包指向 `agent.invokeTool`——这就是内核与"工具治理链"的接缝。
@@ -327,7 +327,7 @@ flowchart TB
 | 成本累计 | `:180` | `defer recordCost`：跨所有 provider 调用累加 token，无论从哪条路退出都记一次（economy §4.11） |
 | outbox + action/mutation ctx | `:181` | 先重试 pending/failed identity intent；`WithActionCollector` 统计未验证动作，`WithWorldMutationBuffer` 让工具写到 close 前都无持久副作用 |
 | 父链注入 | `:192` | `EpisodeIDToCtx`：子代理 Spawn 时读它，把子 episode 链回父（§4.3） |
-| 组装 system | `:194` | `composeSystem`：ContextAssembler 以 Trigger 召回 canonical World，经过 policy filter→planner→RRF→rerank→current-turn filter→MMR/quota→预算打包，再以 untrusted reference 注入 identity/commitments/values 旁边 |
+| 组装 system | `:194` | `composeSystem`：ContextAssembler 以 Trigger 召回 canonical World，经过 policy filter→planner→RRF→bounded feedback→rerank/MMR/quota→跨源去重→structured current-turn filter→预算打包，再以 untrusted reference 注入 identity/commitments/values 旁边 |
 | ReAct 循环 | `:206` | 最多 20 轮：`streamCompletion` → `publishExchange`（replay 录制）→ 处理工具调用 |
 | 无工具调用 | `:232` | 提醒"必须 `episode_close`"，再没有就 break |
 | `episode_close` | `:243` | **唯一正常出口**：`parseOutcome` schema 校验通过 → `close()` |
@@ -464,7 +464,8 @@ flowchart TB
 | **episode_close** | 模型必须调用的收尾工具；不调用则 salvage 兜底 |
 | **Salvage** | 模型没 close 时框架的兜底恢复（先 LLM 抽 JSON，再启发式） |
 | **World（世界模型）** | 唯一真相源：memories(可变长期知识) + journal(append-only 日志) + commitments(承诺) + identity |
-| **ContextAssembler** | episode 记忆读门面：以 Trigger 查询，执行 planner/RRF/rerank/current-turn filter/MMR/quota，按 token 预算渲染不可信 reference |
+| **ContextAssembler** | episode 记忆读门面：以 Trigger 查询，执行 planner/RRF/bounded-feedback/rerank/MMR/quota/structured-current-turn filter，按 token 预算渲染不可信 reference |
+| **Recall Trace** | 30 天 exact-owner 排序诊断：query 只留 SHA-256/byte count，items 只留 aggregate ID/rank/数值分数；是 Feedback 的可验证证据，不是 canonical truth |
 | **Memory Candidate** | 模型推断等未满足 canonical policy 的待审核事实；不进入普通 recall/FTS/vector |
 | **Evidence / Decision** | 为什么相信一条事实、policy/用户做了什么决定的 append-only 审计 |
 | **Memory Relation** | duplicate/supersedes/contradicts/supports/coexists/uncertain，固定两端 revision |
@@ -562,6 +563,7 @@ flowchart TB
 | 049 `memory_vector_maintenance` | vector entries/generation cursor + maintenance due index | 可重建 exact index |
 | 050 `memory_review_proposals` | typed review backfill + candidate expiry/source unique | 人签闭环 |
 | 051 `memory_owner_invariants` | repair legacy owner + DB trigger + derived state reset | exact owner 收口 |
+| 052 `recall_trace_persistence` | privacy-safe trace/items + owner/expiry trigger/index + legacy unverified feedback reset | 质量闭环 |
 
 ---
 
@@ -584,7 +586,8 @@ make build-bin                                         # 只构建 Go 二进制 
 | `start` / `tui` | 启动 runtime（start=完整含 Telegram；tui=终端 UI） |
 | `skill list/search/install/update/remove/drafts/promote/demote` | 技能管理（含草稿晋升） |
 | `memory migrate-legacy / bench` | 导入旧 Markdown / 运行召回基准 |
-| `memory status / vector-rebuild / gc` | 查看存储/维护、原子重建 exact generation、dry-run/apply lifecycle |
+| `memory eval [--details] / trace <id>` | 离线质量/隐私门禁 / exact-owner 查看无正文排序证据 |
+| `memory status / vector-rebuild / gc` | 查看存储/Trace/维护、原子重建 exact generation、dry-run/apply lifecycle |
 | `memory candidates / accept-candidate / reject-candidate` | candidate 人工闭环 |
 | `memory conflicts / resolve` | relation 人工闭环（left/right/keep-both） |
 | `mcp serve --user-id U [--session-id S]` | 固定 owner 的 MCP server；无 owner 仅 global public |
@@ -661,6 +664,9 @@ make test        # 全量：CGO + fts5 tag + race 检测（最权威）
 - [ ] world 为什么是"唯一真相源"？成本/价值/撤销怎么都挂在它上面？
 - [ ] 一条用户消息如何变成召回 query？memories/journal/commitments/archive 在哪里融合、去重和受 token 预算约束？
 - [ ] RecallPlanner 的六类 intent、RRF score breakdown、MMR/quota 与 current-turn conflict filter 分别解决什么问题？
+- [ ] privacy-safe Trace 为什么不能保存 query/title/content？Feedback 如何在同一事务证明 owner、expiry 与 item membership？
+- [ ] helpful/irrelevant/stale/wrong 的 1.05/0.80/0.55/0.35 为什么叫“有界”而不是在线学习？
+- [ ] `memory eval` 的 nDCG、p50/p95、stale injection、owner/secret leak 门禁分别防哪类回归？
 - [ ] 为什么 model inference 先进入 Candidate？Evidence、Decision、typed Proposal 如何在接受时同事务闭环？
 - [ ] duplicate/supersedes/coexists/uncertain 四条冲突路径怎样不同？revision CAS 在哪里阻止旧快照覆盖？
 - [ ] public/private/secret 在 prompt、embedding、remote LLM、replay、DPO 上的矩阵是什么？为什么 private 不等于 local-only？

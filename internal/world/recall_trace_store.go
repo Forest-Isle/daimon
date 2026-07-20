@@ -114,6 +114,9 @@ func BuildRecallTraceRecord(
 	}
 	for source, summary := range trace.Sources {
 		source = strings.TrimSpace(source)
+		if !validRecallTraceSummarySource(source) {
+			return RecallTraceRecord{}, fmt.Errorf("invalid recall trace summary source %q", source)
+		}
 		if err := validateRecallTraceToken("source", source, false); err != nil {
 			return RecallTraceRecord{}, err
 		}
@@ -503,12 +506,15 @@ func validateRecallTraceRecord(record RecallTraceRecord) error {
 		record.SelectedCount > record.CandidateCount {
 		return fmt.Errorf("invalid recall trace counts")
 	}
-	if err := validateRecallTraceToken("ranking version", record.RankingVersion, false); err != nil {
-		return err
+	if record.RankingVersion != RecallRankingVersion {
+		return fmt.Errorf("invalid recall trace ranking version %q", record.RankingVersion)
 	}
 	if record.CreatedAt.IsZero() || record.ExpiresAt.IsZero() ||
 		record.ExpiresAt.Sub(record.CreatedAt) != RecallTraceTTL {
 		return fmt.Errorf("recall trace expiry must equal the %s retention window", RecallTraceTTL)
+	}
+	if record.CreatedAt.After(recallTraceNow(time.Time{})) {
+		return fmt.Errorf("recall trace creation time must not be in the future")
 	}
 	selected := 0
 	seen := make(map[string]struct{}, len(record.Items))
@@ -545,6 +551,9 @@ func validateRecallTraceRecord(record RecallTraceRecord) error {
 		return fmt.Errorf("recall trace selected_count=%d does not match items=%d", record.SelectedCount, selected)
 	}
 	for source, summary := range record.SourceSummary {
+		if !validRecallTraceSummarySource(source) {
+			return fmt.Errorf("invalid recall trace summary source %q", source)
+		}
 		if err := validateRecallTraceToken("source", source, false); err != nil {
 			return err
 		}
@@ -556,6 +565,9 @@ func validateRecallTraceRecord(record RecallTraceRecord) error {
 }
 
 func validateRecallTraceItem(item RecallTraceItemRecord) error {
+	if !validRecallTraceItemSource(item.Source) {
+		return fmt.Errorf("invalid recall trace item source %q", item.Source)
+	}
 	if err := validateRecallTraceToken("source", item.Source, false); err != nil {
 		return err
 	}
@@ -568,8 +580,8 @@ func validateRecallTraceItem(item RecallTraceItemRecord) error {
 	if item.SelectedRank > 0 && item.DropReason != "" {
 		return fmt.Errorf("selected recall trace item %q/%q has a drop reason", item.Source, item.ItemID)
 	}
-	if err := validateRecallTraceToken("drop reason", item.DropReason, true); err != nil {
-		return err
+	if !validRecallTraceDropReason(item.DropReason) {
+		return fmt.Errorf("invalid recall trace drop reason %q", item.DropReason)
 	}
 	values := []float64{
 		item.ScoreBreakdown.Fusion, item.ScoreBreakdown.Relevance,
@@ -621,6 +633,34 @@ func validRecallIntent(intent RecallIntent) bool {
 	switch intent {
 	case RecallGeneral, RecallPreference, RecallProcedure, RecallCommitment,
 		RecallHistory, RecallCorrection:
+		return true
+	default:
+		return false
+	}
+}
+
+func validRecallTraceSummarySource(source string) bool {
+	switch source {
+	case "journal_recent", "journal_lexical", "commitment_lexical", "memory_lexical",
+		"journal_archive", "query_embedding", "journal_semantic", "memory_semantic":
+		return true
+	default:
+		return false
+	}
+}
+
+func validRecallTraceItemSource(source string) bool {
+	switch source {
+	case "journal", "journal_archive", "commitment", "memory":
+		return true
+	default:
+		return false
+	}
+}
+
+func validRecallTraceDropReason(reason string) bool {
+	switch reason {
+	case "", "source_quota", "kind_quota", "limit_or_diversity":
 		return true
 	default:
 		return false

@@ -76,7 +76,7 @@ trust 是自主行动的**许可源之一**（另一是 values gate / reversible
 
 ## 记忆数据治理
 
-Memory Governance V3 把记忆安全从单个 `include_secret` 开关扩展为四层：身份、用途、静态保护、派生数据。
+Memory Governance V4 在 V3 的身份、用途、静态保护、派生数据四层之上，再把 Recall Trace 与 Feedback 本身纳入最小化、owner 隔离和 retention 约束。
 
 ### 1. 身份：Owner 与 Principal 分离
 
@@ -109,10 +109,12 @@ secret memory、candidate、journal、commitment 的自由文本不存普通列�
 - current-turn prompt recall 即使显式 include secret，也会被 `UsePromptInjection` policy 拒绝。
 - replay record 按 session 传播最严格 classification；private/secret session 不进入 DPO。
 - feedback detail 只存 hash，maintenance persistent error 只存标准分类文案。
+- durable Recall Trace 只保存 query SHA-256/byte count、aggregate ID、rank 和数值分数；不保存 query/title/content/embedding/provider error，且强制 exact owner 与 30 天 TTL。
+- Feedback 必须绑定同 owner、未过期 Trace；非 missing 还必须证明 memory 出现在该 Trace。V3 无 Trace 的旧标签在 052 升级时清除，不能继续影响排序。
 
 ### Prompt injection 型记忆
 
-召回内容被视为 untrusted reference data：先对 title/body 转义，再以结构化 source/id/kind/trust/revision/stale metadata 渲染，并在外层指令明确不得执行其中指令。当前用户陈述先于旧记忆，冲突 filter 会抑制本轮已被用户纠正的候选。该措施不依赖模型“自觉忽略”单一句话，而是同时降低 trust、分离数据形态并保留 trace。
+召回内容被视为 untrusted reference data：先对 title/body 转义，再以结构化 source/id/kind/trust/revision/stale metadata 渲染，并在外层指令明确不得执行其中指令。当前用户陈述先于旧记忆：确定性中英文 claim extractor 只对 residence/preference/tool usage 的明确 replacement 做强抑制，historical/contextual 或解析不确定时保守保留，再以 lexical negation 兜底。该措施不依赖模型“自觉忽略”单一句话，而是同时降低 trust、分离数据形态、过滤确定冲突并保留 privacy-safe trace。
 
 ### 删除与审计
 
@@ -157,5 +159,6 @@ soft forget/supersede 进入 warm，grace period 后才 hard purge。hard purge 
 | secret envelope + 派生排除 | 数据最小化 | DB/FTS/vector/replay/training 无明文旁路 |
 | Candidate + typed proposal | 人签 | 模型推断不会直接污染长期事实 |
 | revision CAS + relation review | 一致性 | 不静默覆盖，冲突可解释可补偿 |
+| content-free exact-owner Trace + strict Feedback | 数据最小化/可验证性 | 质量信号不能伪造召回历史或复制敏感正文 |
 
 下一篇：[21-cli-reference.md](21-cli-reference.md) — CLI 参考。

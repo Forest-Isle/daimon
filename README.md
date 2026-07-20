@@ -17,10 +17,10 @@ The agent's identity, values, skills, trust, world model, and audit history live
 - **Governed actions** — value checks, trust levels, reversibility classes, hold windows, undo, verification, and audit surround tool side effects.
 - **Durable local state** — SQLite plus `~/.daimon` store identity, commitments, memory, skills, receipts, and runtime history.
 - **Governed long-term memory** — deterministic write policy separates verified facts from model inference; evidence, review candidates, typed proposals, conflict relations, revision CAS, and change events remain auditable in one World transaction.
-- **Explainable hybrid recall** — an intent planner fuses owner-filtered lexical and semantic candidates with RRF, deterministic feature reranking, current-turn conflict suppression, MMR-style diversity, source/kind quotas, token packing, and per-result score traces.
+- **Measurable hybrid recall** — an intent planner fuses owner-filtered lexical and semantic candidates with RRF, deterministic feature reranking, bounded feedback weights, structured current-turn claim suppression, MMR-style diversity, source/kind quotas, token packing, and privacy-safe durable score traces.
 - **Private-by-policy storage** — exact owner partitions and `public`/`private`/`secret` handling gates cover prompt use, embeddings, replay, training, and export; secret payloads use AES-256-GCM envelopes outside FTS/vector indexes.
 - **Atomic episode memory** — memory, commitment, journal, proposal, and identity writes made inside an episode commit with its outcome; identity files are applied through an idempotent, conflict-detecting outbox.
-- **Bounded lifecycle and maintenance** — TTL/quota/grace-period GC, bulk forget, permanent purge audit, expiring candidates, persisted cursors/leases/backoff, and atomically activated vector generations keep long-running state operable.
+- **Bounded lifecycle and maintenance** — TTL/quota/grace-period GC, bulk forget, permanent purge audit, expiring candidates and 30-day recall traces, persisted cursors/leases/backoff, and atomically activated vector generations keep long-running state operable.
 - **Offline improvement** — sleep jobs consolidate state, distill repeated workflows, generate proposals, and maintain the runtime.
 - **Model regression gates** — replay and deterministic canary suites compare provider changes before promotion.
 
@@ -131,7 +131,9 @@ daimon world history identity.md            # inspect self-edit history
 daimon soul export                          # export portable identity state
 daimon memory migrate-legacy                # idempotently import old Markdown memory
 daimon memory bench                         # run the retrieval benchmark
-daimon memory status                        # inspect storage, vector generation, and maintenance cursors
+daimon memory eval --details                # run offline quality/privacy gates with per-query evidence
+daimon memory trace <id> --user <id>        # inspect an exact-owner, content-free ranking trace
+daimon memory status                        # inspect storage, traces, vector generation, and maintenance cursors
 daimon memory gc                            # dry-run retention; add --apply to mutate
 daimon memory candidates --user <id>        # inspect governed writes awaiting review
 daimon memory conflicts --user <id>         # inspect unresolved memory relations
@@ -145,6 +147,8 @@ Run `daimon <command> --help` for exact flags. The full command map is in the [C
 The canonical configuration map is [configs/daimon.example.yaml](configs/daimon.example.yaml). Configuration is resolved from built-in defaults, an explicit `-c` file or auto-discovered file, environment-variable expansion, and persistent feature overrides.
 
 `memory.context_token_budget` caps the estimated tokens used by the recalled-memory section of each episode prompt; the default is `1200`. `memory.semantic_retrieval` enables the optional embedding channel. Vectors carry their model and dimension and are maintained through rebuildable generations after provider changes. The production backend currently performs exact `O(N)` cosine scan; `VectorIndex` is the upgrade seam for a future SQLite ANN backend. Rolled-up journal source rows remain available as a low-weight archive instead of disappearing from recall.
+
+Every exact-owner online search best-effort persists a 30-day trace containing only the query SHA-256 digest/byte count, aggregate IDs, ranks, and numeric score explanations. Feedback must cite an unexpired trace; non-`missing` labels must also cite a memory present in that trace. `helpful`, `irrelevant`, `stale`, and `wrong` apply bounded deterministic weights of `1.05`, `0.80`, `0.55`, and `0.35` on the next recall. Trace failure never discards successful results, and Sleep deletes expired trace/feedback detail without emitting canonical `world_changes`.
 
 Secret memory uses `~/.daimon/world/memory.key` by default, or the 32-byte hex key in `DAIMON_MEMORY_SECRET_KEY`. Keep the old key available during rotation, stop the runtime before `daimon soul export`, and preserve the environment key separately when it is not part of the exported state directory. `private` means owner-only and training-ineligible; its replay events may remain in local files, and it does not mean local-model-only. `secret` is additionally excluded from prompt injection, FTS, embeddings, remote LLM use, and ordinary replay/DPO payloads (only redacted operational metadata is retained).
 

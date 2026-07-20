@@ -16,7 +16,7 @@ daimon <command> [flags]
 | `version` | 版本 | `main.go` |
 | `tui` | 启动 TUI 控制台 | `tui.go` |
 | `skill` | 技能管理（list/install/remove/drafts/promote/demote/update）| `skill_promote.go` |
-| `memory` | 迁移、状态、向量、GC、候选/冲突人工闭环、召回基准 | `memory.go`/`bench.go` |
+| `memory` | 迁移、状态、Trace、向量、GC、候选/冲突人工闭环、召回基准与质量门禁 | `memory.go`/`memory_quality.go`/`bench.go` |
 | `mcp serve` | 作为 owner-bound MCP server 暴露能力 | `mcp_serve.go` |
 | `soul` | 加密导出/导入整个状态目录 | `soul.go` |
 | `replay` | 离线回放评测（重打分/回归/金丝雀）| `replay.go` |
@@ -104,6 +104,8 @@ daimon costs [...]   # 成本/ROI 月报：by-class $ + value_created + 节流�
 ```bash
 daimon memory migrate-legacy [-c <config>] [--source <dir>]
 daimon memory bench
+daimon memory eval [--details]
+daimon memory trace <trace-id> [-c <config>] [--dev] [--user U] [--session S]
 daimon memory status [-c <config>] [--dev] [--maintenance-limit 500]
 daimon memory vector-rebuild [-c <config>] [--dev] [--model M] [--dimension D]
 daimon memory gc [-c <config>] [--dev] [--apply]
@@ -122,7 +124,9 @@ daimon correct <session-id>      # 标记 session 已纠正 → 入回归 must-p
 
 - `migrate-legacy`：幂等导入旧 Markdown 到 World `memories`；默认源为 `memory.storage_dir`，未配时用 `~/.daimon/memory`。损坏文件逐个报错，源文件保留。
 - `bench`：在临时 SQLite 中运行 lexical 与 semantic paraphrase 召回基准，输出 Recall/Precision/F1/MRR/Tokens-per-query/Store size，不修改用户数据。
-- `status`：读取 canonical storage count、hot/warm 与 sensitivity 分布、DB bytes、active vector generation、maintenance cursor/lease/backoff。只读。
+- `eval`：在隔离临时 SQLite 中运行 canonical、robustness、中英文 semantic 与 prompt safety corpus，输出 Recall/Precision/F1/MRR/nDCG、p50/p95、stale injection、owner/secret leak 与 prompt boundary；任一门禁失败返回非零。`--details` 增加逐 query hit ID 证据；不读取用户 DB、不调用远程 LLM。
+- `trace`：按 exact owner 读取一条未过期 Trace，只显示 query hash/byte count、source count/latency、aggregate ID、rank/drop reason 和 score breakdown。无 `--user/--session` 表示精确 global owner，不是 maintenance all-owner 视图。
+- `status`：读取 canonical storage count、hot/warm 与 sensitivity 分布、DB bytes、Trace total/active/expired/items/feedback、active vector generation、maintenance cursor/lease/backoff。只读。
 - `vector-rebuild`：从 canonical memory/journal embedding 构建 exact generation 并原子激活；没有 active generation 时必须显式给 model/dimension。它不会调用 embedding provider 补向量。
 - `gc`：默认 dry-run；只有 `--apply` 执行 TTL/quota forget、grace purge 与 candidate expiry。每项 mutation 仍做 revision CAS。
 - `candidates`/`accept-candidate`/`reject-candidate`：处理 policy 产生的 pending candidate。无 owner flags 的本地 CLI 使用显式 maintenance/admin view；生产按用户处理时应给 `--user`，secret 还必须给 `--include-secret`。
@@ -155,7 +159,7 @@ daimon soul import <archive.dsoul> [--target ~/.daimon] [--force]
 ## 全局约定
 
 - 配置自动发现 `FindConfigPath`；`--dev` 全 CLI 齐备用 `configs/daimon.yaml`。
-- 运维命令对 `~/.daimon` 只读或确定性文件操作，不触认知路径（零 LLM，除 `replay --against` 显式重跑）。
+- 运维命令对 `~/.daimon` 只读或确定性文件操作，不触认知路径（零远程 LLM，除 `replay --against` 显式重跑；`memory eval` 仅使用本地确定性 fixture embedder）。
 - 不可逆/核心操作（undo/revert/promote）走预览 + 人签确认。
 
 ## 典型运维流程

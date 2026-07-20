@@ -44,7 +44,7 @@ Task 2 ─────────────> Task 5 ─┘
 
 - 实现 owner-scoped feedback aggregate。
 - 将 multiplier 纳入 score breakdown，固定上下界与 ranking version。
-- stale/wrong 幂等创建 typed review，不自动删除 canonical memory。
+- stale/wrong 更新 owner-scoped `last_feedback` 作为 review-worthy 标记；没有替代 memory 时不创建伪 relation，也不自动删除 canonical memory。
 
 ### Task 6：生命周期与运维入口 [依赖: Task 3, Task 5]
 

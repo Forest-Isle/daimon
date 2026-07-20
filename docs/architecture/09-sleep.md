@@ -4,7 +4,7 @@
 
 ## 职责
 
-空闲时段的离线作业群。在没人等待时（timer 触发或 `/sleep` 按需）跑维护作业，保持世界模型连贯——补齐 embedding、同步向量 generation、重算 digest、折叠 journal、在线冲突兜底、执行 lifecycle、蒸馏技能、检测价值漂移。Memory Governance V3 把高成本 World 作业改成 `world_changes` 驱动的持久化增量任务；进程重启、单 owner 失败或 cycle 取消都不会丢 cursor。
+空闲时段的离线作业群。在没人等待时（timer 触发或 `/sleep` 按需）跑维护作业，保持世界模型连贯——补齐 embedding、同步向量 generation、重算 digest、折叠 journal、在线冲突兜底、执行 lifecycle、蒸馏技能、检测价值漂移。Memory Governance V3 把高成本 World 作业改成 `world_changes` 驱动的持久化增量任务；V4 又把不产生 change event 的 Recall Trace expiry 接入显式 backlog。进程重启、单 owner 失败或 cycle 取消都不会丢 cursor。
 
 ## 调度器
 
@@ -62,7 +62,7 @@ gateway 在 `New()` 里按序注册（`gateway.go:145-180`，+ heart 启用时�
 | `DriftJob` | 检测 active 价值被近期活动矛盾 → `MarkDrifting` 撤销自治（[07-values.md](07-values.md)）| values + world + summarizer |
 | `RollupJob`（owner 增量） | 折叠旧 journal（保留近期窗口 raw，折叠 ≥3 更老批次）→ 非破坏性 `rollup` 条目 | world + summarizer |
 | `ReconcileJob`（owner 增量） | 在线 resolver 的离线兜底：同 owner semantic memories 检测矛盾/重复，CAS supersede 并审计 | world + summarizer |
-| `LifecycleJob`（增量） | TTL/quota soft-forget、grace-period purge、pending candidate/proposal expiry | world + injected clock |
+| `LifecycleJob`（增量） | TTL/quota soft-forget、grace-period purge、pending candidate/proposal expiry，以及 30 天 Recall Trace/Feedback 明细的 500 条有界清理 | world + injected clock |
 | `DistillJob` | 扫 journal 重复 ≥3 次且全 verified 的情节模式 → append-only `"distill candidate: "` decision（**仅检测，不生成/转正技能**）| world + summarizer |
 | `PromoteJob` | 候选 → 生成惰性 `SKILL.md` 草稿入 `skills-staging`（窗口无关 SQL）| world + summarizer + fileDraftSink |
 | `ProposalsJob` | 扫 72h 内 commitments → 生成预期提案队列（[10-proposals.md](10-proposals.md)）| commitmentSource + proposalsSink + summarizer + now |
@@ -97,13 +97,13 @@ sleep 原仅 `/sleep` 按需同步。自治调度（镜像 daily-brief/selfops t
 
 ## 无变化 no-op 与 backlog
 
-包装器不能只看 change feed：首次运行必须建立基线；Embed/Vector/Lifecycle 还实现 `HasMaintenanceBacklog`，即使 cursor 已追平，也会继续排空旧版本 embedding、缺失 vector entry、已到期 lifecycle target。只有“不是首次、无 relevant change、也无 backlog”时才完成 no-op，避免每次 sleep 都调用远程 embedding/summarizer。
+包装器不能只看 change feed：首次运行必须建立基线；Embed/Vector/Lifecycle 还实现 `HasMaintenanceBacklog`，即使 cursor 已追平，也会继续排空旧版本 embedding、缺失 vector entry、已到期 lifecycle target。Recall Trace 是诊断派生数据，写入和清理刻意不产生 `world_changes`；Lifecycle 通过 `HasExpiredRecallTraces(now)` 单独发现它，因此“没有任何 memory change”也不会让过期 Trace 永久滞留。只有“不是首次、无 relevant change、也无 backlog”时才完成 no-op，避免每次 sleep 都调用远程 embedding/summarizer。
 
 Gateway 当前 relevant predicate 会过滤派生写回，防自激循环：embedding job 忽略 `embedding_updated`，digest 忽略自己的稳定 digest ID，rollup 忽略 `rollup_created`，reconcile 忽略 embedding/evidence-only/digest change。
 
 ## 数据
 
-读写 world（memories/journal/commitments/world_changes/vector/maintenance）；写 proposals；写 `rules.yaml` 与 `skills-staging`。持久化调度表来自迁移 046/049，owner 修复迁移 051 会清空这些可重建 cursor/generation，确保升级后按新 partition 重建。
+读写 world（memories/journal/commitments/world_changes/vector/maintenance/recall trace）；写 proposals；写 `rules.yaml` 与 `skills-staging`。持久化调度表来自迁移 046/049，owner 修复迁移 051 会清空这些可重建 cursor/generation，迁移 052 增加短期 Trace 表；Trace 删除不进入 canonical change feed。
 
 ## 跨包接缝
 

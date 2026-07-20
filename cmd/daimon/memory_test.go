@@ -133,4 +133,15 @@ func TestRunMemoryEvalReportsQualityAndSafetyGates(t *testing.T) {
 			t.Fatalf("eval output missing %q:\n%s", fragment, text)
 		}
 	}
+	for _, line := range strings.Split(text, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || (fields[0] != "SUITE" &&
+			fields[0] != "canonical" && fields[0] != "robustness" &&
+			fields[0] != "semantic-en" && fields[0] != "semantic-zh") {
+			continue
+		}
+		if len(fields) != 9 {
+			t.Fatalf("eval quality row has %d columns, want 9: %q", len(fields), line)
+		}
+	}
 }

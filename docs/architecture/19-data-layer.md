@@ -13,7 +13,7 @@
 - 新创建数据目录 0700；DB、WAL、SHM 0600。不会擅自 chmod 已存在的共享 parent（例如 `/tmp`）。
 - Canonical 与 derived 分离：FTS/vector/cursor/access stats 可重建，不能成为事实源。
 
-## 迁移时间线（45 个文件，编号至 051）
+## 迁移时间线（46 个文件，编号至 052）
 
 编号跳号来自历史 squash/drop。早期三个 DROP 迁移记录了旧 IronClaw 子系统的绞杀：
 
@@ -40,6 +40,7 @@
 | 049 | vector entries、generation cursor、maintenance due index |
 | 050 | typed review proposal backfill、candidate expiry、source uniqueness |
 | 051 | exact owner repair + DB triggers；清空可重建 vector/maintenance state |
+| 052 | privacy-safe recall trace/item、owner/expiry index/trigger；丢弃无法验证的旧 feedback label |
 
 ## 核心表
 
@@ -89,6 +90,15 @@ memories
 | `memory_feedback` | quality signal | trace/memory/owner hash/feedback；detail 仅 SHA-256 |
 | `memory_access_stats` | derived quality state | recalled/selected count、last feedback |
 
+### Recall quality diagnostics
+
+| 表 | 保留期 | 内容 |
+|---|---:|---|
+| `recall_traces` | 30 天 | exact owner/data use/intent、query SHA-256 + byte count、ranking version、candidate/selected count、source count/latency、created/expires |
+| `recall_trace_items` | 随父级 | source + aggregate id、original/selected rank、有限枚举 drop reason、fusion/relevance/quality/feedback/planner/diversity/final 数值 |
+
+两表明确不含 query/title/content/embedding/provider error。父表 owner shape 由 052 trigger 断言，items 通过 FK `ON DELETE CASCADE`；读取先绑定 exact principal 并在一个事务快照中返回。Feedback 写事务必须同时验证 trace 未过期、owner 完全一致，非 missing 还要验证 `source='memory'` membership。
+
 ### Proposal
 
 `proposals` 由 033/036/039/046/050 演进：
@@ -112,6 +122,7 @@ source_kind/source_ref/revision
 | `vector_index_entries` | generation 内 exact scan document | full/incremental sync |
 | `maintenance_job_state` | job+partition cursor/lease/backoff | 从 world_changes 重建 |
 | `maintenance_runs` | 有界运行历史 | 可删除 |
+| `recall_traces/recall_trace_items` | 短期可观测 projection | 30 天后由 Lifecycle 删除；不是 canonical truth |
 
 `idx_vector_index_one_active_backend` 保证 exact backend 只存在一个 active generation。activation 与 retire 同 transaction；失败继续使用旧 generation。
 
@@ -139,6 +150,8 @@ COMMIT
 ```
 
 任一 SQL、marker insert 或 commit 失败都 rollback。050 backfill 只跳过已存在的 matching typed source；若 `proposal_<candidate-id>` 被无关 legacy row 占用，INSERT 主键冲突使 migration 整体失败，candidate expiry 等前序更新也回滚。它不会用 `INSERT OR IGNORE` 静默制造“pending candidate 无 review proposal”。
+
+052 同样在一个 migration transaction 内创建 Trace schema，并清除 V3 时代无法证明 exact-owner trace membership 的 `memory_feedback` 明细与 `memory_access_stats.last_feedback`。访问/入选计数与 canonical memory 保留；这样升级后不会让无证据旧标签继续影响 V4 排序。
 
 ## Secret envelope 的物理形态
 
@@ -207,7 +220,9 @@ Bulk forget 是 soft transition，不立即物理删除。GC 默认先 active->f
 
 ## 运维与恢复
 
-- `daimon memory status` 查看 canonical count、sensitivity/tier、DB bytes、active generation、cursor/lease/backoff。
+- `daimon memory status` 查看 canonical count、sensitivity/tier、DB bytes、Trace total/active/expired/items/feedback、active generation、cursor/lease/backoff。
+- `daimon memory trace <id> --user U [--session S]` 只读 exact-owner 的无正文排序证据。
+- `daimon memory eval --details` 在临时 DB 执行 deterministic quality/safety gates，不读取生产数据库。
 - `daimon memory vector-rebuild --model M --dimension D` 重建派生 index；失败不影响 truth/旧 generation。
 - `daimon memory gc` 默认 dry-run；`--apply` 后逐项 revision-CAS。
 - migration 失败时先修复冲突数据再重开；不要手工插入 `_migrations` 绕过严格 migration。

@@ -15,7 +15,7 @@
 1. 扩展现有 `internal/retrievaleval`，复用当前检索实现与测试基础。
 2. 在 SQLite 保存不含正文的 Trace/Item，Feedback 必须引用真实召回事件。
 3. 使用无网络的结构化 Current-Turn Claim 提取器，并保留现有词法 fallback。
-4. Feedback 仅提供有上限的 rerank 信号；`stale/wrong` 进入 review，不自动 supersede。
+4. Feedback 仅提供有上限的 rerank 信号；`stale/wrong` 标记为 review-worthy，不自动 supersede，也不在没有替代 memory 时伪造双端 relation。
 5. Trace 写入属于可观测性副作用，失败不得丢弃成功召回结果。
 
 不采用：
@@ -39,19 +39,20 @@ RetrieveWithTrace
 ```
 
 Trace 不保存 query、title、content 或 embedding。`query_hash` 用 SHA-256 计算，
-用于相关性诊断而不能反推出用户内容。Item 只保存稳定 aggregate ID 与数值特征。
+用于同查询关联诊断而不直接复制用户正文；低熵 query 仍可能被字典猜测，因此 hash
+不是匿名化，必须与本地文件权限和短 TTL 一起使用。Item 只保存稳定 aggregate ID 与数值特征。
 
 ### 当前轮优先
 
 ```text
 current user text -> CurrentTurnClaimExtractor -> current claims
 recalled title/text -> same extractor          -> memory claims
-same key + incompatible value -> suppress old memory
+same key + incompatible value + explicit replacement -> suppress old memory
 uncertain parse/context        -> keep candidate
 legacy negation overlap        -> fallback suppression
 ```
 
-Claim 至少包含 `domain/key/value/polarity/context`。首版覆盖高价值 profile 属性：
+Claim 包含 `key/value/polarity/temporal/replacement`，其中 key 自带 profile domain。首版覆盖高价值 profile 属性：
 residence/location、preference、tool/use。无法确定 key/value 时不做强过滤。
 
 ### Feedback 闭环
@@ -63,14 +64,14 @@ feedback(trace_id, memory_id, label)
   -> append feedback
   -> update owner-scoped aggregate signal
   -> next recall applies bounded deterministic multiplier
-  -> stale/wrong may request same-owner review
+  -> stale/wrong updates same-owner review-worthy aggregate
 ```
 
 标签语义：
 
 - `helpful`：小幅正向信号，不能压过明显不相关候选。
 - `irrelevant`：有界降权，仅作用于相同 owner 的该记忆。
-- `stale` / `wrong`：强降权并标记审核，不自动遗忘或覆盖。
+- `stale` / `wrong`：强降权并通过 `last_feedback` 标记审核，不自动遗忘或覆盖；没有具体替代 memory 时不创建 relation/proposal。
 - `missing`：只记录查询失败信号，不绑定 memory。
 
 ## 关键组件
@@ -79,14 +80,15 @@ feedback(trace_id, memory_id, label)
 
 - `recall_traces`：trace id、精确 owner、data use、intent、query hash/bytes、
   ranking version、candidate/selected count、latency summary、expiry。
-- `recall_trace_items`：source/id/kind、original/selected rank、drop reason、
-  fusion/relevance/quality/planner/diversity/final score。
-- 普通读取按 Principal 可见性过滤；清理只允许 maintenance all-owner。
-- 默认保留 30 天，删除 trace 时级联删除 items/feedback 关联。
+- `recall_trace_items`：source/id、original/selected rank、drop reason、
+  fusion/relevance/quality/feedback/planner/diversity/final score。
+- ranking version、summary/item source 与 drop reason 都使用 V4 已知枚举；预构造记录不能把自由文本塞进这些诊断字段。
+- 普通读取要求 Principal 与 Trace 的 exact owner partition 完全一致；清理只允许 maintenance all-owner。
+- 固定保留 30 天，代码同时拒绝未来 `created_at`；删除 trace 时 items 由 FK cascade，Lifecycle 在同一事务先显式删除关联 feedback detail。
 
 ### CurrentTurnClaimExtractor
 
-- 接口与确定性默认实现分离，便于未来替换本地模型。
+- 当前是无状态、无网络的具体确定性组件；只有出现第二种实现时才抽象可注入接口。
 - 不写数据库，不改变 canonical memory。
 - 显式 temporal/context 冲突不明确时保留两者。
 - Claim 匹配只影响本轮 ContextPack。
@@ -96,7 +98,7 @@ feedback(trace_id, memory_id, label)
 - 排序权重固定、版本化、有上下界。
 - 读取信号不得暴露跨 owner 聚合。
 - Trace 中记录 feedback multiplier，保证排序可解释。
-- 审核创建必须幂等，并复用既有 typed Proposal/Relation 机制。
+- 只有存在具体替代 memory 时才复用 typed Proposal/Relation；单端 `stale/wrong` 仅更新 owner-scoped aggregate，禁止制造无法解决的占位关系。
 
 ### Evaluation
 
@@ -111,10 +113,9 @@ feedback(trace_id, memory_id, label)
 ### Prompt Recall
 
 1. Principal 与 `UsePromptInjection` 先完成硬过滤。
-2. Retriever 生成候选、排序和完整 trace。
+2. Retriever 生成候选与排序，并在返回前 best-effort 持久化无正文 ranking Trace；失败只进入 diagnostics。
 3. Current-turn claims 抑制明确冲突项。
-4. ContextAssembler 在 token budget 内打包结构化引用。
-5. Trace best-effort 持久化；失败只进入 trace diagnostics。
+4. ContextAssembler 在 token budget 内打包结构化引用，并以内存 `RecallTrace` 记录跨源重复、当前轮冲突与预算丢弃；它与持久化 ranking Trace 职责不同。
 
 ### Feedback
 
@@ -122,7 +123,7 @@ feedback(trace_id, memory_id, label)
 2. Store 在同一 owner 边界验证 trace 与 item。
 3. 反馈 append-only 保存，detail 继续只存 hash。
 4. 聚合信号供后续 rerank 使用。
-5. stale/wrong 通过幂等 review 进入人工决策。
+5. stale/wrong 留下可检索的 review-worthy aggregate；只有另有具体替代 memory 时才进入既有 relation 人工决策。
 
 ### Retention
 
@@ -134,7 +135,7 @@ Lifecycle/Sleep 按 expiry 分批删除 Trace；Trace 不进入 `world_changes`�
 - Trace 持久化失败：召回成功返回，并在 `RetrievalTrace` 暴露诊断错误。
 - Feedback 引用不存在、过期、跨 owner 或未出现的 memory：fail closed。
 - Claim 解析失败：保留候选，禁止误删。
-- Review 创建冲突：幂等校验；不匹配的占位记录使操作失败。
+- Trace/member 校验与 Feedback 写入处于同一事务；任何不匹配都 fail closed。
 - Feedback 信号读取失败：退回无反馈的确定性排序。
 - Trace GC 失败：维护任务重试，不影响在线召回。
 
