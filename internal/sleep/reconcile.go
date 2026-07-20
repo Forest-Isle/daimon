@@ -47,12 +47,9 @@ func (j *ReconcileJob) Run(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("reconcile: world store and summarizer are required")
 	}
 
-	facts, err := j.world.ListMemories(ctx, world.MemoryQuery{
-		Kinds: []world.MemoryKind{world.MemorySemantic}, AllOwners: true,
-		Limit: reconcileMemoryLimit,
-	})
+	facts, err := j.reconcileCandidates(ctx)
 	if err != nil {
-		return "", fmt.Errorf("reconcile: list facts: %w", err)
+		return "", err
 	}
 	partitions := partitionReconcileMemories(facts)
 	if len(partitions) == 0 {
@@ -99,6 +96,33 @@ func (j *ReconcileJob) Run(ctx context.Context) (string, error) {
 		return "no contradictions found", nil
 	}
 	return fmt.Sprintf("superseded %d stale memory record(s)", superseded), nil
+}
+
+func (j *ReconcileJob) reconcileCandidates(ctx context.Context) ([]world.MemoryRecord, error) {
+	changed := MaintenancePartitions(ctx)
+	if len(changed) == 0 {
+		facts, err := j.world.ListMemories(ctx, world.MemoryQuery{
+			Kinds: []world.MemoryKind{world.MemorySemantic}, AllOwners: true,
+			Limit: reconcileMemoryLimit,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("reconcile: list facts: %w", err)
+		}
+		return facts, nil
+	}
+	result := make([]world.MemoryRecord, 0)
+	for _, partition := range changed {
+		records, err := j.world.ListMemoriesPartition(ctx, partition, reconcileMemoryLimit)
+		if err != nil {
+			return nil, fmt.Errorf("reconcile: list partition %q: %w", partition.Key(), err)
+		}
+		for _, record := range records {
+			if record.Kind == world.MemorySemantic {
+				result = append(result, record)
+			}
+		}
+	}
+	return result, nil
 }
 
 func partitionReconcileMemories(records []world.MemoryRecord) [][]world.MemoryRecord {

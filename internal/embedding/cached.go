@@ -6,7 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"sync"
+
+	"golang.org/x/sync/singleflight"
 )
 
 const defaultEmbeddingCacheEntries = 512
@@ -25,6 +28,7 @@ type CachedProvider struct {
 	recency    *list.List
 	maxEntries int
 	mu         sync.Mutex
+	flight     singleflight.Group
 }
 
 func NewCachedProvider(provider Provider) *CachedProvider {
@@ -46,15 +50,32 @@ func (p *CachedProvider) Embed(ctx context.Context, input string) ([]float32, er
 	if vector, ok := p.get(key); ok {
 		return vector, nil
 	}
-	vector, err := p.provider.Embed(ctx, input)
-	if err != nil {
-		return nil, err
+	result := p.flight.DoChan("one:"+key, func() (any, error) {
+		if vector, ok := p.get(key); ok {
+			return vector, nil
+		}
+		if p.provider == nil {
+			return nil, fmt.Errorf("embedding provider unavailable")
+		}
+		vector, err := p.provider.Embed(ctx, input)
+		if err != nil {
+			return nil, err
+		}
+		if len(vector) > 0 {
+			p.put(key, vector)
+		}
+		return append([]float32(nil), vector...), nil
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case outcome := <-result:
+		if outcome.Err != nil {
+			return nil, outcome.Err
+		}
+		vector, _ := outcome.Val.([]float32)
+		return append([]float32(nil), vector...), nil
 	}
-	if len(vector) == 0 {
-		return nil, nil
-	}
-	p.put(key, vector)
-	return append([]float32(nil), vector...), nil
 }
 
 func (p *CachedProvider) EmbedBatch(ctx context.Context, inputs []string) ([][]float32, error) {
@@ -77,9 +98,22 @@ func (p *CachedProvider) EmbedBatch(ctx context.Context, inputs []string) ([][]f
 	if len(missing) == 0 {
 		return result, nil
 	}
-	vectors, err := p.provider.EmbedBatch(ctx, missing)
-	if err != nil {
-		return nil, err
+	batchKey := "batch:" + strings.Join(keys, ":")
+	flight := p.flight.DoChan(batchKey, func() (any, error) {
+		if p.provider == nil {
+			return nil, fmt.Errorf("embedding provider unavailable")
+		}
+		return p.provider.EmbedBatch(ctx, missing)
+	})
+	var vectors [][]float32
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case outcome := <-flight:
+		if outcome.Err != nil {
+			return nil, outcome.Err
+		}
+		vectors, _ = outcome.Val.([][]float32)
 	}
 	if len(vectors) != len(missing) {
 		return nil, fmt.Errorf("embedding batch: expected %d vectors, got %d", len(missing), len(vectors))
@@ -96,8 +130,19 @@ func (p *CachedProvider) EmbedBatch(ctx context.Context, inputs []string) ([][]f
 	return result, nil
 }
 
-func (p *CachedProvider) Model() string   { return p.provider.Model() }
-func (p *CachedProvider) Dimensions() int { return p.provider.Dimensions() }
+func (p *CachedProvider) Model() string {
+	if p == nil || p.provider == nil {
+		return ""
+	}
+	return p.provider.Model()
+}
+
+func (p *CachedProvider) Dimensions() int {
+	if p == nil || p.provider == nil {
+		return 0
+	}
+	return p.provider.Dimensions()
+}
 
 func (p *CachedProvider) cacheKey(input string) string {
 	sum := sha256.Sum256([]byte(p.Model() + "\x00" + input))

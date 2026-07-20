@@ -70,11 +70,12 @@ type Mutation struct {
 type Store struct {
 	db          *sql.DB
 	embedder    Embedder
+	vectorIndex VectorIndex
 	secretCodec *SecretCodec
 }
 
 func NewStore(db *sql.DB) *Store {
-	store := &Store{db: db}
+	store := &Store{db: db, vectorIndex: NewExactVectorIndex(db)}
 	if provider := secretKeyProviderFromEnvironment(); provider != nil {
 		store.SetSecretKeyProvider(provider)
 	}
@@ -105,6 +106,15 @@ func (s *Store) withSecretCodec(ctx context.Context) context.Context {
 // disables semantic retrieval and leaves lexical retrieval unchanged.
 func (s *Store) SetEmbedder(e Embedder) {
 	s.embedder = e
+}
+
+// SetVectorIndex replaces the rebuildable semantic index backend. Passing nil
+// disables the derived index and preserves the canonical exact-scan fallback.
+func (s *Store) SetVectorIndex(index VectorIndex) {
+	if s == nil {
+		return
+	}
+	s.vectorIndex = index
 }
 
 func (s *Store) Apply(ctx context.Context, episodeID string, muts []Mutation) error {

@@ -55,6 +55,7 @@ func TestEmbedJobRun(t *testing.T) {
 		wantSummary  string
 		wantMissing  []string
 		wantEmbedded []string
+		wantError    bool
 	}{
 		{
 			name:         "embeds pending rows",
@@ -68,6 +69,7 @@ func TestEmbedJobRun(t *testing.T) {
 			wantSummary:  "embedded 1 journal and 1 memory records",
 			wantMissing:  []string{"j2"},
 			wantEmbedded: []string{"j1", "j3"},
+			wantError:    true,
 		},
 	}
 	for _, tc := range cases {
@@ -85,7 +87,7 @@ func TestEmbedJobRun(t *testing.T) {
 			}
 
 			summary, err := NewEmbedJob(ws, tc.embedder).Run(ctx)
-			if err != nil {
+			if (err != nil) != tc.wantError {
 				t.Fatalf("Run() error = %v", err)
 			}
 			if summary != tc.wantSummary {

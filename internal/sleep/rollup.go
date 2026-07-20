@@ -55,7 +55,7 @@ func (j *RollupJob) Run(ctx context.Context) (string, error) {
 		maxFold = rollupMaxFold
 	}
 
-	entries, err := j.world.UnrolledBeyond(ctx, keepRecent, maxFold)
+	entries, err := j.unrolledEntries(ctx, keepRecent, maxFold)
 	if err != nil {
 		return "", fmt.Errorf("rollup: list foldable entries: %w", err)
 	}
@@ -80,6 +80,33 @@ func (j *RollupJob) Run(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("rollup: persist: %w", err)
 	}
 	return fmt.Sprintf("rolled up %d journal entries", len(ids)), nil
+}
+
+func (j *RollupJob) HasMaintenanceBacklog(ctx context.Context) (bool, error) {
+	if j == nil || j.world == nil {
+		return false, nil
+	}
+	keepRecent := j.keepRecent
+	if keepRecent <= 0 {
+		keepRecent = rollupKeepRecent
+	}
+	maxFold := j.maxFold
+	if maxFold <= 0 {
+		maxFold = rollupMaxFold
+	}
+	entries, err := j.unrolledEntries(ctx, keepRecent, maxFold)
+	if err != nil {
+		return false, err
+	}
+	_, ids := buildRollupInput(entries)
+	return len(ids) >= rollupMinFold, nil
+}
+
+func (j *RollupJob) unrolledEntries(ctx context.Context, keepRecent, maxFold int) ([]world.JournalEntry, error) {
+	if partitions := MaintenancePartitions(ctx); len(partitions) == 1 {
+		return j.world.UnrolledBeyondPartition(ctx, partitions[0], keepRecent, maxFold)
+	}
+	return j.world.UnrolledBeyond(ctx, keepRecent, maxFold)
 }
 
 // buildRollupInput renders the foldable entries chronologically and returns the

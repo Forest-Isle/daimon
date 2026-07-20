@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -163,15 +164,68 @@ func New(cfg *config.Config, opts ...GatewayOptions) (*Gateway, error) {
 			slog.Warn("semantic_retrieval enabled but no real embedder configured; staying lexical")
 		}
 	}
+	embedJob := sleep.NewIncrementalJob(gw.toolSub.WorldStore,
+		sleep.NewEmbedJob(gw.toolSub.WorldStore, semanticEmbedder), sleep.IncrementalJobOptions{
+			Timeout: 60 * time.Second,
+			Relevant: func(change world.WorldChange) bool {
+				return (change.AggregateKind == "memory" || change.AggregateKind == "journal") &&
+					change.ChangeKind != "embedding_updated"
+			},
+		})
+	vectorJob := sleep.NewIncrementalJob(gw.toolSub.WorldStore,
+		sleep.NewVectorIndexJob(gw.toolSub.WorldStore, semanticEmbedder), sleep.IncrementalJobOptions{
+			Timeout: 30 * time.Second,
+			Relevant: func(change world.WorldChange) bool {
+				return change.AggregateKind == "memory" || change.AggregateKind == "journal"
+			},
+		})
+	digestJob := sleep.NewOwnerIncrementalJob(gw.toolSub.WorldStore,
+		sleep.NewDigestJob(gw.toolSub.WorldStore, sleepSummarizer), sleep.IncrementalJobOptions{
+			Timeout: 90 * time.Second,
+			Relevant: func(change world.WorldChange) bool {
+				return change.AggregateKind == "commitment" ||
+					(change.AggregateKind == "journal" && change.ChangeKind != "embedding_updated") ||
+					(change.AggregateKind == "memory" && change.ChangeKind != "embedding_updated" &&
+						!strings.HasPrefix(change.AggregateID, "fact_sleep_digest"))
+			},
+		})
+	rollupJob := sleep.NewOwnerIncrementalJob(gw.toolSub.WorldStore,
+		sleep.NewRollupJob(gw.toolSub.WorldStore, sleepSummarizer), sleep.IncrementalJobOptions{
+			Timeout: 90 * time.Second,
+			Relevant: func(change world.WorldChange) bool {
+				return change.AggregateKind == "journal" && change.ChangeKind != "embedding_updated" &&
+					change.ChangeKind != "rollup_created"
+			},
+		})
+	reconcileJob := sleep.NewOwnerIncrementalJob(gw.toolSub.WorldStore,
+		sleep.NewReconcileJob(gw.toolSub.WorldStore, sleepSummarizer), sleep.IncrementalJobOptions{
+			Timeout: 90 * time.Second,
+			Relevant: func(change world.WorldChange) bool {
+				return change.AggregateKind == "memory" && change.ChangeKind != "embedding_updated" &&
+					change.ChangeKind != "evidence_appended" &&
+					!strings.HasPrefix(change.AggregateID, "fact_sleep_digest")
+			},
+		})
+	lifecycleJob := sleep.NewIncrementalJob(gw.toolSub.WorldStore,
+		sleep.NewLifecycleJob(gw.toolSub.WorldStore, world.MemoryGCOptions{
+			GracePeriod: 30 * 24 * time.Hour, MaxActivePerOwnerKind: 10_000, Limit: 100,
+		}, time.Now), sleep.IncrementalJobOptions{
+			Timeout: 30 * time.Second,
+			Relevant: func(change world.WorldChange) bool {
+				return change.AggregateKind == "memory" && change.ChangeKind != "embedding_updated"
+			},
+		})
 	gw.sleep = sleep.NewRunner(
-		sleep.NewEmbedJob(gw.toolSub.WorldStore, semanticEmbedder),
-		sleep.NewDigestJob(gw.toolSub.WorldStore, sleepSummarizer),
+		embedJob,
+		vectorJob,
+		digestJob,
 		sleep.NewDriftJob(gw.toolSub.ValuesStore, gw.toolSub.WorldStore, sleepSummarizer),
-		sleep.NewRollupJob(gw.toolSub.WorldStore, sleepSummarizer),
+		rollupJob,
 		// Reconcile: supersede contradicting/duplicate semantic memories so the
 		// world stays internally consistent (invariant #1); the canonical record
 		// survives and stale records leave active recall with a journal audit trace.
-		sleep.NewReconcileJob(gw.toolSub.WorldStore, sleepSummarizer),
+		reconcileJob,
+		lifecycleJob,
 		// Distill: mine the journal for recurring successful episode patterns and
 		// surface each as an append-only "distill candidate" decision (blueprint §4.8
 		// detection half). It does NOT generate or promote skills — promotion is a

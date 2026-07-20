@@ -134,6 +134,15 @@ func (s *Store) searchSemanticMemories(ctx context.Context, queryVec []float32, 
 	if dimension <= 0 {
 		dimension = len(queryVec)
 	}
+	if s.vectorIndex != nil {
+		generation, generationErr := s.vectorIndex.ActiveGeneration(ctx, model, dimension)
+		switch {
+		case generationErr == nil:
+			return s.searchIndexedMemories(ctx, generation, queryVec, q, memoryKinds, limit)
+		case !errors.Is(generationErr, ErrVectorGenerationUnavailable):
+			return nil, generationErr
+		}
+	}
 	where += " AND embedding_dimension = ?"
 	args = append(args, dimension)
 	if model != "" {
@@ -203,6 +212,69 @@ func (s *Store) searchSemanticMemories(ctx context.Context, queryVec []float32, 
 	result := make([]rankedHit, len(candidates))
 	for i, candidate := range candidates {
 		result[i] = rankedHit{hit: candidate.hit, rank: i, relevance: clampRelevance(candidate.similarity)}
+	}
+	return result, nil
+}
+
+func (s *Store) searchIndexedMemories(
+	ctx context.Context,
+	generation VectorGeneration,
+	queryVec []float32,
+	q Query,
+	kinds []MemoryKind,
+	limit int,
+) ([]rankedHit, error) {
+	recordKinds := make([]string, len(kinds))
+	for index, kind := range kinds {
+		recordKinds[index] = string(kind)
+	}
+	matches, err := s.vectorIndex.Search(ctx, generation.ID, VectorSearch{
+		Model: generation.Model, Dimension: generation.Dimension, Vector: queryVec,
+		Sources: []EmbeddingTargetKind{EmbeddingTargetMemory}, RecordKinds: recordKinds,
+		Scopes: q.Scopes, UserID: q.UserID, SessionID: q.SessionID, Limit: limit * 4,
+	})
+	if err != nil {
+		return nil, err
+	}
+	where, policyArgs := memoryQueryWhere(MemoryQuery{
+		Kinds: kinds, Scopes: q.Scopes, UserID: q.UserID, SessionID: q.SessionID,
+		IncludeSecret: q.IncludeSecret,
+	}, "")
+	result := make([]rankedHit, 0, min(len(matches), limit))
+	for _, match := range matches {
+		if match.Similarity < 0.2 {
+			continue
+		}
+		args := append([]any{match.ID}, policyArgs...)
+		args = append(args, generation.Model, generation.Dimension)
+		row := s.db.QueryRowContext(ctx, `
+			SELECT id, kind, scope, user_id, session_id, title, content, updated_at,
+			       source, importance, confidence, sensitivity, trust_level,
+			       confirmation_state, conflict_state, revision
+			FROM memories
+			WHERE id = ? AND `+where+`
+			  AND embedding_model = ? AND embedding_dimension = ?`, args...)
+		var hit Hit
+		if err := row.Scan(&hit.ID, &hit.Kind, &hit.Scope, &hit.UserID, &hit.SessionID,
+			&hit.Title, &hit.Text, &hit.OccurredAt, &hit.Source, &hit.Importance,
+			&hit.Confidence, &hit.Sensitivity, &hit.TrustLevel, &hit.ConfirmationState,
+			&hit.ConflictState, &hit.Revision); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return nil, err
+		}
+		source := hit.Source
+		hit.Source = "memory"
+		if source == "fact_compat" || source == "world_fact_migration" {
+			hit.Kind = "fact"
+		}
+		result = append(result, rankedHit{
+			hit: hit, rank: len(result), relevance: clampRelevance(match.Similarity),
+		})
+		if len(result) >= limit {
+			break
+		}
 	}
 	return result, nil
 }

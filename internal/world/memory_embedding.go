@@ -60,19 +60,26 @@ func (s *Store) ListPendingEmbeddings(ctx context.Context, model string, dimensi
 	args := append(journalArgs, memoryArgs...)
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT aggregate_kind, id, text, occurred_at FROM (
+		WITH pending AS (
 			SELECT 'journal' AS aggregate_kind, id,
 			       trim(summary || ' ' || detail) AS text,
-			       occurred_at
+			       occurred_at, scope, user_id, session_id
 			FROM journal WHERE sensitivity != 'secret' AND `+condition+`
 			UNION ALL
 			SELECT 'memory' AS aggregate_kind, id,
 			       trim(title || ' ' || content) AS text,
-			       created_at AS occurred_at
+			       created_at AS occurred_at, scope, user_id, session_id
 			FROM memories
 			WHERE status = 'active' AND sensitivity != 'secret' AND `+condition+`
+		), ranked AS (
+			SELECT *, ROW_NUMBER() OVER (
+				PARTITION BY scope, user_id, session_id
+				ORDER BY occurred_at ASC, aggregate_kind ASC, id ASC
+			) AS owner_rank
+			FROM pending
 		)
-		ORDER BY occurred_at ASC, aggregate_kind ASC, id ASC
+		SELECT aggregate_kind, id, text, occurred_at FROM ranked
+		ORDER BY owner_rank ASC, occurred_at ASC, aggregate_kind ASC, id ASC
 		LIMIT ?`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list pending embeddings: %w", err)
@@ -100,6 +107,16 @@ func (s *Store) SetEmbedding(ctx context.Context, kind EmbeddingTargetKind, id s
 	if id == "" || model == "" || len(vector) == 0 {
 		return fmt.Errorf("embedding target id, model, and vector are required")
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin set embedding: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
 	var query string
 	switch kind {
 	case EmbeddingTargetJournal:
@@ -111,7 +128,7 @@ func (s *Store) SetEmbedding(ctx context.Context, kind EmbeddingTargetKind, id s
 	default:
 		return fmt.Errorf("invalid embedding target kind %q", kind)
 	}
-	result, err := s.db.ExecContext(ctx, query, serializeEmbedding(vector), model, len(vector), id)
+	result, err := tx.ExecContext(ctx, query, serializeEmbedding(vector), model, len(vector), id)
 	if err != nil {
 		return fmt.Errorf("set %s embedding: %w", kind, err)
 	}
@@ -122,5 +139,30 @@ func (s *Store) SetEmbedding(ctx context.Context, kind EmbeddingTargetKind, id s
 	if affected == 0 {
 		return fmt.Errorf("%s embedding target %q not found, inactive, or secret", kind, id)
 	}
+	var change WorldChange
+	change.AggregateKind, change.AggregateID, change.ChangeKind = string(kind), id, "embedding_updated"
+	switch kind {
+	case EmbeddingTargetMemory:
+		if err := tx.QueryRowContext(ctx, `
+			SELECT scope, user_id, session_id, revision FROM memories WHERE id = ?`, id).
+			Scan(&change.Owner.Scope, &change.Owner.UserID, &change.Owner.SessionID,
+				&change.Revision); err != nil {
+			return fmt.Errorf("read embedded memory owner: %w", err)
+		}
+	case EmbeddingTargetJournal:
+		change.Revision = 1
+		if err := tx.QueryRowContext(ctx, `
+			SELECT scope, user_id, session_id FROM journal WHERE id = ?`, id).
+			Scan(&change.Owner.Scope, &change.Owner.UserID, &change.Owner.SessionID); err != nil {
+			return fmt.Errorf("read embedded journal owner: %w", err)
+		}
+	}
+	if err := appendWorldChange(ctx, tx, change); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit set embedding: %w", err)
+	}
+	committed = true
 	return nil
 }

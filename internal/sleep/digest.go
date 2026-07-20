@@ -37,23 +37,22 @@ func (j *DigestJob) Run(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("digest: world store and summarizer are required")
 	}
 
-	commitments, err := j.world.CommitmentsDigest(ctx, "")
-	if err != nil {
-		return "", fmt.Errorf("digest: read commitments: %w", err)
-	}
 	partitions, err := j.world.ListMemoryPartitions(ctx)
 	if err != nil {
 		return "", fmt.Errorf("digest: list owner partitions: %w", err)
 	}
-	global := world.MemoryPartition{Scope: world.MemoryScopeGlobal}
-	if strings.TrimSpace(commitments) != "" && !strings.EqualFold(strings.TrimSpace(commitments), "None.") && !hasDigestPartition(partitions, global) {
-		partitions = append(partitions, global)
+	if changed := MaintenancePartitions(ctx); len(changed) > 0 {
+		partitions = intersectDigestPartitions(partitions, changed)
 	}
 	if len(partitions) == 0 {
 		return "nothing to digest (empty world)", nil
 	}
 	written, attempted := 0, 0
 	for _, partition := range partitions {
+		commitments, err := j.world.CommitmentsDigestPartition(ctx, partition, "")
+		if err != nil {
+			return "", fmt.Errorf("digest: read commitment partition %q: %w", partition.Key(), err)
+		}
 		entries, err := j.world.ListJournalPartition(ctx, partition, digestJournalLimit)
 		if err != nil {
 			return "", fmt.Errorf("digest: read journal partition: %w", err)
@@ -62,11 +61,7 @@ func (j *DigestJob) Run(ctx context.Context) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("digest: read memory partition: %w", err)
 		}
-		partitionCommitments := ""
-		if partition == global {
-			partitionCommitments = commitments
-		}
-		content, empty := buildDigestInput(partitionCommitments, entries, memories)
+		content, empty := buildDigestInput(commitments, entries, memories)
 		if empty {
 			continue
 		}
@@ -96,6 +91,20 @@ func (j *DigestJob) Run(ctx context.Context) (string, error) {
 		return "summarizer returned empty digest", nil
 	}
 	return fmt.Sprintf("regenerated %d self-digest(s)", written), nil
+}
+
+func intersectDigestPartitions(available, changed []world.MemoryPartition) []world.MemoryPartition {
+	availableByKey := make(map[string]world.MemoryPartition, len(available))
+	for _, partition := range available {
+		availableByKey[partition.Key()] = partition
+	}
+	result := make([]world.MemoryPartition, 0, len(changed))
+	for _, partition := range changed {
+		if current, ok := availableByKey[partition.Key()]; ok {
+			result = append(result, current)
+		}
+	}
+	return result
 }
 
 func hasDigestPartition(partitions []world.MemoryPartition, target world.MemoryPartition) bool {

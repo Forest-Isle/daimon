@@ -2,6 +2,8 @@ package world
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"sort"
 )
 
@@ -19,6 +21,15 @@ func (s *Store) searchSemanticJournal(ctx context.Context, queryVec []float32, q
 	model, dimension := embedderVersion(s.embedder)
 	if dimension <= 0 {
 		dimension = len(queryVec)
+	}
+	if s.vectorIndex != nil {
+		generation, generationErr := s.vectorIndex.ActiveGeneration(ctx, model, dimension)
+		switch {
+		case generationErr == nil:
+			return s.searchIndexedJournal(ctx, generation, queryVec, q, journalKinds, limit)
+		case !errors.Is(generationErr, ErrVectorGenerationUnavailable):
+			return nil, generationErr
+		}
 	}
 	versionSQL := " AND embedding_dimension = ?"
 	versionArgs := []any{dimension}
@@ -78,6 +89,55 @@ func (s *Store) searchSemanticJournal(ctx context.Context, queryVec []float32, q
 		out[i] = rankedHit{hit: candidate.hit, rank: i, relevance: clampRelevance(candidate.similarity)}
 	}
 	return out, nil
+}
+
+func (s *Store) searchIndexedJournal(
+	ctx context.Context,
+	generation VectorGeneration,
+	queryVec []float32,
+	q Query,
+	kinds []string,
+	limit int,
+) ([]rankedHit, error) {
+	matches, err := s.vectorIndex.Search(ctx, generation.ID, VectorSearch{
+		Model: generation.Model, Dimension: generation.Dimension, Vector: queryVec,
+		Sources: []EmbeddingTargetKind{EmbeddingTargetJournal}, RecordKinds: kinds,
+		Scopes: q.Scopes, UserID: q.UserID, SessionID: q.SessionID, Limit: limit * 4,
+	})
+	if err != nil {
+		return nil, err
+	}
+	kindSQL, kindArgs := kindClause(kinds, "kind")
+	visibilitySQL, visibilityArgs := journalVisibilityClause(q, "")
+	result := make([]rankedHit, 0, min(len(matches), limit))
+	for _, match := range matches {
+		args := []any{match.ID}
+		args = append(args, kindArgs...)
+		args = append(args, visibilityArgs...)
+		args = append(args, generation.Model, generation.Dimension)
+		row := s.db.QueryRowContext(ctx, `
+			SELECT id, kind, summary, detail, occurred_at, scope, user_id, session_id
+			FROM journal
+			WHERE id = ?`+rolledUpClause(q.IncludeRolledUp, "rollup_id")+kindSQL+`
+			  AND `+visibilitySQL+`
+			  AND embedding_model = ? AND embedding_dimension = ?`, args...)
+		var hit Hit
+		if err := row.Scan(&hit.ID, &hit.Kind, &hit.Title, &hit.Text, &hit.OccurredAt,
+			&hit.Scope, &hit.UserID, &hit.SessionID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return nil, err
+		}
+		hit.Source = "journal"
+		result = append(result, rankedHit{
+			hit: hit, rank: len(result), relevance: clampRelevance(match.Similarity),
+		})
+		if len(result) >= limit {
+			break
+		}
+	}
+	return result, nil
 }
 
 func clampRelevance(v float64) float64 {

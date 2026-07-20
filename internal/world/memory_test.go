@@ -473,6 +473,31 @@ func TestSecretMemoryNeverEntersEmbeddingPipeline(t *testing.T) {
 	}
 }
 
+func TestPendingEmbeddingsRoundRobinAcrossOwners(t *testing.T) {
+	store := NewStore(openWorldTestDB(t).DB)
+	ctx := context.Background()
+	for _, record := range []MemoryRecord{
+		{ID: "fair-u1-old", Scope: MemoryScopeUser, UserID: "u1", Content: "old one", CreatedAt: "2020-01-01T00:00:00Z"},
+		{ID: "fair-u1-next", Scope: MemoryScopeUser, UserID: "u1", Content: "old two", CreatedAt: "2020-01-02T00:00:00Z"},
+		{ID: "fair-u2-new", Scope: MemoryScopeUser, UserID: "u2", Content: "new owner", CreatedAt: "2030-01-01T00:00:00Z"},
+	} {
+		if _, _, err := store.Remember(ctx, record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	targets, err := store.ListPendingEmbeddings(ctx, "fair-model", 2, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, target := range targets {
+		seen[target.ID] = true
+	}
+	if len(targets) != 2 || !seen["fair-u1-old"] || !seen["fair-u2-new"] {
+		t.Fatalf("owner-fair targets=%+v", targets)
+	}
+}
+
 func TestChineseLexicalRecallAndDegradedTrace(t *testing.T) {
 	store := NewStore(openWorldTestDB(t).DB)
 	ctx := context.Background()

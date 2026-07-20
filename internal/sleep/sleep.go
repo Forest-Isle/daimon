@@ -12,7 +12,10 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 )
+
+const defaultSleepJobTimeout = 90 * time.Second
 
 // Summarizer turns a system prompt + content into synthesized text (an LLM).
 // It matches the shape used elsewhere (memory.Completer) so the gateway's
@@ -92,7 +95,16 @@ func (r *Runner) Run(ctx context.Context) Report {
 			rep.Results = append(rep.Results, JobResult{Name: "cycle", Err: err})
 			break
 		}
-		summary, err := runJob(ctx, j)
+		timeout := defaultSleepJobTimeout
+		if configured, ok := j.(interface{ Timeout() time.Duration }); ok && configured.Timeout() > 0 {
+			timeout = configured.Timeout()
+		}
+		jobCtx, cancel := context.WithTimeout(ctx, timeout)
+		summary, err := runJob(jobCtx, j)
+		if err == nil && jobCtx.Err() != nil {
+			err = jobCtx.Err()
+		}
+		cancel()
 		if err != nil {
 			slog.Warn("sleep: job failed", "job", j.Name(), "err", err)
 		}

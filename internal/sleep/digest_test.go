@@ -194,3 +194,30 @@ func TestDigestJobNeverCombinesOwnerPartitions(t *testing.T) {
 		t.Fatalf("digest owners=%v records=%+v", digestOwners, records)
 	}
 }
+
+func TestDigestJobKeepsCommitmentsInTheirExactOwnerPartition(t *testing.T) {
+	ws := openWorldStore(t)
+	ctx := context.Background()
+	for _, commitment := range []world.Commitment{
+		{ID: "commitment-u1", Kind: "project", Title: "ALPHA_COMMITMENT",
+			Scope: world.MemoryScopeUser, UserID: "u1"},
+		{ID: "commitment-u2", Kind: "project", Title: "BETA_COMMITMENT",
+			Scope: world.MemoryScopeUser, UserID: "u2"},
+	} {
+		if err := ws.CreateCommitment(ctx, commitment); err != nil {
+			t.Fatal(err)
+		}
+	}
+	summarizer := &recordingDigestSummarizer{}
+	if _, err := NewDigestJob(ws, summarizer).Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(summarizer.inputs) != 2 {
+		t.Fatalf("digest calls=%d inputs=%v", len(summarizer.inputs), summarizer.inputs)
+	}
+	for _, input := range summarizer.inputs {
+		if strings.Contains(input, "ALPHA_COMMITMENT") && strings.Contains(input, "BETA_COMMITMENT") {
+			t.Fatalf("commitment owners combined in one prompt: %s", input)
+		}
+	}
+}
