@@ -203,3 +203,22 @@ func TestMemoryFileStoreRejectsPathsAndSymlinks(t *testing.T) {
 		t.Fatalf("symlink Put err = %v", err)
 	}
 }
+
+func TestMemoryFileStoreRejectsSymlinkedParentDirectory(t *testing.T) {
+	root := t.TempDir()
+	store, err := NewMemoryFileStore(filepath.Join(root, "memory"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(root, "outside")
+	if err := os.MkdirAll(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(store.Root(), "global")); err != nil {
+		t.Fatal(err)
+	}
+	record := MemoryRecord{ID: "parent-link", Kind: MemorySemantic, Scope: MemoryScopeGlobal, Content: "must stay inside"}
+	if _, err := store.Put(context.Background(), record, MemoryFileAbsentHash); !errors.Is(err, ErrUnsafeMemoryPath) {
+		t.Fatalf("symlinked parent Put err = %v", err)
+	}
+}

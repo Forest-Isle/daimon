@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -75,6 +76,7 @@ type Store struct {
 	vectorIndex         VectorIndex
 	secretCodec         atomic.Pointer[SecretCodec]
 	secretConfigureLock sync.Mutex
+	memoryFiles         *MemoryFileStore
 }
 
 func NewStore(db *sql.DB) *Store {
@@ -141,6 +143,11 @@ func (s *Store) Apply(ctx context.Context, episodeID string, muts []Mutation) er
 		return fmt.Errorf("commit world transaction: %w", err)
 	}
 	committed = true
+	if s.memoryFiles != nil {
+		if _, err := s.ApplyMemoryFileOutbox(ctx, episodeID); err != nil {
+			slog.Error("world: apply memory file outbox failed", "episode", episodeID, "err", err)
+		}
+	}
 	return nil
 }
 
@@ -209,6 +216,13 @@ func (s *Store) ApplyOutcome(ctx context.Context, episodeID string, muts []Mutat
 		return err
 	}
 	if !claimed {
+		_ = tx.Rollback()
+		committed = true
+		if s.memoryFiles != nil {
+			if _, err := s.ApplyMemoryFileOutbox(ctx, episodeID); err != nil {
+				slog.Error("world: apply memory file outbox failed", "episode", episodeID, "err", err)
+			}
+		}
 		return nil // outcome already applied by the original run; do not re-apply mutations
 	}
 	scope, userID, sessionID := normalizedOutcomeOwner(meta)
@@ -227,6 +241,11 @@ func (s *Store) ApplyOutcome(ctx context.Context, episodeID string, muts []Mutat
 		return fmt.Errorf("commit world transaction: %w", err)
 	}
 	committed = true
+	if s.memoryFiles != nil {
+		if _, err := s.ApplyMemoryFileOutbox(ctx, episodeID); err != nil {
+			slog.Error("world: apply memory file outbox failed", "episode", episodeID, "err", err)
+		}
+	}
 	return nil
 }
 

@@ -1,20 +1,38 @@
 package config
 
+import "time"
+
 type StoreConfig struct {
 	Path string `yaml:"path"`
 }
 
+type MemoryStorageType string
+
+const (
+	MemoryStorageFile   MemoryStorageType = "file"
+	MemoryStorageSQLite MemoryStorageType = "sqlite"
+)
+
 type MemoryConfig struct {
-	Enabled bool `yaml:"enabled"`
-	// StorageDir is migration-only: World imports legacy Markdown from this
-	// directory but never reads or writes it during normal recall.
-	StorageDir         string               `yaml:"storage_dir"`
+	Enabled          bool              `yaml:"enabled"`
+	StorageType      MemoryStorageType `yaml:"storage_type"`
+	StorageDir       string            `yaml:"storage_dir"`
+	LegacyStorageDir string            `yaml:"legacy_storage_dir"`
+	FileStorage      FileStorageConfig `yaml:"file_storage"`
+
 	EmbeddingModel     string               `yaml:"embedding_model"`
 	EmbeddingBaseURL   string               `yaml:"embedding_base_url"`
 	OpenAIAPIKey       string               `yaml:"openai_api_key"`
 	LocalEmbedding     LocalEmbeddingConfig `yaml:"local_embedding"`
 	SemanticRetrieval  bool                 `yaml:"semantic_retrieval"`
 	ContextTokenBudget int                  `yaml:"context_token_budget"`
+}
+
+// FileStorageConfig controls delivery of the canonical Markdown memory store.
+// A zero interval disables the periodic worker; committed episode writes still
+// flush synchronously and startup always drains pending work.
+type FileStorageConfig struct {
+	FlushInterval time.Duration `yaml:"flush_interval"`
 }
 
 // LocalEmbeddingConfig configures a local OpenAI-compatible embedding engine

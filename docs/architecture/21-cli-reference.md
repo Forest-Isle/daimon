@@ -103,6 +103,9 @@ daimon costs [...]   # 成本/ROI 月报：by-class $ + value_created + 节流�
 ### memory：治理运维
 ```bash
 daimon memory migrate-legacy [-c <config>] [--source <dir>]
+daimon memory migrate-sqlite [-c <config>] [--dev]
+daimon memory rebuild-index [-c <config>] [--dev]
+daimon memory verify [-c <config>] [--dev]
 daimon memory bench
 daimon memory eval [--details]
 daimon memory trace <trace-id> [-c <config>] [--dev] [--user U] [--session S]
@@ -122,11 +125,14 @@ daimon proposals list
 daimon correct <session-id>      # 标记 session 已纠正 → 入回归 must-pass 集
 ```
 
-- `migrate-legacy`：幂等导入旧 Markdown 到 World `memories`；默认源为 `memory.storage_dir`，未配时用 `~/.daimon/memory`。损坏文件逐个报错，源文件保留。
+- `migrate-legacy`：从显式 `--source` 或 `memory.legacy_storage_dir` 幂等导入旧 Markdown；源目录不得与 canonical `memory.storage_dir` 重叠。损坏文件逐个报错，源文件保留。
+- `migrate-sqlite`：在 `storage_type=file` 下将既有 SQLite 记忆完整导出到 canonical 文件，并校验文件、projection 与未决 outbox。
+- `rebuild-index`：丢弃并从 canonical 文件重建 `memory_file_projection` 与 `memories_fts`；治理与审计表不变。
+- `verify`：校验文件路径/格式/hash、projection checkpoint 与未决 outbox，发现缺失、不一致或冲突时返回非零。
 - `bench`：在临时 SQLite 中运行 lexical 与 semantic paraphrase 召回基准，输出 Recall/Precision/F1/MRR/Tokens-per-query/Store size，不修改用户数据。
 - `eval`：在隔离临时 SQLite 中运行 canonical、robustness、中英文 semantic 与 prompt safety corpus，输出 Recall/Precision/F1/MRR/nDCG、p50/p95、stale injection、owner/secret leak 与 prompt boundary；任一门禁失败返回非零。`--details` 增加逐 query hit ID 证据；不读取用户 DB、不调用远程 LLM。
 - `trace`：按 exact owner 读取一条未过期 Trace，只显示 query hash/byte count、source count/latency、aggregate ID、rank/drop reason 和 score breakdown。无 `--user/--session` 表示精确 global owner，不是 maintenance all-owner 视图。
-- `status`：读取 canonical storage count、hot/warm 与 sensitivity 分布、DB bytes、Trace total/active/expired/items/feedback、active vector generation、maintenance cursor/lease/backoff。只读。
+- `status`：读取 canonical 文件/root/bytes、projection 与 outbox 状态，以及 hot/warm、sensitivity、DB、Trace、vector generation、maintenance cursor/lease/backoff。只读。
 - `vector-rebuild`：从 canonical memory/journal embedding 构建 exact generation 并原子激活；没有 active generation 时必须显式给 model/dimension。它不会调用 embedding provider 补向量。
 - `gc`：默认 dry-run；只有 `--apply` 执行 TTL/quota forget、grace purge 与 candidate expiry。每项 mutation 仍做 revision CAS。
 - `candidates`/`accept-candidate`/`reject-candidate`：处理 policy 产生的 pending candidate。无 owner flags 的本地 CLI 使用显式 maintenance/admin view；生产按用户处理时应给 `--user`，secret 还必须给 `--include-secret`。

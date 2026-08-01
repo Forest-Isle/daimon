@@ -4,7 +4,7 @@
 
 Agent 的身份、价值观、技能、信任、世界模型和审计历史都保存在本地磁盘；LLM 只是可替换的认知 Provider，而不是身份本身。因此更换模型、做回归评测时，不需要丢弃 Agent 的连续性。
 
-> **Alpha（`0.1.0`）**：面向单用户、本地优先场景。自治 Heart、Sleep 和 SelfOps 路径默认关闭；运行中断后，目前还不能从 Episode 的精确中间位置持久化续跑。
+> **Alpha（`0.2.0`）**：面向单用户、本地优先场景。自治 Heart、Sleep 和 SelfOps 路径默认关闭；运行中断后，目前还不能从 Episode 的精确中间位置持久化续跑。
 
 > 模块：`github.com/Forest-Isle/daimon` · Go 1.25.11 · 主二进制：`cmd/daimon`
 
@@ -15,11 +15,11 @@ Agent 的身份、价值观、技能、信任、世界模型和审计历史都�
 - **事件驱动自治** — 消息、定时器、文件、邮件和日历事件进入持久化 heart，再由 attention 路由。
 - **认知必须交账** — 每个有界 episode 都以结构化 Outcome 收尾，并写入 world journal。
 - **行动受控** — 工具副作用统一经过价值检查、信任等级、可逆性分类、hold 窗口、undo、验证和审计。
-- **本地持久状态** — SQLite 与 `~/.daimon` 保存身份、承诺、记忆、技能、行动回执和运行历史。
+- **本地持久状态** — `~/.daimon` 下的 canonical Markdown 记忆文件与 SQLite 运维状态共同保存身份、承诺、技能、行动回执和运行历史。
 - **长期记忆写入治理** — 确定性写策略把已验证事实与模型推断分开；证据、待确认候选、typed proposal、冲突关系、revision CAS 与变更事件都在同一 World 事务内可审计。
 - **可度量混合召回** — intent planner 对 owner 过滤后的 lexical/semantic 候选做 RRF、确定性特征重排、有界 Feedback 权重、结构化当前轮 claim 抑制、MMR 式多样化、source/kind 配额和 token packing，并持久化隐私安全的逐结果分数轨迹。
 - **策略化隐私存储** — 精确 owner 分区与 `public`/`private`/`secret` 策略统一约束 prompt、embedding、replay、训练和导出；secret 正文使用 AES-256-GCM envelope，绝不进入 FTS/向量索引。
-- **Episode 记忆原子化** — episode 内产生的 memory、commitment、journal、proposal 与 identity 写入和 Outcome 一起提交；identity 文件通过可幂等重试、可检测冲突的 outbox 落盘。
+- **Episode 记忆原子化** — memory 文件 intent、commitment、journal、proposal、identity 写入与 Outcome 在同一 SQLite 事务提交；CAS outbox 幂等落盘且不会覆盖人工修改。
 - **有界生命周期与维护** — TTL/配额/grace-period GC、批量遗忘、永久删除审计、候选与 30 天 Recall Trace 过期、持久化 cursor/lease/backoff 与原子向量 generation 切换，让长期运行状态可运维。
 - **离线持续改进** — sleep 作业整固状态、蒸馏重复工作流、生成提案并维护运行时。
 - **模型回归门控** — replay 与确定性 canary 套件在模型晋升前比较行为变化。
@@ -36,7 +36,7 @@ flowchart LR
     Agent --> Episode
     Episode --> Mind[mind.Provider]
     Episode --> Tools[受 action 治理的工具]
-    Episode --> World[(world + SQLite)]
+    Episode --> World[(world + SQLite + memory files)]
     World --> Sleep[sleep · proposals · replay · economy · selfops]
 ```
 
@@ -119,7 +119,10 @@ daimon holds list                           # 查看延迟执行的行动
 daimon undo list                            # 查看可撤销行动回执
 daimon world history identity.md            # 查看自我修改历史
 daimon soul export                          # 导出可迁移的身份状态
-daimon memory migrate-legacy                # 幂等导入旧版 Markdown 记忆
+daimon memory migrate-sqlite                # 将现有 SQLite 记忆导出为 canonical 文件
+daimon memory migrate-legacy --source <dir> # 显式导入旧版 Markdown 记忆
+daimon memory rebuild-index                 # 从文件重建 SQLite 检索 projection
+daimon memory verify                        # 校验文件、projection 与 outbox 投递
 daimon memory bench                         # 运行召回基准
 daimon memory eval --details                # 离线运行质量/隐私门禁并输出逐 query 证据
 daimon memory trace <id> --user <id>        # 查看 exact-owner、无正文的排序 Trace
@@ -142,7 +145,9 @@ daimon mcp serve --user-id <id>              # 暴露 owner-scoped MCP 记忆工
 
 secret 记忆默认使用 `~/.daimon/world/memory.key`，也可通过 `DAIMON_MEMORY_SECRET_KEY` 注入 32-byte hex key。轮换期间必须保留旧 key，执行 `daimon soul export` 前应停止 runtime；若使用环境 key，还要单独保管它。`private` 表示仅 owner 可见且不可用于训练，本地 replay 文件仍可能保存其事件，并不等价于“只能由本地模型处理”；`secret` 还会被排除在 prompt injection、FTS、embedding、remote LLM 与普通 replay/DPO payload 之外，只保留脱敏运维元数据。
 
-World SQLite 中的 `memories` 聚合是唯一运行时长期记忆后端。`memory.storage_dir` 只用于迁移：启动时或执行 `daimon memory migrate-legacy` 会幂等导入旧 Markdown，逐文件报告失败，并保留原文件作为恢复副本。
+长期记忆默认使用 `memory.storage_type: file`：`memory.storage_dir` 下按 owner 分区的 Markdown 文件是 canonical truth，SQLite `memories`、FTS 与向量只是可重建的检索/兼容 projection。secret 记录使用加密 `.enc` envelope，明文不会进入文件或事务 outbox。Episode 写入在同一 SQLite 事务中追加不可变 CAS intent，由启动、Episode 收尾和周期 worker 通过原子 rename 与冲突检测落盘；召回前会刷新人工文件修改，人工删除则退役对应 projection。
+
+`memory.storage_type: sqlite` 仅保留用于回滚兼容。已有安装切换到 file 模式前，先执行 `daimon memory migrate-sqlite`，再执行 `daimon memory verify`；需要恢复检索层时使用 `daimon memory rebuild-index`。旧版导入与 canonical 目录严格分离：配置 `memory.legacy_storage_dir` 或传入 `daimon memory migrate-legacy --source <dir>`，不能指向 `storage_dir`。
 
 用户状态位于 `~/.daimon`，包括身份与价值文档、attention 规则、技能、Agent 定义、MCP 配置、feature 状态和 SQLite 数据库。密钥应通过 `${VAR}` 引用注入，不应直接提交到 YAML。详见 [数据层说明](docs/architecture/19-data-layer.md)与[安全模型](SECURITY.md)。
 

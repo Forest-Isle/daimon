@@ -10,6 +10,9 @@ import (
 )
 
 func (s *Store) searchMemories(ctx context.Context, text string, q Query, limit int) ([]rankedHit, error) {
+	if err := s.RefreshMemoryFileProjection(ctx); err != nil {
+		return nil, err
+	}
 	memoryKinds := queryMemoryKinds(q.Kinds)
 	if len(q.Kinds) > 0 && len(memoryKinds) == 0 {
 		return nil, nil

@@ -22,6 +22,7 @@ var knownProviders = map[string]bool{
 // Built from Config struct yaml tags at init time.
 var knownTopLevelKeys = buildKnownKeys()
 var knownMemoryKeys = buildYAMLKeys(reflect.TypeOf(MemoryConfig{}))
+var knownFileStorageKeys = buildYAMLKeys(reflect.TypeOf(FileStorageConfig{}))
 
 func buildKnownKeys() map[string]bool {
 	return buildYAMLKeys(reflect.TypeOf(Config{}))
@@ -70,6 +71,13 @@ func CheckUnknownKeys(rawYAML []byte) {
 					"hint", "legacy file/Cortex runtime options were removed in Memory Governance V3")
 			}
 		}
+		if fileStorage, ok := memory["file_storage"].(map[string]any); ok {
+			for key := range fileStorage {
+				if !knownFileStorageKeys[key] {
+					slog.Warn("config: unknown memory.file_storage key — has no effect", "key", key)
+				}
+			}
+		}
 	}
 }
 
@@ -108,6 +116,32 @@ func validate(cfg *Config) error {
 	if cfg.Store.Path == "" {
 		cfg.Store.Path = filepath.Join(appdir.BaseDir(), "data", appdir.DBName)
 	}
+	cfg.Memory.StorageType = MemoryStorageType(strings.ToLower(strings.TrimSpace(string(cfg.Memory.StorageType))))
+	if cfg.Memory.StorageType == "" {
+		cfg.Memory.StorageType = MemoryStorageFile
+	}
+	if cfg.Memory.StorageType != MemoryStorageFile && cfg.Memory.StorageType != MemoryStorageSQLite {
+		return fmt.Errorf("memory.storage_type must be one of: file, sqlite (got %q)", cfg.Memory.StorageType)
+	}
+	if strings.TrimSpace(cfg.Memory.StorageDir) == "" {
+		cfg.Memory.StorageDir = filepath.Join(appdir.BaseDir(), "memory")
+	}
+	if cfg.Memory.FileStorage.FlushInterval < 0 {
+		return fmt.Errorf("memory.file_storage.flush_interval must be >= 0")
+	}
+	if legacyDir := strings.TrimSpace(cfg.Memory.LegacyStorageDir); legacyDir != "" &&
+		configPathsOverlap(cfg.Memory.StorageDir, legacyDir) {
+		return fmt.Errorf("memory.legacy_storage_dir must not overlap memory.storage_dir")
+	}
+	if configPathContains(cfg.Memory.StorageDir, cfg.Store.Path) {
+		return fmt.Errorf("store.path must not be inside memory.storage_dir")
+	}
+	// Runtime consumers must never interpret a literal "~" relative to their
+	// current working directory. Normalize memory roots once at config load.
+	cfg.Memory.StorageDir = resolveConfigPath(cfg.Memory.StorageDir)
+	if strings.TrimSpace(cfg.Memory.LegacyStorageDir) != "" {
+		cfg.Memory.LegacyStorageDir = resolveConfigPath(cfg.Memory.LegacyStorageDir)
+	}
 	if cfg.Memory.ContextTokenBudget < 0 {
 		return fmt.Errorf("memory.context_token_budget must be >= 0")
 	}
@@ -137,4 +171,28 @@ func validate(cfg *Config) error {
 	}
 
 	return nil
+}
+
+func resolveConfigPath(path string) string {
+	path = strings.TrimSpace(path)
+	if strings.HasPrefix(path, "~/") {
+		path = filepath.Join(filepath.Dir(appdir.BaseDir()), path[2:])
+	}
+	absolute, err := filepath.Abs(path)
+	if err == nil {
+		path = absolute
+	}
+	return filepath.Clean(path)
+}
+
+func configPathContains(parent, child string) bool {
+	if strings.TrimSpace(parent) == "" || strings.TrimSpace(child) == "" {
+		return false
+	}
+	relative, err := filepath.Rel(resolveConfigPath(parent), resolveConfigPath(child))
+	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
+}
+
+func configPathsOverlap(left, right string) bool {
+	return configPathContains(left, right) || configPathContains(right, left)
 }

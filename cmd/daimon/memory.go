@@ -23,6 +23,9 @@ func newMemoryCmd() *cobra.Command {
 	}
 	cmd.AddCommand(
 		newMemoryMigrateLegacyCmd(),
+		newMemoryMigrateSQLiteCmd(),
+		newMemoryRebuildIndexCmd(),
+		newMemoryVerifyCmd(),
 		newMemoryBenchCmd(),
 		newMemoryEvalCmd(),
 		newMemoryStatusCmd(),
@@ -64,10 +67,10 @@ func newMemoryMigrateLegacyCmd() *cobra.Command {
 
 			memoryDir := strings.TrimSpace(sourceDir)
 			if memoryDir == "" {
-				memoryDir = strings.TrimSpace(cfg.Memory.StorageDir)
+				memoryDir = strings.TrimSpace(cfg.Memory.LegacyStorageDir)
 			}
 			if memoryDir == "" {
-				memoryDir = filepath.Join(appdir.BaseDir(), "memory")
+				return fmt.Errorf("legacy memory source is required: set memory.legacy_storage_dir or pass --source")
 			} else if strings.HasPrefix(memoryDir, "~/") {
 				memoryDir = filepath.Join(filepath.Dir(appdir.BaseDir()), memoryDir[2:])
 			}
@@ -75,6 +78,9 @@ func newMemoryMigrateLegacyCmd() *cobra.Command {
 			worldStore := world.NewStore(db.DB)
 			if err := configureWorldSecrets(ctx, worldStore); err != nil {
 				return err
+			}
+			if err := worldStore.ConfigureMemoryFileStorage(ctx, cfg.Memory.StorageDir, string(cfg.Memory.StorageType)); err != nil {
+				return fmt.Errorf("configure memory storage: %w", err)
 			}
 			report, err := worldStore.ImportLegacyDirectory(ctx, memoryDir)
 			if err != nil {
@@ -87,6 +93,9 @@ func newMemoryMigrateLegacyCmd() *cobra.Command {
 				report.Imported, report.Skipped, len(report.Failed), memoryDir)
 			if len(report.Failed) > 0 {
 				return fmt.Errorf("%d legacy memory file(s) could not be imported", len(report.Failed))
+			}
+			if _, err := worldStore.ApplyMemoryFileOutbox(ctx, ""); err != nil {
+				return fmt.Errorf("project imported memories to files: %w", err)
 			}
 			return nil
 		},
@@ -151,6 +160,15 @@ func writeMemoryStatus(ctx context.Context, cmd *cobra.Command, worldStore *worl
 	if err := w.Flush(); err != nil {
 		return fmt.Errorf("flush storage status: %w", err)
 	}
+	fileStatus, err := worldStore.GetMemoryFileStatus(ctx)
+	if err != nil {
+		return fmt.Errorf("read file memory status: %w", err)
+	}
+	fmt.Fprintln(out, "\nFile memory")
+	fmt.Fprintf(out, "backend=%s root=%s files=%d bytes=%d projections=%d outbox_pending=%d processing=%d failed=%d conflicts=%d applied=%d\n",
+		fileStatus.StorageType, emptyDash(fileStatus.Root), fileStatus.Files, fileStatus.Bytes,
+		fileStatus.Projections, fileStatus.Pending, fileStatus.Processing, fileStatus.Failed,
+		fileStatus.Conflicts, fileStatus.Applied)
 
 	fmt.Fprintln(out, "\nVector index")
 	if vectorHealth.ActiveGeneration == nil {
@@ -455,10 +473,6 @@ func openMemoryReviewStore(ctx context.Context, flags memoryReviewFlags) (*store
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if err := configureWorldSecrets(world.WithMaintenanceAccess(ctx), worldStore); err != nil {
-		_ = db.Close()
-		return nil, nil, nil, err
-	}
 	if flags.includeSecret && strings.TrimSpace(flags.userID) == "" {
 		_ = db.Close()
 		return nil, nil, nil, fmt.Errorf("--include-secret requires --user")
@@ -494,7 +508,17 @@ func openMemoryCommandStore(configPath string, devMode bool) (*config.Config, *s
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("open database: %w", err)
 	}
-	return cfg, db, world.NewStore(db.DB), nil
+	worldStore := world.NewStore(db.DB)
+	ctx := world.WithMaintenanceAccess(context.Background())
+	if err := configureWorldSecrets(ctx, worldStore); err != nil {
+		_ = db.Close()
+		return nil, nil, nil, err
+	}
+	if err := worldStore.ConfigureMemoryFileStorage(ctx, cfg.Memory.StorageDir, string(cfg.Memory.StorageType)); err != nil {
+		_ = db.Close()
+		return nil, nil, nil, fmt.Errorf("configure memory storage: %w", err)
+	}
+	return cfg, db, worldStore, nil
 }
 
 func displayMaintenancePartition(value string) string {

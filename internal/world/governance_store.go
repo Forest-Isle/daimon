@@ -140,7 +140,7 @@ func appendWorldChange(ctx context.Context, exec sqlExecer, change WorldChange) 
 	if change.Revision <= 0 {
 		change.Revision = 1
 	}
-	_, err = exec.ExecContext(ctx, `
+	result, err := exec.ExecContext(ctx, `
 		INSERT INTO world_changes
 			(aggregate_kind, aggregate_id, scope, user_id, session_id, change_kind, revision, source_episode)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -148,6 +148,16 @@ func appendWorldChange(ctx context.Context, exec sqlExecer, change WorldChange) 
 		change.ChangeKind, change.Revision, strings.TrimSpace(change.SourceEpisode))
 	if err != nil {
 		return fmt.Errorf("append world change: %w", err)
+	}
+	seq, err := result.LastInsertId()
+	if err != nil {
+		return fmt.Errorf("read world change sequence: %w", err)
+	}
+	if change.AggregateKind == "memory" {
+		change.Seq = seq
+		if err := enqueueMemoryFileChange(ctx, exec, change); err != nil {
+			return err
+		}
 	}
 	return nil
 }

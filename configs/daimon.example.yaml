@@ -147,12 +147,15 @@ telemetry:
 
 memory:
   # enabled: true                      # 默认开启，无需显式设置
-  # 仅用于一次性导入旧版 Markdown；运行时唯一真相源是 World SQLite。
+  storage_type: file                   # file（默认）| sqlite（兼容模式）
+  storage_dir: ~/.daimon/memory        # file 模式的 canonical Markdown 根目录
+  # legacy_storage_dir: ~/.daimon/memory-v1  # 可选：旧版 Markdown 迁移来源，必须与 storage_dir 不同
+  file_storage:
+    flush_interval: 5s                # outbox 周期重试间隔；0 关闭周期 worker（启动/Episode 仍同步刷盘）
   # secret 正文默认用 ~/.daimon/world/memory.key 做 AES-256-GCM envelope；也可设置
   # DAIMON_MEMORY_SECRET_KEY=<64 hex chars>。轮换 provider 必须同时能读取旧、新 key。
   # private=owner-only（仍可交给已配置的 embedding/summarizer/provider）；
   # secret 才是禁止 FTS/embedding/remote LLM/replay/DPO 的 local-only 边界。
-  storage_dir: ~/.daimon/memory  # migration-only source for legacy Markdown; runtime truth is SQLite World
   embedding_model: text-embedding-3-small  # 或 text-embedding-3-large（3072维，更高精度）
   # embedding_base_url: https://api.openai.com/v1/embeddings
   openai_api_key: ${OPENAI_API_KEY}

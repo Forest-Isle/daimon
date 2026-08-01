@@ -4,8 +4,13 @@ All notable changes to Daimon are tracked here.
 
 ## Unreleased
 
+## [0.2.0] - 2026-08-01
+
 ### Added
 
+- Added file-canonical long-term memory with owner-partitioned Markdown, encrypted secret envelopes, generated manifests, manual-edit refresh, and rebuildable SQLite search projections.
+- Added transactional memory-file CAS outbox delivery with atomic replacement, crash replay, bounded retry, stale-lease recovery, external-edit conflict detection, and safe path/symlink enforcement.
+- Added `daimon memory migrate-sqlite`, `rebuild-index`, and `verify`; memory status now reports file, projection, and delivery health.
 - Added Memory Quality V4 with privacy-safe 30-day recall trace persistence, exact-owner/expiry/item membership validation for feedback, and deterministic bounded feedback weights recorded in score breakdowns.
 - Added nDCG, per-query evidence, p50/p95 latency, stale-injection rate, owner-leak count, and secret-leak count to the deterministic retrieval evaluation corpus, including English/Chinese paraphrase, affirmative correction, owner isolation, and prompt-injection-as-data fixtures.
 - Added `daimon memory eval [--details]` for self-contained quality/privacy gates and `daimon memory trace <id>` for content-free ranking inspection; memory status now reports trace storage and expiry backlog.
@@ -24,6 +29,8 @@ All notable changes to Daimon are tracked here.
 
 ### Changed
 
+- Long-term memory now defaults to `memory.storage_type: file`; SQLite remains canonical for Outcomes, sessions, commitments, governance, audit, tasks, and the file outbox, while `memories` is a rebuildable compatibility/search projection.
+- Legacy Markdown import now requires `memory.legacy_storage_dir` or `--source`, preventing the canonical file root from being imported into itself.
 - Current-turn filtering now extracts conservative Chinese/English residence, preference, and tool-usage claims so affirmative replacements suppress conflicting old memory while historical/contextual claims coexist; the prior lexical negation rule remains the fallback.
 - Exact-owner online recall now persists normal, zero-result, recent-journal, and degraded traces best-effort; persistence failure is diagnostic only, and Sleep incrementally removes expired trace/feedback detail even when no `world_changes` exist.
 - Migration 052 drops unverifiable pre-trace feedback detail and resets its derived ranking labels while preserving canonical memory and access counters.
@@ -33,11 +40,11 @@ All notable changes to Daimon are tracked here.
 - Sleep embedding, vector sync, digest, rollup, reconcile, and lifecycle paths now consume bounded `world_changes` batches and avoid expensive provider calls when no relevant change or backlog exists.
 - Derived digest sensitivity now inherits the strictest input, and stable system memories can no longer move owner partitions or lower sensitivity during updates.
 - Episode recall now uses the actual trigger as its primary query, with autonomous goals as supplemental context; chat goals remain stable system instructions rather than user-controlled prompt text.
-- World is now the only runtime long-term-memory backend. Retrieval performs one RRF pass across memory/journal/commitment lexical and semantic channels; rolled source rows remain reachable as a low-weight archive.
+- World remains the single runtime memory interface; file-canonical memory and SQLite-backed journal/commitment projections feed one RRF pass across lexical and semantic channels, with rolled source rows retained as a low-weight archive.
 - The `memory` tool stages save/forget operations with the Outcome transaction and projects staged writes into search/list for read-your-writes behavior.
 - Sleep digest, reconcile, rollup, and embedding maintenance now operate on canonical records and preserve exact owner partitions.
 - `daimon memory reindex` was replaced by `daimon memory migrate-legacy`; MCP memory search now reads canonical World state under a server-configured owner.
-- Memory configuration now contains only runtime enablement, migration input, embedding provider, semantic retrieval, and context-budget settings.
+- Memory configuration now exposes the file/SQLite storage switch, canonical and legacy roots, file-outbox flush interval, embedding provider, semantic retrieval, and context-budget settings.
 - Composite memory search/list calls are classified as read-only regardless of hold configuration; MCP memory search is trimmed, owner-scoped, and limited to canonical memory kinds.
 
 ### Fixed

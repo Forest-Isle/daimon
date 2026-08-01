@@ -1,10 +1,11 @@
-# 19 · 数据层 — SQLite、迁移、磁盘布局
+# 19 · 数据层 — File-as-store、SQLite、迁移与磁盘布局
 
 > 包路径 `internal/store` · 迁移 `internal/store/migrations/*.sql` · 蓝图 §5
 
 ## 存储原则
 
-- 单一 SQLite truth：默认 `~/.daimon/data/daimon.db`。
+- 分层 canonical truth：长期记忆正文默认以 `~/.daimon/memory` 下的 Markdown/`.enc` 文件为准；SQLite 负责 Outcome、session、commitment、治理、审计、task 与事务 outbox。
+- SQLite `memories`、FTS、vector 与 `memory_file_projection` 是可从 canonical 文件重建的检索/兼容 projection；`memory.storage_type=sqlite` 仅作回滚兼容。
 - WAL + `MaxOpenConns(1)`：单进程顺序写，读写事务仍用 revision/CAS 防陈旧快照。
 - `//go:embed migrations/*.sql`：开库时按文件名字母序执行。
 - 每个 migration 的 SQL 与 `_migrations` marker 同一 transaction；失败不留下部分 schema，也不会误记已应用。
@@ -13,7 +14,7 @@
 - 新创建数据目录 0700；DB、WAL、SHM 0600。不会擅自 chmod 已存在的共享 parent（例如 `/tmp`）。
 - Canonical 与 derived 分离：FTS/vector/cursor/access stats 可重建，不能成为事实源。
 
-## 迁移时间线（46 个文件，编号至 052）
+## 迁移时间线（47 个文件，编号至 053）
 
 编号跳号来自历史 squash/drop。早期三个 DROP 迁移记录了旧 IronClaw 子系统的绞杀：
 
@@ -41,6 +42,7 @@
 | 050 | typed review proposal backfill、candidate expiry、source uniqueness |
 | 051 | exact owner repair + DB triggers；清空可重建 vector/maintenance state |
 | 052 | privacy-safe recall trace/item、owner/expiry index/trigger；丢弃无法验证的旧 feedback label |
+| 053 | file storage state、不可变 memory file outbox、projection checkpoint 与 owner/payload trigger |
 
 ## 核心表
 
@@ -54,7 +56,7 @@
 | `regression_corrections` | 用户纠正形成的 must-pass 集 |
 | `sidechain_entries` | 子代理 sidechain |
 
-### World canonical truth
+### World operational truth 与 memory projection
 
 ```text
 commitments
@@ -75,7 +77,24 @@ memories
   encrypted_payload/key_id/nonce/version/blind_index
 ```
 
-`memories` 是可变长期知识；`journal` 是 append-only 事件/审计；`commitments` 是有状态事项。owner/sensitivity 在三者间一致，不能再把 commitment 当作无 owner 全局数据。
+file 模式下 `memories` 是 canonical 文件的可变检索/兼容 projection；`journal` 是 append-only 事件/审计；`commitments` 是有状态事项。owner/sensitivity 在三者间一致，不能再把 commitment 当作无 owner 全局数据。
+
+### Canonical memory files 与投递
+
+| 对象 | 职责 |
+|---|---|
+| `memory_storage_state` | 记录进程级 `file|sqlite` 模式与规范化 root |
+| `memory_file_outbox` | 与 `world_changes` 同事务写入的不可变 put/delete CAS intent；仅 lease/retry/result 可变 |
+| `memory_file_projection` | 最近已知落盘 hash/revision/path checkpoint；可重建 |
+| `users/<owner-hash>/topics/*.md` | user public/private canonical memory |
+| `sessions/<owner-hash>/topics/*.md` | session public/private canonical memory |
+| `global/topics/*.md` | global public/private canonical memory |
+| `*.enc` | secret envelope；不含 title/content 明文 |
+| `MEMORY.md` | owner manifest；生成物，不是 truth |
+
+写入先在 Outcome transaction 内追加 `world_changes` 与 outbox intent，再用完整文件 hash 做 CAS，通过同目录临时文件、file fsync、atomic rename、directory fsync 落盘。进程 crash 后可幂等续投；外部编辑导致 hash 不符时进入 terminal conflict，绝不覆盖人工内容。public/private 升级为 secret 时同一 intent 还会 CAS 删除旧 `.md` 路径。
+
+召回、list/get 前会扫描 canonical 文件：人工编辑更新 SQLite projection 并清除过期 vector，人工删除将对应 memory 标记为 forgotten。扫描拒绝 traversal、非 regular file、final/parent symlink；owner 与 sensitivity 不能通过文件编辑降级或跨分区移动。
 
 ### Memory governance
 
@@ -194,7 +213,12 @@ Bulk forget 是 soft transition，不立即物理删除。GC 默认先 active->f
 │   ├── identity/                 Git 可回滚 Markdown
 │   ├── values/                   价值条目
 │   └── memory.key                默认 32-byte AES key，0600
-├── memory/                       legacy Markdown，只读导入源
+├── memory/                       canonical long-term memory（默认）
+│   ├── global/topics/*.md|*.enc
+│   ├── users/<owner-hash>/topics/*.md|*.enc
+│   ├── sessions/<owner-hash>/topics/*.md|*.enc
+│   └── */MEMORY.md               生成 manifest，非 canonical
+├── memory-v1/                    可选 legacy Markdown 只读导入源
 ├── attention/rules.yaml
 ├── skills/                       active
 ├── skills-staging/               inert draft
@@ -214,13 +238,16 @@ Bulk forget 是 soft transition，不立即物理删除。GC 默认先 active->f
 - Vector generation：building->active CAS，active cursor 单调 advance。
 - Maintenance：lease owner CAS；state/run row 同事务检查。
 - Legacy import：source path + content hash marker，源文件不删。
+- Memory file outbox：world-change seq 确定性 id、完整文件 expected/content hash、immutable payload、lease/backoff、crash replay。
 - Identity outbox：episode+ordinal 确定性 id + expected/content hash。
 - Event：source+dedup key unique。
 - Hold：pending->executing CAS。
 
 ## 运维与恢复
 
-- `daimon memory status` 查看 canonical count、sensitivity/tier、DB bytes、Trace total/active/expired/items/feedback、active generation、cursor/lease/backoff。
+- `daimon memory migrate-sqlite` 将旧 SQLite canonical memory 导出并验证后切换 file 模式。
+- `daimon memory rebuild-index` 从 canonical 文件重建 SQLite/FTS projection；`verify` 校验路径、hash、checkpoint 与未决投递。
+- `daimon memory status` 查看 canonical 文件/root/bytes、projection/outbox、sensitivity/tier、DB、Trace、active generation、cursor/lease/backoff。
 - `daimon memory trace <id> --user U [--session S]` 只读 exact-owner 的无正文排序证据。
 - `daimon memory eval --details` 在临时 DB 执行 deterministic quality/safety gates，不读取生产数据库。
 - `daimon memory vector-rebuild --model M --dimension D` 重建派生 index；失败不影响 truth/旧 generation。
@@ -232,7 +259,8 @@ Bulk forget 是 soft transition，不立即物理删除。GC 默认先 active->f
 
 | 设计 | 原因 |
 |---|---|
-| 单 SQLite | 本地主权、避免跨服务一致性 |
+| file-as-store memory + SQLite operations | 记忆可直接阅读、编辑、备份和版本控制，同时保留 Outcome/governance 的事务边界 |
+| transactional CAS outbox | 解决 SQLite transaction 与文件原子替换之间的 crash/冲突一致性 |
 | strict post-045 migrations | 治理 schema 不能靠错误字符串“猜已应用” |
 | code + DB 双 owner validation | 防未来 raw SQL/新调用方绕开领域校验 |
 | secret 字段 envelope | copied DB 不能直接恢复 secret 正文 |

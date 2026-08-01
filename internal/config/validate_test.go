@@ -166,13 +166,16 @@ func TestBuildKnownKeys_HasExpectedKeys(t *testing.T) {
 	}
 }
 
-func TestCheckUnknownKeysWarnsForRemovedMemoryOptions(t *testing.T) {
+func TestCheckUnknownKeysAcceptsFileStorageAndWarnsForRemovedMemoryOptions(t *testing.T) {
 	var buf bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	CheckUnknownKeys([]byte("memory:\n  storage_type: file\n  bm25_weight: 0.4\n"))
-	if !strings.Contains(buf.String(), "storage_type") || !strings.Contains(buf.String(), "bm25_weight") {
+	CheckUnknownKeys([]byte("memory:\n  storage_type: file\n  bm25_weight: 0.4\n  file_storage:\n    flush_interval: 5s\n    unknown: true\n"))
+	if strings.Contains(buf.String(), "storage_type") || strings.Contains(buf.String(), "flush_interval") {
+		t.Fatalf("valid memory key warning: %s", buf.String())
+	}
+	if !strings.Contains(buf.String(), "bm25_weight") || !strings.Contains(buf.String(), "unknown") {
 		t.Fatalf("removed memory key warnings missing: %s", buf.String())
 	}
 }
@@ -184,5 +187,47 @@ func TestValidateRejectsNegativeMemoryContextBudget(t *testing.T) {
 	cfg.Memory.ContextTokenBudget = -1
 	if err := validate(cfg); err == nil || !strings.Contains(err.Error(), "context_token_budget") {
 		t.Fatalf("validate() error = %v", err)
+	}
+}
+
+func TestValidateMemoryStorage(t *testing.T) {
+	base := func() *Config {
+		cfg := defaultConfig()
+		cfg.LLM.Provider = "claude"
+		cfg.LLM.APIKey = "test"
+		return &cfg
+	}
+	tests := []struct {
+		name   string
+		mutate func(*Config)
+		want   string
+	}{
+		{"type", func(cfg *Config) { cfg.Memory.StorageType = "postgres" }, "storage_type"},
+		{"flush", func(cfg *Config) { cfg.Memory.FileStorage.FlushInterval = -1 }, "flush_interval"},
+		{"legacy conflict", func(cfg *Config) { cfg.Memory.LegacyStorageDir = cfg.Memory.StorageDir }, "legacy_storage_dir"},
+		{"legacy nested conflict", func(cfg *Config) { cfg.Memory.LegacyStorageDir = cfg.Memory.StorageDir + "/legacy" }, "legacy_storage_dir"},
+		{"database conflict", func(cfg *Config) { cfg.Store.Path = cfg.Memory.StorageDir + "/world.db" }, "store.path"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := base()
+			test.mutate(cfg)
+			if err := validate(cfg); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("validate() error = %v, want %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestValidateDefaultsEmptyMemoryStorageType(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.LLM.Provider = "claude"
+	cfg.LLM.APIKey = "test"
+	cfg.Memory.StorageType = ""
+	if err := validate(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Memory.StorageType != MemoryStorageFile {
+		t.Fatalf("storage type = %q, want file", cfg.Memory.StorageType)
 	}
 }

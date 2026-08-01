@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,7 +18,8 @@ import (
 func TestMemoryCommandRegistersGovernanceOperations(t *testing.T) {
 	command := newMemoryCmd()
 	want := map[string]bool{
-		"bench": false, "eval": false, "migrate-legacy": false, "status": false, "trace": false,
+		"bench": false, "eval": false, "migrate-legacy": false, "migrate-sqlite": false,
+		"rebuild-index": false, "verify": false, "status": false, "trace": false,
 		"vector-rebuild": false, "gc": false, "candidates": false,
 		"accept-candidate": false, "reject-candidate": false,
 		"conflicts": false, "resolve": false,
@@ -69,11 +72,57 @@ func TestWriteMemoryStatusReportsStorageVectorAndMaintenance(t *testing.T) {
 	}
 	text := output.String()
 	for _, fragment := range []string{
-		"Memory storage", "status-model", "dimension=2", "Recall traces", "Maintenance",
+		"Memory storage", "File memory", "backend=sqlite", "status-model", "dimension=2", "Recall traces", "Maintenance",
 		"vector_index", "status-worker",
 	} {
 		if !strings.Contains(text, fragment) {
 			t.Fatalf("status output missing %q:\n%s", fragment, text)
+		}
+	}
+}
+
+func TestMemoryFileMigrationRebuildAndVerifyCommands(t *testing.T) {
+	t.Setenv("DAIMON_MEMORY_SECRET_KEY", strings.Repeat("02", 32))
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "world.db")
+	memoryDir := filepath.Join(root, "memory")
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worldStore := world.NewStore(db.DB)
+	if _, _, err := worldStore.Remember(context.Background(), world.MemoryRecord{
+		ID: "cli-file-memory", Kind: world.MemoryProfile, Scope: world.MemoryScopeUser,
+		UserID: "alice", Title: "CLI", Content: "file migration command",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(root, "config.yaml")
+	configText := fmt.Sprintf("llm:\n  provider: claude\n  api_key: test\nstore:\n  path: %q\nmemory:\n  storage_type: file\n  storage_dir: %q\n", dbPath, memoryDir)
+	if err := os.WriteFile(configPath, []byte(configText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"migrate-sqlite", "migration complete"},
+		{"rebuild-index", "index rebuilt"},
+		{"verify", "files verified"},
+	} {
+		command := newMemoryCmd()
+		var output bytes.Buffer
+		command.SetOut(&output)
+		command.SetErr(&output)
+		command.SetArgs([]string{tc.name, "--config", configPath})
+		if err := command.Execute(); err != nil {
+			t.Fatalf("%s: %v\n%s", tc.name, err, output.String())
+		}
+		if !strings.Contains(strings.ToLower(output.String()), tc.want) {
+			t.Fatalf("%s output missing %q:\n%s", tc.name, tc.want, output.String())
 		}
 	}
 }

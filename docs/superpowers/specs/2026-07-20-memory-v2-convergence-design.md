@@ -102,6 +102,6 @@ World 由四个明确聚合组成：
 
 - 非测试 Go 代码不再 import `internal/memory`。
 - `internal/memory` 目录删除，通用 embedding 已迁出。
-- World 是唯一运行时长期记忆写入和召回后端。
+- World 是唯一运行时长期记忆写入和召回接口；长期记忆正文的 canonical truth 已由后续 file-as-store 设计迁移到本地文件。
 - Legacy 文件导入幂等且有失败可见性。
 - 所有相关测试、全仓 build、vet、race 通过；文档不再描述 Cortex 或文件记忆为运行时组件。

@@ -85,6 +85,9 @@ func TestOpen_MigrationsApplied(t *testing.T) {
 		"scheduled_tasks",
 		"tool_log",
 		"world_identity_outbox",
+		"memory_storage_state",
+		"memory_file_outbox",
+		"memory_file_projection",
 		"_migrations",
 	}
 
@@ -107,6 +110,22 @@ func TestOpen_MigrationsApplied(t *testing.T) {
 	}
 	if migrationCount == 0 {
 		t.Error("expected at least 1 migration record")
+	}
+
+	var latestMigration int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM _migrations WHERE name = '053_memory_file_outbox.sql'`).Scan(&latestMigration); err != nil {
+		t.Fatalf("query latest migration: %v", err)
+	}
+	if latestMigration != 1 {
+		t.Fatalf("latest migration records = %d, want 1", latestMigration)
+	}
+
+	var storageType, rootPath string
+	if err := db.QueryRow(`SELECT storage_type,root_path FROM memory_storage_state WHERE singleton = 1`).Scan(&storageType, &rootPath); err != nil {
+		t.Fatalf("query memory storage state: %v", err)
+	}
+	if storageType != "sqlite" || rootPath != "" {
+		t.Fatalf("default memory storage state = (%q,%q), want (sqlite,empty)", storageType, rootPath)
 	}
 }
 

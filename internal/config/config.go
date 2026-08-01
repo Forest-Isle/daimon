@@ -189,7 +189,12 @@ func defaultConfig() Config {
 			},
 		},
 		Memory: MemoryConfig{
-			Enabled:            true,
+			Enabled:     true,
+			StorageType: MemoryStorageFile,
+			StorageDir:  filepath.Join(appdir.BaseDir(), "memory"),
+			FileStorage: FileStorageConfig{
+				FlushInterval: 5 * time.Second,
+			},
 			ContextTokenBudget: 1200,
 		},
 		Store: StoreConfig{

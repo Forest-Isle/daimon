@@ -5,6 +5,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/Forest-Isle/daimon/internal/appdir"
 )
 
 func TestServerDefaultAddress(t *testing.T) {
@@ -18,6 +21,40 @@ func TestMemoryRecallDefaults(t *testing.T) {
 	cfg := defaultConfig()
 	if cfg.Memory.ContextTokenBudget != 1200 {
 		t.Fatalf("memory.context_token_budget = %d, want 1200", cfg.Memory.ContextTokenBudget)
+	}
+	if cfg.Memory.StorageType != MemoryStorageFile {
+		t.Fatalf("memory.storage_type = %q, want file", cfg.Memory.StorageType)
+	}
+	if cfg.Memory.StorageDir != filepath.Join(appdir.BaseDir(), "memory") {
+		t.Fatalf("memory.storage_dir = %q", cfg.Memory.StorageDir)
+	}
+	if cfg.Memory.FileStorage.FlushInterval != 5*time.Second {
+		t.Fatalf("memory.file_storage = %+v", cfg.Memory.FileStorage)
+	}
+}
+
+func TestLoadMemoryFileStorageConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	data := []byte(`
+llm:
+  provider: claude
+  api_key: test-key
+memory:
+  storage_type: SQLITE
+  storage_dir: /tmp/daimon-memory
+  legacy_storage_dir: /tmp/daimon-memory-legacy
+  file_storage:
+    flush_interval: 7s
+`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Memory.StorageType != MemoryStorageSQLite || cfg.Memory.FileStorage.FlushInterval != 7*time.Second {
+		t.Fatalf("memory config = %+v", cfg.Memory)
 	}
 }
 

@@ -980,6 +980,9 @@ func (s *Store) GetMemory(ctx context.Context, id string) (MemoryRecord, error) 
 		return MemoryRecord{}, err
 	}
 	ctx = s.withSecretCodec(ctx)
+	if err := s.RefreshMemoryFileProjection(ctx); err != nil {
+		return MemoryRecord{}, err
+	}
 	access := DataAccessFromContext(ctx, UseToolSearch)
 	where := []string{"id = ?"}
 	args := []any{strings.TrimSpace(id)}
@@ -1005,6 +1008,9 @@ func (s *Store) ListMemories(ctx context.Context, q MemoryQuery) ([]MemoryRecord
 		return nil, err
 	}
 	ctx = s.withSecretCodec(ctx)
+	if err := s.RefreshMemoryFileProjection(ctx); err != nil {
+		return nil, err
+	}
 	access := DataAccessFromContext(ctx, UseToolSearch)
 	q.AllOwners = q.AllOwners && access.AllOwners
 	if !q.AllOwners && !access.AllOwners {

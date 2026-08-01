@@ -57,6 +57,12 @@ func NewMemoryFileStore(root string) (*MemoryFileStore, error) {
 	if err := os.MkdirAll(abs, 0o700); err != nil {
 		return nil, fmt.Errorf("create memory file root: %w", err)
 	}
+	if info, err := os.Lstat(abs); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		if err != nil {
+			return nil, fmt.Errorf("inspect memory file root: %w", err)
+		}
+		return nil, fmt.Errorf("%w: memory root must be a real directory", ErrUnsafeMemoryPath)
+	}
 	if err := os.Chmod(abs, 0o700); err != nil {
 		return nil, fmt.Errorf("secure memory file root: %w", err)
 	}
@@ -76,6 +82,16 @@ func (s *MemoryFileStore) PathFor(record MemoryRecord) (string, error) {
 	if s == nil || s.root == "" {
 		return "", fmt.Errorf("memory file store unavailable")
 	}
+	relative, err := memoryFileRelativePath(record)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(s.root, relative), nil
+}
+
+// memoryFileRelativePath is the single path derivation rule shared by the file
+// store and the transactional outbox. It never uses caller-provided path text.
+func memoryFileRelativePath(record MemoryRecord) (string, error) {
 	if strings.TrimSpace(record.ID) == "" {
 		return "", fmt.Errorf("memory id is required")
 	}
@@ -83,7 +99,15 @@ func (s *MemoryFileStore) PathFor(record MemoryRecord) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dir := s.ownerDir(owner)
+	var dir string
+	switch owner.Scope {
+	case MemoryScopeUser:
+		dir = filepath.Join("users", stablePathKey(owner.UserID))
+	case MemoryScopeSession:
+		dir = filepath.Join("sessions", stablePathKey(owner.UserID+"\x00"+owner.SessionID))
+	default:
+		dir = "global"
+	}
 	ext := ".md"
 	if record.Sensitivity == MemorySecret {
 		ext = ".enc"
@@ -120,6 +144,9 @@ func (s *MemoryFileStore) Put(ctx context.Context, record MemoryRecord, expected
 	}
 	path, err := s.PathFor(record)
 	if err != nil {
+		return MemoryFileEntry{}, err
+	}
+	if err := s.ensureSafeParent(path); err != nil {
 		return MemoryFileEntry{}, err
 	}
 	data, normalized, err := marshalMemoryFile(record)
@@ -185,6 +212,23 @@ func (s *MemoryFileStore) Delete(ctx context.Context, record MemoryRecord, expec
 // Load parses one file below the configured root. Secret envelopes are opened
 // with the SecretCodec carried by ctx.
 func (s *MemoryFileStore) Load(ctx context.Context, path string) (MemoryFileEntry, error) {
+	entry, err := s.LoadRaw(path)
+	if err != nil {
+		return MemoryFileEntry{}, err
+	}
+	if entry.Record.Sensitivity == MemorySecret {
+		entry.Record, err = secretCodecFromContext(ctx).openMemory(ctx, "memory", entry.Record)
+		if err != nil {
+			return MemoryFileEntry{}, err
+		}
+	}
+	return entry, nil
+}
+
+// LoadRaw validates and parses one canonical file without opening a secret
+// envelope. It is used by status, verification, and crash recovery paths that
+// must remain available when the decryption key is temporarily unavailable.
+func (s *MemoryFileStore) LoadRaw(path string) (MemoryFileEntry, error) {
 	clean, err := s.cleanDataPath(path)
 	if err != nil {
 		return MemoryFileEntry{}, err
@@ -204,18 +248,21 @@ func (s *MemoryFileStore) Load(ctx context.Context, path string) (MemoryFileEntr
 	if expected != clean {
 		return MemoryFileEntry{}, fmt.Errorf("%w: file location does not match record owner/id", ErrUnsafeMemoryPath)
 	}
-	if record.Sensitivity == MemorySecret {
-		record, err = secretCodecFromContext(ctx).openMemory(ctx, "memory", record)
-		if err != nil {
-			return MemoryFileEntry{}, err
-		}
-	}
 	return MemoryFileEntry{Path: clean, Hash: hashMemoryFile(data), Record: record}, nil
 }
 
 // Scan loads all deterministic topic files in the requested exact owner
 // partitions. A nil/empty owner list scans every partition below root.
 func (s *MemoryFileStore) Scan(ctx context.Context, owners ...Owner) ([]MemoryFileEntry, error) {
+	return s.scan(ctx, true, owners...)
+}
+
+// ScanRaw is Scan without secret decryption.
+func (s *MemoryFileStore) ScanRaw(ctx context.Context, owners ...Owner) ([]MemoryFileEntry, error) {
+	return s.scan(ctx, false, owners...)
+}
+
+func (s *MemoryFileStore) scan(ctx context.Context, decrypt bool, owners ...Owner) ([]MemoryFileEntry, error) {
 	if s == nil || s.root == "" {
 		return nil, fmt.Errorf("memory file store unavailable")
 	}
@@ -279,7 +326,13 @@ func (s *MemoryFileStore) Scan(ctx context.Context, owners ...Owner) ([]MemoryFi
 	result := make([]MemoryFileEntry, 0, len(paths))
 	ids := make(map[string]string, len(paths))
 	for _, path := range paths {
-		entry, err := s.Load(ctx, path)
+		var entry MemoryFileEntry
+		var err error
+		if decrypt {
+			entry, err = s.Load(ctx, path)
+		} else {
+			entry, err = s.LoadRaw(path)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -299,7 +352,7 @@ func (s *MemoryFileStore) RebuildManifest(ctx context.Context, owner Owner) (str
 	if err != nil {
 		return "", err
 	}
-	entries, err := s.Scan(ctx, owner)
+	entries, err := s.ScanRaw(ctx, owner)
 	if err != nil {
 		return "", err
 	}
@@ -541,6 +594,9 @@ func (s *MemoryFileStore) readRegularFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := s.ensureSafeParent(clean); err != nil {
+		return nil, err
+	}
 	info, err := os.Lstat(clean)
 	if err != nil {
 		return nil, err
@@ -549,6 +605,38 @@ func (s *MemoryFileStore) readRegularFile(path string) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %s is not a regular file", ErrUnsafeMemoryPath, clean)
 	}
 	return os.ReadFile(clean)
+}
+
+// ensureSafeParent rejects symlinked or non-directory path components below
+// the configured root. MkdirAll and rename otherwise follow a planted parent
+// symlink and could move a canonical write outside the memory root.
+func (s *MemoryFileStore) ensureSafeParent(path string) error {
+	clean, err := s.cleanDataPath(path)
+	if err != nil {
+		return err
+	}
+	relative, err := filepath.Rel(s.root, filepath.Dir(clean))
+	if err != nil {
+		return err
+	}
+	current := s.root
+	for _, component := range strings.Split(relative, string(filepath.Separator)) {
+		if component == "" || component == "." {
+			continue
+		}
+		current = filepath.Join(current, component)
+		info, statErr := os.Lstat(current)
+		if os.IsNotExist(statErr) {
+			return nil
+		}
+		if statErr != nil {
+			return statErr
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: unsafe parent %s", ErrUnsafeMemoryPath, current)
+		}
+	}
+	return nil
 }
 
 func atomicWriteMemoryFile(path string, data []byte, secret bool, expectedHash string) error {
