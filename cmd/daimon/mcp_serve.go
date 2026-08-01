@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Forest-Isle/daimon/internal/appdir"
 	"github.com/Forest-Isle/daimon/internal/config"
@@ -34,6 +36,7 @@ func newMCPCmd() *cobra.Command {
 		Use:   "serve",
 		Short: "Start Daimon as an MCP server (stdio or HTTP)",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
 			memoryOwner, err := normalizeMCPMemoryOwner(userID, sessionID)
 			if err != nil {
 				return err
@@ -54,26 +57,19 @@ func newMCPCmd() *cobra.Command {
 			defer func() { _ = db.Close() }()
 
 			worldStore := world.NewStore(db.DB)
-			if err := configureWorldSecrets(cmd.Context(), worldStore); err != nil {
+			if err := configureWorldSecrets(ctx, worldStore); err != nil {
 				return err
 			}
+			stopMemory, err := initializeMCPMemoryStorage(ctx, cfg, worldStore)
+			if err != nil {
+				return err
+			}
+			defer stopMemory()
 			if cfg.Memory.SemanticRetrieval {
 				if provider := mcpEmbeddingProvider(cfg); provider != nil {
 					worldStore.SetEmbedder(provider)
 				}
 			}
-			storageDir := cfg.Memory.StorageDir
-			if storageDir == "" {
-				storageDir = filepath.Join(appdir.BaseDir(), "memory")
-			} else if strings.HasPrefix(storageDir, "~/") {
-				storageDir = filepath.Join(filepath.Dir(appdir.BaseDir()), storageDir[2:])
-			}
-			if report, err := worldStore.ImportLegacyDirectory(cmd.Context(), storageDir); err != nil {
-				slog.Warn("mcp server: import legacy memory failed", "dir", storageDir, "err", err)
-			} else if len(report.Failed) > 0 {
-				slog.Warn("mcp server: some legacy memories were not imported", "failed", len(report.Failed))
-			}
-
 			skillMgr := skill.New()
 			if err := skillMgr.LoadBuiltin(); err != nil {
 				slog.Error("skill: load builtin skills failed", "err", err)
@@ -87,8 +83,6 @@ func newMCPCmd() *cobra.Command {
 			mcp.RegisterDefaultTools(srv, mcp.ServerDeps{
 				WorldStore: worldStore, MemoryOwner: memoryOwner, SkillMgr: skillMgr,
 			})
-
-			ctx := context.Background()
 
 			if httpAddr != "" {
 				slog.Info("starting MCP server (HTTP)", "addr", httpAddr)
@@ -106,6 +100,62 @@ func newMCPCmd() *cobra.Command {
 
 	cmd.AddCommand(serveCmd)
 	return cmd
+}
+
+func initializeMCPMemoryStorage(ctx context.Context, cfg *config.Config, worldStore *world.Store) (func(), error) {
+	storageType := cfg.Memory.StorageType
+	if storageType == "" {
+		storageType = config.MemoryStorageFile
+	}
+	if strings.TrimSpace(cfg.Memory.StorageDir) == "" {
+		cfg.Memory.StorageDir = filepath.Join(appdir.BaseDir(), "memory")
+	}
+	if err := worldStore.ConfigureMemoryFileStorage(ctx, cfg.Memory.StorageDir, string(storageType)); err != nil {
+		return func() {}, fmt.Errorf("configure canonical memory storage: %w", err)
+	}
+	if legacyDir := strings.TrimSpace(cfg.Memory.LegacyStorageDir); legacyDir != "" {
+		report, err := worldStore.ImportLegacyDirectory(ctx, legacyDir)
+		if err != nil {
+			return func() {}, fmt.Errorf("import legacy memory: %w", err)
+		}
+		if len(report.Failed) > 0 {
+			slog.Warn("mcp server: some legacy memories were not imported", "dir", legacyDir, "failed", len(report.Failed))
+		}
+	}
+	if storageType != config.MemoryStorageFile {
+		return func() {}, nil
+	}
+	if _, err := worldStore.ApplyMemoryFileOutbox(ctx, ""); err != nil {
+		return func() {}, fmt.Errorf("flush memory file outbox: %w", err)
+	}
+	if err := worldStore.RefreshMemoryFileProjection(ctx); err != nil {
+		return func() {}, fmt.Errorf("refresh memory file projection: %w", err)
+	}
+	interval := cfg.Memory.FileStorage.FlushInterval
+	if interval <= 0 {
+		return func() {}, nil
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ticker.C:
+				if _, err := worldStore.ApplyMemoryFileOutbox(runCtx, ""); err != nil && !errors.Is(err, context.Canceled) {
+					slog.Error("mcp server: periodic memory file outbox flush failed", "err", err)
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}, nil
 }
 
 func normalizeMCPMemoryOwner(userID, sessionID string) (world.MemoryOwner, error) {

@@ -435,6 +435,11 @@ func (gw *Gateway) Start(ctx context.Context) (err error) {
 }
 
 func (gw *Gateway) start(ctx context.Context) error {
+	if gw.memory != nil {
+		if err := gw.memory.Start(ctx); err != nil {
+			return fmt.Errorf("memory: %w", err)
+		}
+	}
 	if err := gw.admin.Start(ctx); err != nil {
 		return fmt.Errorf("admin: %w", err)
 	}
