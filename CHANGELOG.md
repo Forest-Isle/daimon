@@ -26,6 +26,8 @@ All notable changes to Daimon are tracked here.
 - Added per-source recall traces with candidate counts, latency, degradation errors, cross-aggregate deduplication, CJK-safe lexical fallback, and token-budget decisions.
 - Added ranked `world_read` search with query, kind filters, result limits, and an explicit `include_rolled_up` historical switch.
 - Added per-episode World mutation buffering for memory and commitments plus a transactional identity-write outbox with atomic file replacement, idempotent crash recovery, external-edit conflict detection, and Git-backed identity commits.
+- Added `daimon dpo export` and `daimon dpo gen` (`internal/dpo`) to emit `trl`-compatible `(prompt, chosen, rejected)` preference pairs from offline replay journals and stochastic canary-task rollouts.
+- Added the `train/` Python LoRA DPO training scaffold (`train/dpo_train.py`, `train/requirements.txt`, `train/README.md`) targeting Qwen2.5-7B-Instruct with `trl` `DPOTrainer`, PEFT LoRA, and a `--smoke` CPU validation mode.
 
 ### Changed
 

@@ -10,7 +10,7 @@
 
 ## Global Constraints
 
-- Work only in `/Users/wuqisen/dev/Daimon/.worktrees/phase1-hardening` on `feat/phase1-hardening`.
+- Work only in `<repo-root>/.worktrees/phase1-hardening` on `feat/phase1-hardening`.
 - Keep historical lint debt visible; block only findings introduced relative to a validated Git base.
 - Fix only the three confirmed findings named in the spec: post-tool hook error propagation, admin HTTP security/timeouts, and Soul archive mode validation.
 - Keep `make eval` pointed at the operator corpus; make only `make eval-gate` hermetic.

@@ -1,0 +1,11 @@
+title = "Daimon gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic canary test fixture marker in internal/canary/tasks/read-then-derive.yaml (not a real secret)"
+regexTarget = "secret"
+regexes = [
+  '''^zx-marker-secret-7f3q$''',
+]

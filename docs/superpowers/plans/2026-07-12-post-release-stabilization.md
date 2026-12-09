@@ -10,7 +10,7 @@
 
 ## Global Constraints
 
-- Work only in `/Users/wuqisen/dev/Daimon/.worktrees/post-release-stabilization` on the worktree's feature branch.
+- Work only in `<repo-root>/.worktrees/post-release-stabilization` on the worktree's feature branch.
 - Do not change Daimon runtime behavior, release archive contents, release tags/assets, or unrelated dependencies.
 - `scripts/smoke-release.sh` defaults only the repository to `Forest-Isle/daimon`; its tag argument is mandatory, and automation passes both tag and repository explicitly.
 - The smoke test must fail before execution for a missing asset, malformed/duplicate/mismatched checksum, unsafe archive, unsupported host, non-executable binary, or version mismatch.

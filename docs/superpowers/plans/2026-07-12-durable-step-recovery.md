@@ -10,7 +10,7 @@
 
 ## Global Constraints
 
-- Work only in `/Users/wuqisen/dev/Daimon/.worktrees/post-release-stabilization`.
+- Work only in `<repo-root>/.worktrees/post-release-stabilization`.
 - Use migration `internal/store/migrations/044_durable_step_recovery.sql`; migration discovery remains the existing embedded lexical runner.
 - A row is durable only when `Metadata.Durable != nil`, `SchemaVersion == 1`, and the metadata plan version equals the joined plan version.
 - Keep unmarked `Ledger.Create`, `EnsureScheduledTask`, `MarkRunning`, `Complete`, `Fail`, `Cancel`, `AddEvidence`, `Get`, and `List` behavior compatible, including the scheduler's current call order and terminal-reopen behavior.
