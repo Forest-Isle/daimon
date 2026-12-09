@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     tags:
-      - "v0.1.0"
+      - "v*"
 
 permissions:
   contents: read
@@ -94,9 +94,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" daimon_*.tar.gz checksums.txt \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Daimon $GITHUB_REF_NAME" \
-            --notes-file ".github/release-notes/v0.1.0.md" \
-            --prerelease \
-            --verify-tag
+          NOTES_FILE=".github/release-notes/${GITHUB_REF_NAME}.md"
+          if [[ -f "$NOTES_FILE" ]]; then
+            gh release create "$GITHUB_REF_NAME" daimon_*.tar.gz checksums.txt \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Daimon $GITHUB_REF_NAME" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease \
+              --verify-tag
+          else
+            gh release create "$GITHUB_REF_NAME" daimon_*.tar.gz checksums.txt \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Daimon $GITHUB_REF_NAME" \
+              --generate-notes \
+              --prerelease \
+              --verify-tag
+          fi
