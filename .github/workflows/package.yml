@@ -25,12 +25,12 @@ jobs:
             goos: linux
             goarch: arm64
             cc: aarch64-linux-gnu-gcc
-          - runner: macos-14
+          - runner: macos-latest
             goos: darwin
             goarch: amd64
             cc: clang
             cgo_arch: x86_64
-          - runner: macos-14
+          - runner: macos-latest
             goos: darwin
             goarch: arm64
             cc: clang
