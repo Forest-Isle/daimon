@@ -13,7 +13,7 @@ mkdir -p "$stage/package"
 
 build_ref=HEAD
 if git -C "$root" rev-parse --verify --quiet "${VERSION}^{commit}" >/dev/null; then
-  build_ref=$VERSION
+  build_ref="${VERSION}^{commit}"
 fi
 commit=$(git -C "$root" rev-parse --short "$build_ref")
 source_date_epoch=${SOURCE_DATE_EPOCH:-$(git -C "$root" show -s --format=%ct "$build_ref")}
